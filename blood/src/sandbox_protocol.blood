@@ -17,12 +17,12 @@ namespace cruor
 pub const SANDBOX_PROTOCOL_VERSION: u8 = 1
 
 // Maximum number of bytes in a frame body (after the 4-byte length prefix).
-// // shortcut: 1 MiB body cap, raise with a larger streaming/chunked Png path.
-pub const SANDBOX_MAX_FRAME_BYTES: u64 = 1024 * 1024
+// // shortcut: 16 MiB body cap (wire is sent in 64 KiB chunks), raise with shared memory.
+pub const SANDBOX_MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
 
 // Maximum size of a single encoded string field.
-// // shortcut: 64 KiB per string, raise if large HTML snapshots need more.
-pub const SANDBOX_MAX_STRING_BYTES: u64 = 64 * 1024
+// // shortcut: 512 KiB per string (bounded metadata/URLs), raise with streamed fields.
+pub const SANDBOX_MAX_STRING_BYTES: u64 = 512 * 1024
 
 // Maximum number of items in an encoded Vec field.
 // // shortcut: 1024 items per vec, raise for huge header lists.
@@ -39,6 +39,13 @@ pub enum WorkerIn {
     Close,
     Ping,
     SetPolicy { env: Vec<(str, str)> },
+    Load { html: Vec<u8>, url: str, base: str, width: u32, height: u32, now_ms: u64, storage: str, csp: str },
+    Resource { req_id: u64, kind: u32, status: u32, url: str, local_path: str, bytes: Vec<u8> },
+    Event { kind: str, x: i64, y: i64, value: str, now_ms: u64 },
+    WsOpen { ws_id: u64, protocol: str },
+    WsMessage { ws_id: u64, is_text: bool, data: Vec<u8> },
+    WsClose { ws_id: u64, code: u16, reason: str, was_clean: bool },
+    WsError { ws_id: u64, message: str },
 }
 
 @derive(Eq)
@@ -50,6 +57,13 @@ pub enum WorkerOut {
     Error { code: u32, message: str },
     Pong,
     Closed,
+    Request { req_id: u64, kind: u32, context: str, url: str },
+    Doc { meta: str },
+    Pixels { w: u32, h: u32, offset: u32, total: u32, bytes: Vec<u8> },
+    Storage { data: str },
+    WsConnect { ws_id: u64, url: str, protocols: str },
+    WsSend { ws_id: u64, is_text: bool, data: Vec<u8> },
+    WsClose { ws_id: u64, code: u16, reason: str },
 }
 
 // A framed message plus its correlation id and direction.
@@ -69,6 +83,9 @@ pub enum SandboxFrameType {
     InClose,
     InPing,
     InSetPolicy,
+    InLoad,
+    InResource,
+    InEvent,
     OutReady,
     OutSnapshot,
     OutResult,
@@ -76,6 +93,17 @@ pub enum SandboxFrameType {
     OutError,
     OutPong,
     OutClosed,
+    OutRequest,
+    OutDoc,
+    OutPixels,
+    OutStorage,
+    InWsOpen,
+    InWsMessage,
+    InWsClose,
+    InWsError,
+    OutWsConnect,
+    OutWsSend,
+    OutWsClose,
 }
 
 // ---------- tag constants ----------
@@ -87,6 +115,13 @@ pub const FRAME_TAG_IN_EVAL: u8 = 4
 pub const FRAME_TAG_IN_CLOSE: u8 = 5
 pub const FRAME_TAG_IN_PING: u8 = 6
 pub const FRAME_TAG_IN_SET_POLICY: u8 = 7
+pub const FRAME_TAG_IN_LOAD: u8 = 8
+pub const FRAME_TAG_IN_RESOURCE: u8 = 9
+pub const FRAME_TAG_IN_EVENT: u8 = 10
+pub const FRAME_TAG_IN_WS_OPEN: u8 = 11
+pub const FRAME_TAG_IN_WS_MESSAGE: u8 = 12
+pub const FRAME_TAG_IN_WS_CLOSE: u8 = 13
+pub const FRAME_TAG_IN_WS_ERROR: u8 = 14
 
 pub const FRAME_TAG_OUT_READY: u8 = 0x81
 pub const FRAME_TAG_OUT_SNAPSHOT: u8 = 0x82
@@ -95,172 +130,15 @@ pub const FRAME_TAG_OUT_PNG: u8 = 0x84
 pub const FRAME_TAG_OUT_ERROR: u8 = 0x85
 pub const FRAME_TAG_OUT_PONG: u8 = 0x86
 pub const FRAME_TAG_OUT_CLOSED: u8 = 0x87
+pub const FRAME_TAG_OUT_REQUEST: u8 = 0x88
+pub const FRAME_TAG_OUT_DOC: u8 = 0x89
+pub const FRAME_TAG_OUT_PIXELS: u8 = 0x8A
+pub const FRAME_TAG_OUT_STORAGE: u8 = 0x8B
+pub const FRAME_TAG_OUT_WS_CONNECT: u8 = 0x8C
+pub const FRAME_TAG_OUT_WS_SEND: u8 = 0x8D
+pub const FRAME_TAG_OUT_WS_CLOSE: u8 = 0x8E
 
 // ---------- tag helper ----------
-
-pub fn sandbox_frame_type(tag: u8) -> Option<SandboxFrameType> {
-    if tag == FRAME_TAG_IN_OPEN { return .Some(SandboxFrameType.InOpen) }
-    if tag == FRAME_TAG_IN_SNAPSHOT { return .Some(SandboxFrameType.InSnapshot) }
-    if tag == FRAME_TAG_IN_STEP { return .Some(SandboxFrameType.InStep) }
-    if tag == FRAME_TAG_IN_EVAL { return .Some(SandboxFrameType.InEval) }
-    if tag == FRAME_TAG_IN_CLOSE { return .Some(SandboxFrameType.InClose) }
-    if tag == FRAME_TAG_IN_PING { return .Some(SandboxFrameType.InPing) }
-    if tag == FRAME_TAG_IN_SET_POLICY { return .Some(SandboxFrameType.InSetPolicy) }
-    if tag == FRAME_TAG_OUT_READY { return .Some(SandboxFrameType.OutReady) }
-    if tag == FRAME_TAG_OUT_SNAPSHOT { return .Some(SandboxFrameType.OutSnapshot) }
-    if tag == FRAME_TAG_OUT_RESULT { return .Some(SandboxFrameType.OutResult) }
-    if tag == FRAME_TAG_OUT_PNG { return .Some(SandboxFrameType.OutPng) }
-    if tag == FRAME_TAG_OUT_ERROR { return .Some(SandboxFrameType.OutError) }
-    if tag == FRAME_TAG_OUT_PONG { return .Some(SandboxFrameType.OutPong) }
-    if tag == FRAME_TAG_OUT_CLOSED { return .Some(SandboxFrameType.OutClosed) }
-    .None
-}
-
-// ---------- primitive writers ----------
-
-priv fn frame_write_str(mut out: std.bytes.Bytes, s: str) {
-    let bytes = std.bytes.of_str(s)
-    out.push_u32_le(bytes.len().to_u32())
-    out.push_bytes(bytes.view_of())
-}
-
-priv fn frame_write_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
-    match v {
-        .None => out.push_byte(0),
-        .Some(s) => {
-            out.push_byte(1)
-            frame_write_str(mut out, s.clone())
-        },
-    }
-}
-
-priv fn frame_write_str_vec(mut out: std.bytes.Bytes, v: Vec<str>) {
-    out.push_u32_le(v.len().to_u32())
-    let i: u64 = 0
-    while i < v.len() {
-        frame_write_str(mut out, v[i].clone())
-        i += 1
-    }
-}
-
-priv fn frame_write_pairs(mut out: std.bytes.Bytes, v: Vec<(str, str)>) {
-    out.push_u32_le(v.len().to_u32())
-    let i: u64 = 0
-    while i < v.len() {
-        frame_write_str(mut out, v[i].0.clone())
-        frame_write_str(mut out, v[i].1.clone())
-        i += 1
-    }
-}
-
-priv fn frame_write_bytes(mut out: std.bytes.Bytes, v: Vec<u8>) {
-    out.push_u32_le(v.len().to_u32())
-    out.push_bytes(v.view_of())
-}
-
-// ---------- primitive readers ----------
-
-priv fn read_u8(buf: [u8], pos: u64, end: u64) -> Option<(u8, u64)> {
-    if pos >= end { return .None }
-    .Some((buf[pos], pos + 1))
-}
-
-priv fn read_u32_le(buf: [u8], pos: u64, end: u64) -> Option<(u32, u64)> {
-    if pos + 4 > end { return .None }
-    let v = buf[pos].to_u32()
-        | (buf[pos + 1].to_u32() << 8)
-        | (buf[pos + 2].to_u32() << 16)
-        | (buf[pos + 3].to_u32() << 24)
-    .Some((v, pos + 4))
-}
-
-priv fn read_u64_le(buf: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
-    if pos + 8 > end { return .None }
-    let v: u64 = 0
-    let i: u64 = 0
-    while i < 8 {
-        v = v | (buf[pos + i].to_u64() << (i * 8))
-        i += 1
-    }
-    .Some((v, pos + 8))
-}
-
-priv fn try_from_utf8(bytes: Vec<u8>) -> Option<str> {
-    try {
-        .Some(std.text.from_utf8(bytes)?)
-    } catch {
-        std.Malformed { .. } => .None
-    }
-}
-
-priv fn read_str(buf: [u8], pos: u64, end: u64) -> Option<(str, u64)> {
-    let (n, p1) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
-    if n.to_u64() > SANDBOX_MAX_STRING_BYTES { return .None }
-    if p1 + n.to_u64() > end { return .None }
-    let bytes: Vec<u8> = Vec.with_capacity(n.to_u64())
-    let i: u64 = 0
-    while i < n.to_u64() {
-        bytes.push(buf[p1 + i])
-        i += 1
-    }
-    let s = match try_from_utf8(bytes) {
-        .Some(s) => s,
-        .None => return .None,
-    }
-    .Some((s, p1 + n.to_u64()))
-}
-
-priv fn read_opt_str(buf: [u8], pos: u64, end: u64) -> Option<(Option<str>, u64)> {
-    let (flag, p1) = match read_u8(buf, pos, end) { .Some(x) => x, .None => return .None }
-    if flag == 0 { return .Some((.None, p1)) }
-    if flag != 1 { return .None }
-    let (s, p2) = match read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
-    .Some((.Some(s), p2))
-}
-
-priv fn read_str_vec(buf: [u8], pos: u64, end: u64) -> Option<(Vec<str>, u64)> {
-    let (count, p0) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
-    if count.to_u64() > SANDBOX_MAX_VEC_ITEMS { return .None }
-    let out: Vec<str> = Vec.with_capacity(count.to_u64())
-    let cursor: u64 = p0
-    let i: u64 = 0
-    while i < count.to_u64() {
-        let (s, np) = match read_str(buf, cursor, end) { .Some(x) => x, .None => return .None }
-        out.push(s)
-        cursor = np
-        i += 1
-    }
-    .Some((out, cursor))
-}
-
-priv fn read_pairs(buf: [u8], pos: u64, end: u64) -> Option<(Vec<(str, str)>, u64)> {
-    let (count, p0) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
-    if count.to_u64() > SANDBOX_MAX_VEC_ITEMS { return .None }
-    let out: Vec<(str, str)> = Vec.with_capacity(count.to_u64())
-    let cursor: u64 = p0
-    let i: u64 = 0
-    while i < count.to_u64() {
-        let (a, p1) = match read_str(buf, cursor, end) { .Some(x) => x, .None => return .None }
-        let (b, p2) = match read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
-        out.push((a, b))
-        cursor = p2
-        i += 1
-    }
-    .Some((out, cursor))
-}
-
-priv fn read_bytes_vec(buf: [u8], pos: u64, end: u64) -> Option<(Vec<u8>, u64)> {
-    let (n, p1) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
-    if n.to_u64() > SANDBOX_MAX_FRAME_BYTES { return .None }
-    if p1 + n.to_u64() > end { return .None }
-    let out: Vec<u8> = Vec.with_capacity(n.to_u64())
-    let i: u64 = 0
-    while i < n.to_u64() {
-        out.push(buf[p1 + i])
-        i += 1
-    }
-    .Some((out, p1 + n.to_u64()))
-}
 
 // ---------- encode ----------
 
@@ -306,6 +184,49 @@ pub fn sandbox_frame_encode(move frame: SandboxFrame) -> Vec<u8> {
                     body.push_u64_le(id)
                     frame_write_pairs(mut body, env)
                 },
+                WorkerIn.Load { html, url, base, width, height, now_ms, storage, csp } => {
+                    body.push_byte(FRAME_TAG_IN_LOAD)
+                    body.push_u64_le(id)
+                    frame_write_bytes(mut body, html)
+                    frame_write_str(mut body, url)
+                    frame_write_str(mut body, base)
+                    body.push_u32_le(width)
+                    body.push_u32_le(height)
+                    body.push_u64_le(now_ms)
+                    frame_write_str(mut body, storage)
+                    frame_write_str(mut body, csp)
+                },
+                WorkerIn.Resource { req_id, kind, status, url, local_path, bytes } => {
+                    body.push_byte(FRAME_TAG_IN_RESOURCE)
+                    body.push_u64_le(id)
+                    body.push_u64_le(req_id)
+                    body.push_u32_le(kind)
+                    body.push_u32_le(status)
+                    frame_write_str(mut body, url)
+                    frame_write_str(mut body, local_path)
+                    frame_write_bytes(mut body, bytes)
+                },
+                WorkerIn.Event { kind, x, y, value, now_ms } => {
+                    body.push_byte(FRAME_TAG_IN_EVENT)
+                    body.push_u64_le(id)
+                    frame_write_str(mut body, kind)
+                    body.push_u64_le(x.to_u64())
+                    body.push_u64_le(y.to_u64())
+                    frame_write_str(mut body, value)
+                    body.push_u64_le(now_ms)
+                },
+                WorkerIn.WsOpen { ws_id, protocol } => {
+                    sandbox_ws_encode_in_open(mut body, id, ws_id, move protocol)
+                },
+                WorkerIn.WsMessage { ws_id, is_text, data } => {
+                    sandbox_ws_encode_in_message(mut body, id, ws_id, is_text, move data)
+                },
+                WorkerIn.WsClose { ws_id, code, reason, was_clean } => {
+                    sandbox_ws_encode_in_close(mut body, id, ws_id, code, move reason, was_clean)
+                },
+                WorkerIn.WsError { ws_id, message } => {
+                    sandbox_ws_encode_in_error(mut body, id, ws_id, move message)
+                },
             }
         },
         SandboxFrame.Out { id, msg } => {
@@ -346,6 +267,42 @@ pub fn sandbox_frame_encode(move frame: SandboxFrame) -> Vec<u8> {
                     body.push_byte(FRAME_TAG_OUT_CLOSED)
                     body.push_u64_le(id)
                 },
+                WorkerOut.Request { req_id, kind, context, url } => {
+                    body.push_byte(FRAME_TAG_OUT_REQUEST)
+                    body.push_u64_le(id)
+                    body.push_u64_le(req_id)
+                    body.push_u32_le(kind)
+                    frame_write_str(mut body, context)
+                    frame_write_str(mut body, url)
+                },
+                WorkerOut.Doc { meta } => {
+                    body.push_byte(FRAME_TAG_OUT_DOC)
+                    body.push_u64_le(id)
+                    frame_write_str(mut body, meta)
+                },
+                WorkerOut.Pixels { w, h, offset, total, bytes } => {
+                    body.push_byte(FRAME_TAG_OUT_PIXELS)
+                    body.push_u64_le(id)
+                    body.push_u32_le(w)
+                    body.push_u32_le(h)
+                    body.push_u32_le(offset)
+                    body.push_u32_le(total)
+                    frame_write_bytes(mut body, bytes)
+                },
+                WorkerOut.Storage { data } => {
+                    body.push_byte(FRAME_TAG_OUT_STORAGE)
+                    body.push_u64_le(id)
+                    frame_write_str(mut body, data)
+                },
+                WorkerOut.WsConnect { ws_id, url, protocols } => {
+                    sandbox_ws_encode_out_connect(mut body, id, ws_id, move url, move protocols)
+                },
+                WorkerOut.WsSend { ws_id, is_text, data } => {
+                    sandbox_ws_encode_out_send(mut body, id, ws_id, is_text, move data)
+                },
+                WorkerOut.WsClose { ws_id, code, reason } => {
+                    sandbox_ws_encode_out_close(mut body, id, ws_id, code, move reason)
+                },
             }
         },
     }
@@ -359,7 +316,7 @@ pub fn sandbox_frame_encode(move frame: SandboxFrame) -> Vec<u8> {
 
 pub fn sandbox_frame_decode(buf: [u8]) -> Option<(SandboxFrame, u64)> {
     if buf.len() < 4 { return .None }
-    let (len, _) = match read_u32_le(buf, 0, buf.len()) { .Some(x) => x, .None => return .None }
+    let (len, _) = match frame_read_u32_le(buf, 0, buf.len()) { .Some(x) => x, .None => return .None }
     if len == 0 { return .None }
     if len.to_u64() > SANDBOX_MAX_FRAME_BYTES { return .None }
     let total = 4 + len.to_u64()
@@ -371,13 +328,13 @@ pub fn sandbox_frame_decode(buf: [u8]) -> Option<(SandboxFrame, u64)> {
     let typ = match sandbox_frame_type(tag) { .Some(t) => t, .None => return .None }
     // need at least version+tag+id = 10 bytes in body
     if len < 10 { return .None }
-    let (id, _) = match read_u64_le(buf, 6, end) { .Some(x) => x, .None => return .None }
+    let (id, _) = match frame_read_u64_le(buf, 6, end) { .Some(x) => x, .None => return .None }
     let pos: u64 = 14
     let frame = match typ {
         SandboxFrameType.InOpen => {
-            let (url, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
-            let (width, p2) = match read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
-            let (headers, p3) = match read_pairs(buf, p2, end) { .Some(x) => x, .None => return .None }
+            let (url, p1) = match frame_read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (width, p2) = match frame_read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (headers, p3) = match frame_read_pairs(buf, p2, end) { .Some(x) => x, .None => return .None }
             pos = p3
             SandboxFrame.In { id: id, msg: WorkerIn.Open { url: url, width: width, headers: headers } }
         },
@@ -385,14 +342,14 @@ pub fn sandbox_frame_decode(buf: [u8]) -> Option<(SandboxFrame, u64)> {
             SandboxFrame.In { id: id, msg: WorkerIn.Snapshot }
         },
         SandboxFrameType.InStep => {
-            let (cmd, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
-            let (target, p2) = match read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
-            let (value, p3) = match read_str(buf, p2, end) { .Some(x) => x, .None => return .None }
+            let (cmd, p1) = match frame_read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (target, p2) = match frame_read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (value, p3) = match frame_read_str(buf, p2, end) { .Some(x) => x, .None => return .None }
             pos = p3
             SandboxFrame.In { id: id, msg: WorkerIn.Step { cmd: cmd, target: target, value: value } }
         },
         SandboxFrameType.InEval => {
-            let (source, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (source, p1) = match frame_read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
             pos = p1
             SandboxFrame.In { id: id, msg: WorkerIn.Eval { source: source } }
         },
@@ -403,34 +360,72 @@ pub fn sandbox_frame_decode(buf: [u8]) -> Option<(SandboxFrame, u64)> {
             SandboxFrame.In { id: id, msg: WorkerIn.Ping }
         },
         SandboxFrameType.InSetPolicy => {
-            let (env, p1) = match read_pairs(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (env, p1) = match frame_read_pairs(buf, pos, end) { .Some(x) => x, .None => return .None }
             pos = p1
             SandboxFrame.In { id: id, msg: WorkerIn.SetPolicy { env: env } }
+        },
+        SandboxFrameType.InLoad => {
+            let (html, p1) = match frame_read_bytes_vec(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (url, p2) = match frame_read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (base, p3) = match frame_read_str(buf, p2, end) { .Some(x) => x, .None => return .None }
+            let (width, p4) = match frame_read_u32_le(buf, p3, end) { .Some(x) => x, .None => return .None }
+            let (height, p4h) = match frame_read_u32_le(buf, p4, end) { .Some(x) => x, .None => return .None }
+            let (now_ms, p5) = match frame_read_u64_le(buf, p4h, end) { .Some(x) => x, .None => return .None }
+            let (storage, p6) = match frame_read_str(buf, p5, end) { .Some(x) => x, .None => return .None }
+            let (csp, p7) = match frame_read_str(buf, p6, end) { .Some(x) => x, .None => return .None }
+            pos = p7
+            SandboxFrame.In { id: id, msg: WorkerIn.Load { html: html, url: url, base: base, width: width, height: height, now_ms: now_ms, storage: storage, csp: csp } }
+        },
+        SandboxFrameType.InResource => {
+            let (req_id, p1) = match frame_read_u64_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (kind, p2) = match frame_read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (status, p3) = match frame_read_u32_le(buf, p2, end) { .Some(x) => x, .None => return .None }
+            let (url, p4) = match frame_read_str(buf, p3, end) { .Some(x) => x, .None => return .None }
+            let (local_path, p5) = match frame_read_str(buf, p4, end) { .Some(x) => x, .None => return .None }
+            let (bytes, p6) = match frame_read_bytes_vec(buf, p5, end) { .Some(x) => x, .None => return .None }
+            pos = p6
+            SandboxFrame.In { id: id, msg: WorkerIn.Resource { req_id: req_id, kind: kind, status: status, url: url, local_path: local_path, bytes: bytes } }
+        },
+        SandboxFrameType.InEvent => {
+            let (kind, p1) = match frame_read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (x, p2) = match frame_read_i64_le(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (y, p3) = match frame_read_i64_le(buf, p2, end) { .Some(x) => x, .None => return .None }
+            let (value, p4) = match frame_read_str(buf, p3, end) { .Some(x) => x, .None => return .None }
+            let (now_ms, p5) = match frame_read_u64_le(buf, p4, end) { .Some(x) => x, .None => return .None }
+            pos = p5
+            SandboxFrame.In { id: id, msg: WorkerIn.Event { kind: kind, x: x, y: y, value: value, now_ms: now_ms } }
+        },
+        SandboxFrameType.InWsOpen | SandboxFrameType.InWsMessage
+        | SandboxFrameType.InWsClose | SandboxFrameType.InWsError => {
+            match sandbox_ws_decode_in(buf, id, typ, pos, end) {
+                .Some((f, np)) => { pos = np; f },
+                .None => return .None,
+            }
         },
         SandboxFrameType.OutReady => {
             SandboxFrame.Out { id: id, msg: WorkerOut.Ready }
         },
         SandboxFrameType.OutSnapshot => {
-            let (text, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
-            let (diff, p2) = match read_opt_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (text, p1) = match frame_read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (diff, p2) = match frame_read_opt_str(buf, p1, end) { .Some(x) => x, .None => return .None }
             pos = p2
             SandboxFrame.Out { id: id, msg: WorkerOut.Snapshot { text: text, diff: diff } }
         },
         SandboxFrameType.OutResult => {
-            let (value, p1) = match read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (value, p1) = match frame_read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
             pos = p1
             SandboxFrame.Out { id: id, msg: WorkerOut.Result { value: value } }
         },
         SandboxFrameType.OutPng => {
-            let (w, p1) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
-            let (h, p2) = match read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
-            let (bytes, p3) = match read_bytes_vec(buf, p2, end) { .Some(x) => x, .None => return .None }
+            let (w, p1) = match frame_read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (h, p2) = match frame_read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (bytes, p3) = match frame_read_bytes_vec(buf, p2, end) { .Some(x) => x, .None => return .None }
             pos = p3
             SandboxFrame.Out { id: id, msg: WorkerOut.Png { w: w, h: h, bytes: bytes } }
         },
         SandboxFrameType.OutError => {
-            let (code, p1) = match read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
-            let (message, p2) = match read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (code, p1) = match frame_read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (message, p2) = match frame_read_str(buf, p1, end) { .Some(x) => x, .None => return .None }
             pos = p2
             SandboxFrame.Out { id: id, msg: WorkerOut.Error { code: code, message: message } }
         },
@@ -439,6 +434,40 @@ pub fn sandbox_frame_decode(buf: [u8]) -> Option<(SandboxFrame, u64)> {
         },
         SandboxFrameType.OutClosed => {
             SandboxFrame.Out { id: id, msg: WorkerOut.Closed }
+        },
+        SandboxFrameType.OutRequest => {
+            let (req_id, p1) = match frame_read_u64_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (kind, p2) = match frame_read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (context, p3) = match frame_read_str(buf, p2, end) { .Some(x) => x, .None => return .None }
+            let (url, p4) = match frame_read_str(buf, p3, end) { .Some(x) => x, .None => return .None }
+            pos = p4
+            SandboxFrame.Out { id: id, msg: WorkerOut.Request { req_id: req_id, kind: kind, context: context, url: url } }
+        },
+        SandboxFrameType.OutDoc => {
+            let (meta, p1) = match frame_read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            pos = p1
+            SandboxFrame.Out { id: id, msg: WorkerOut.Doc { meta: meta } }
+        },
+        SandboxFrameType.OutPixels => {
+            let (w, p1) = match frame_read_u32_le(buf, pos, end) { .Some(x) => x, .None => return .None }
+            let (h, p2) = match frame_read_u32_le(buf, p1, end) { .Some(x) => x, .None => return .None }
+            let (offset, p3) = match frame_read_u32_le(buf, p2, end) { .Some(x) => x, .None => return .None }
+            let (total, p4) = match frame_read_u32_le(buf, p3, end) { .Some(x) => x, .None => return .None }
+            let (bytes, p5) = match frame_read_bytes_vec(buf, p4, end) { .Some(x) => x, .None => return .None }
+            pos = p5
+            SandboxFrame.Out { id: id, msg: WorkerOut.Pixels { w: w, h: h, offset: offset, total: total, bytes: bytes } }
+        },
+        SandboxFrameType.OutStorage => {
+            let (data, p1) = match frame_read_str(buf, pos, end) { .Some(x) => x, .None => return .None }
+            pos = p1
+            SandboxFrame.Out { id: id, msg: WorkerOut.Storage { data: data } }
+        },
+        SandboxFrameType.OutWsConnect | SandboxFrameType.OutWsSend
+        | SandboxFrameType.OutWsClose => {
+            match sandbox_ws_decode_out(buf, id, typ, pos, end) {
+                .Some((f, np)) => { pos = np; f },
+                .None => return .None,
+            }
         },
     }
     if pos != end { return .None }

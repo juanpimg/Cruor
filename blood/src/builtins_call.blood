@@ -10,6 +10,7 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
             ix.printed.push(text)
             Value.Undefined
         },
+        .CryptoEntropyHex => ix.builtin_crypto_entropy_hex(args),
         .MathFloor => Value.Number(floor_num(ix.to_number(arg(args, 0)))),
         .MathAbs => Value.Number(abs_num(ix.to_number(arg(args, 0)))),
         .MathRound => Value.Number(floor_num(ix.to_number(arg(args, 0)) + 0.5)),
@@ -93,6 +94,7 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
             ix.push_prop(h, "message", Value.Str(msg))
             Value.Obj(h)
         },
+        .StrFromCharCode => ix.builtin_string_from_char_code(args),
         .StrCharAt => {
             let s = ix.to_js_string(this_v)
             let raw = ix.to_number(arg(args, 0))
@@ -214,7 +216,7 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
         .ObjectDefineProperties => ix.object_define_properties(args),
         .ObjectPropertyIsEnumerable => ix.object_property_is_enumerable(this_v, args),
         .JsonParse => ix.json_parse(arg(args, 0)),
-        .JsonStringify => ix.json_stringify(arg(args, 0)),
+        .JsonStringify => ix.json_stringify(arg(args, 0))?,
         .StrUpper => Value.Str(ascii_case(ix.to_js_string(this_v), true)),
         .StrLower => Value.Str(ascii_case(ix.to_js_string(this_v), false)),
         .StrTrim => Value.Str(ix.to_js_string(this_v).trim()),
@@ -255,6 +257,21 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
         .MathExp => Value.Number(std.f64.exp(ix.to_number(arg(args, 0)))),
         .MathTrunc => Value.Number(std.f64.trunc(ix.to_number(arg(args, 0)))),
         .MathSign => Value.Number(math_sign(ix.to_number(arg(args, 0)))),
+        .MathLog => Value.Number(std.f64.ln(ix.to_number(arg(args, 0)))),
+        .MathClz32 => {
+            let u = js_to_uint32(ix.to_number(arg(args, 0))).to_u64()
+            if u == 0u64 { Value.Number(32.0) } else {
+                let n: u64 = 0u64
+                let b: u64 = 31u64
+                loop {
+                    if (u & (1u64 << b)) != 0u64 { break }
+                    n += 1u64
+                    if b == 0u64 { break }
+                    b -= 1u64
+                }
+                Value.Number(n.to_f64())
+            }
+        },
         .ArrayFrom => ix.array_from(args)?,
         .ObjectEntries => ix.object_entries(arg(args, 0)),
         .ObjectValues => ix.object_values(arg(args, 0)),
@@ -288,7 +305,7 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
         .ArrJoin => match this_v {
             .Obj(h) => {
                 let sep = if args.len() > 0 { ix.to_js_string(arg(args, 0)) } else { "," }
-                Value.Str(ix.array_join(h, sep))
+                Value.Str(ix.array_join(h, sep, 0))
             },
             _ => Value.Undefined,
         },
@@ -337,13 +354,22 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
             },
             _ => Value.Undefined,
         },
+        .DynamicImport => ix.dynamic_import_builtin(args)?,
         // DOM bindings live in js_dom_builtins.blood so this file keeps its
         // language-level builtins only.
         .Eval => {
+            if !cruor.csp_allows_eval(cruor.Csp { policies: ix.csp_policies.clone() }) {
+                let err = ix.make_error("EvalError", "eval blocked by Content Security Policy")
+                fail JsError.Thrown { value: err }
+            }
             let src = ix.to_js_string(arg(args, 0))
             ix.eval_source(src)?
         },
         .IndirectEval => {
+            if !cruor.csp_allows_eval(cruor.Csp { policies: ix.csp_policies.clone() }) {
+                let err = ix.make_error("EvalError", "eval blocked by Content Security Policy")
+                fail JsError.Thrown { value: err }
+            }
             let src = ix.to_js_string(arg(args, 0))
             ix.eval_source_global(src)?
         },
@@ -376,6 +402,10 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
             Value.Obj(h)
         },
         .FunctionCtor => {
+            if !cruor.csp_allows_eval(cruor.Csp { policies: ix.csp_policies.clone() }) {
+                let err = ix.make_error("EvalError", "Function blocked by Content Security Policy")
+                fail JsError.Thrown { value: err }
+            }
             let params: Vec<Param> = []
             let body_src = ""
             if args.len() > 0 {
@@ -425,6 +455,16 @@ pub fn Interp.call_builtin(mut ix: Interp, b: Builtin, move this_v: Value, args:
         },
         .BigIntCtor => ix.bigint_ctor(args)?,
         .ReflectConstruct => ix.reflect_construct(args)?,
+        .SymbolFor => ix.symbol_for(args),
+        .ReflectGet => ix.reflect_get(args)?,
+        .ReflectSet => ix.reflect_set(args)?,
+        .ReflectHas => ix.reflect_has(args)?,
+        .ReflectOwnKeys => ix.object_get_own_property_names(arg(args, 0)),
+        .ReflectDeleteProperty => ix.reflect_delete(args),
+        .ReflectDefineProperty => ix.object_define_property([arg(args, 0), arg(args, 1), arg(args, 2)]),
+        .ReflectGetPrototypeOf => ix.object_get_prototype_of(arg(args, 0)),
+        .ObjectIsExtensible => Value.Bool(true),
+        .ObjectGetOwnPropertySymbols => ix.object_get_own_property_symbols(arg(args, 0)),
         .ProxyCtor => ix.proxy_ctor(args)?,
         .ProxyRevocable => ix.proxy_revocable(args)?,
         .ProxyRevoke => {

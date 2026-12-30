@@ -155,6 +155,55 @@ test "browser_interact: details toggle, checkbox toggle, select cycle, and zoom 
     }
 }
 
+test "browser_interact: dirty localStorage saves to owning page origin, not destination" {
+    provide { std.sys.MemFs } {
+        let owner = "https://owner.test/app/page.html".clone()
+        let dest = "https://dest.test/other".clone()
+        let sh = ScriptHost.from_html("<html><body><script>localStorage.setItem('k', 'v');</script></body></html>", 0u64)
+        let s = State.empty()
+        s.url = dest.clone()
+        s.page_url = owner.clone()
+        s.data_dir = "savedata".clone()
+        s.script_host = .Some(sh)
+        save_origin_storage_if_changed(mut s)
+        let sh_owner = ScriptHost.from_html("<html><body></body></html>", 0u64)
+        host_sync_location_and_storage(mut sh_owner, "savedata".clone(), owner.clone())
+        assert sh_owner.ix.eval_str_expr("String(localStorage.getItem('k'))") == "v"
+        let sh_dest = ScriptHost.from_html("<html><body></body></html>", 0u64)
+        host_sync_location_and_storage(mut sh_dest, "savedata".clone(), dest.clone())
+        assert sh_dest.ix.eval_str_expr("String(localStorage.getItem('k'))") == "null"
+    }
+}
+
+test "browser_interact: ui subresource materializer applies SameSite context and deny-private policy" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/x.css" },
+            200, http.ClientHeaders.new(), std.bytes.of_str("p{}")))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        let jar = apply_set_cookie_headers(CookieJar.new(),
+            ["l=1; Path=/; SameSite=Lax".clone(),
+             "s=1; Path=/; SameSite=Strict".clone(),
+             "n=1; Path=/; SameSite=None; Secure".clone()],
+            "https://tracker.other.test/", 0)
+        let d = Dom.new()
+        let root = d.add(.Document, "", NO_PARENT)
+        let link = d.add(.Element, "link", root)
+        d.set_attr(link, "rel", "stylesheet")
+        d.set_attr(link, "href", "https://tracker.other.test/x.css")
+        let img = d.add(.Element, "img", root)
+        d.set_attr(img, "src", "http://127.0.0.1/secret.png")
+        let saved = materialize_page_remote(d, "https://site.test/page.html", "",
+            ".cruor-nav-cache/uitest1", jar, 0)
+        assert saved == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        match sent[0].headers.get("Cookie") {
+            .Some(v) => assert v == "n=1",
+            .None => assert false,
+        }
+    }
+}
+
 test "browser_interact: typing in input sets needs_relayout and updates rendered layout" {
     let html = "<html><body><input name=\"q\" value=\"a\"></body></html>"
     let r = render_document_pure(html, 800, "")

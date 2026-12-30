@@ -1,0 +1,346 @@
+namespace cruor
+
+// ---------------------------------------------------------------------------
+// CSS Grid Layout Level 1 §7.2 / §8.5 / §10 / §12: style parsing hook and
+// container layout. Track sizing and placement live in grid.blood.
+
+fn grid_style_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+// One `grid-template-*` track token (CSS Grid §7.2). Percentages keep
+// their value and resolve against the grid content box at layout time.
+fn grid_style_token(tok: str, base: u64, ctx: UnitCtx) -> Option<GridStyleTrack> {
+    let t = ascii_lower(tok.trim())
+    if t == "auto" || t == "min-content" || t == "max-content" { .Some(GridStyleTrack.auto()) }
+    else if t.ends_with("%") {
+        let num = t[0..t.len() - 1].trim()
+        if num.len() == 0 || num.byte(0) < 48 || num.byte(0) > 57 { .None }
+        else {
+            let p = std.num.parse_u64(num) ?? 0
+            if p == 0 || p > 100 { .None }
+            else { .Some(GridStyleTrack.pct(p)) }
+        }
+    }
+    else if t.ends_with("fr") {
+        let num = t[0..t.len() - 2].trim()
+        if num.len() == 0 || num.byte(0) < 48 || num.byte(0) > 57 { .None }
+        else {
+            let n = std.num.parse_u64(num) ?? 0
+            if n > 0 { .Some(GridStyleTrack.fr(n)) } else { .None }
+        }
+    } else if t.starts_with("minmax(") && t.ends_with(")") {
+        // CSS Grid §7.2: minmax(<length>, <flex>) or minmax(<length>, <length>).
+        let inner = t[7..t.len() - 1]
+        let comma = inner.find(",") ?? return .None
+        let lo = inner[0..comma].trim()
+        let hi = inner[comma + 1..].trim()
+        let min_px = if lo == "auto" || lo == "min-content" || lo == "max-content" {
+            0
+        } else {
+            parse_len_ctx(lo, base, ctx)
+        }
+        if hi.ends_with("fr") {
+            let n = std.num.parse_u64(hi[0..hi.len() - 2].trim()) ?? 0
+            if n > 0 { .Some(GridStyleTrack.minmax(min_px, n)) } else { .None }
+        } else {
+            let max_px = parse_len_ctx(hi, base, ctx)
+            .Some(GridStyleTrack.px(if max_px > min_px { max_px } else { min_px }))
+        }
+    } else {
+        let px = parse_len_ctx(tok, base, ctx)
+        if px > 0 { .Some(GridStyleTrack.px(px)) } else { .None }
+    }
+}
+
+// Parses `grid-template-columns` / `grid-template-rows`, expanding `repeat()`
+// (CSS Grid §7.2.1) into the fixed 16-track Style storage. Percentage
+// tracks resolve against the grid content box at layout time.
+pub fn grid_style_parse_tracks(s: str, base: u64, ctx: UnitCtx) -> GridStyleTracks {
+    grid_style_parse_tracks_at(s, base, ctx, 0)
+}
+
+fn grid_style_parse_tracks_at(s: str, base: u64, ctx: UnitCtx, depth: u64) -> GridStyleTracks {
+    let out = GridStyleTracks.new()
+    if depth > 3 { return out }
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && grid_style_space(s.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        let parens: u64 = 0
+        while i < n {
+            let b = s.byte(i)
+            if b == 40 { parens += 1; i += 1 }
+            else if b == 41 && parens > 0 { parens -= 1; i += 1; if parens == 0 { break } }
+            else if parens == 0 && grid_style_space(b) { break }
+            else { i += 1 }
+        }
+        let tok = s[start..i]
+        if tok.len() > 7 && ascii_lower(tok[0..7]) == "repeat(" && tok.ends_with(")") {
+            let body = tok[7..tok.len() - 1]
+            let comma = body.find(",") ?? body.len()
+            let auto_repeat = ascii_lower(body[0..comma].trim())
+            if comma < body.len() && (auto_repeat == "auto-fit" || auto_repeat == "auto-fill") {
+                // CSS Grid §7.2.1: resolve the number of repetitions against
+                // the grid content box at layout time (grid_tracks_of).
+                let inner = grid_style_parse_tracks_at(body[comma + 1..], base, ctx, depth + 1)
+                if GridStyleTracks.len(inner) > 0 {
+                    let t = GridStyleTracks.at(inner, 0)
+                    let r = t
+                    r.auto_fit = t.min_px > 0
+                    out = GridStyleTracks.push(out, r)
+                }
+                continue
+            }
+            let times = std.num.parse_u64(body[0..comma].trim()) ?? 0
+            if comma < body.len() && times > 0 {
+                let inner = grid_style_parse_tracks_at(body[comma + 1..], base, ctx, depth + 1)
+                let rep: u64 = 0
+                while rep < times && GridStyleTracks.len(out) < GRID_STYLE_TRACK_CAP {
+                    let k: u64 = 0
+                    while k < GridStyleTracks.len(inner) {
+                        out = GridStyleTracks.push(out, GridStyleTracks.at(inner, k))
+                        k += 1
+                    }
+                    rep += 1
+                }
+                continue
+            }
+        }
+        if grid_style_token(tok, base, ctx) is .Some(t) {
+            out = GridStyleTracks.push(out, t)
+        }
+    }
+    out
+}
+
+// Hook for `apply_decl` in style_decl.blood (outside P2.3 ownership): applies
+// CSS Grid declarations to the computed style (CSS Grid §7.2, §8.3, CSS Gap 1 §3).
+pub fn Style.apply_grid_decl(mut s: Style, name: str, value: str, ctx: UnitCtx) {
+    let key = ascii_lower(value.trim())
+    if name == "display" {
+        if key == "grid" { s.display = .Grid }
+        else if key == "inline-grid" { s.display = .InlineGrid }
+    } else if name == "grid-template-columns" {
+        s.grid_cols = grid_style_parse_tracks(value, s.font_size, ctx)
+    } else if name == "grid-template-rows" {
+        s.grid_rows = grid_style_parse_tracks(value, s.font_size, ctx)
+    } else if name == "column-gap" { s.gap_x = parse_len_ctx(value, s.font_size, ctx) }
+    else if name == "row-gap" { s.gap_y = parse_len_ctx(value, s.font_size, ctx) }
+    else if name == "gap" {
+        let parts = value.trim().split(" ")
+        if parts.len() >= 2 {
+            s.gap_y = parse_len_ctx(parts[0].trim(), s.font_size, ctx)
+            s.gap_x = parse_len_ctx(parts[1].trim(), s.font_size, ctx)
+            s.gap = s.gap_y
+        } else {
+            let v = parse_len_ctx(value, s.font_size, ctx)
+            s.gap = v
+            s.gap_y = v
+            s.gap_x = v
+        }
+    } else if name == "grid-template-areas" {
+        s.grid_areas = grid_parse_areas(value)
+    } else if name == "grid-area" {
+        apply_grid_area(mut s, value)
+    } else if name == "grid-column" || name == "grid-row" {
+        let (start, span) = grid_parse_placement(value)
+        if name == "grid-column" { s.grid_column_start = start; s.grid_column_span = span }
+        else { s.grid_row_start = start; s.grid_row_span = span }
+    }
+}
+
+fn grid_tracks_of(t: GridStyleTracks, available: u64, gap: u64) -> Vec<GridTrack> {
+    let out: Vec<GridTrack> = []
+    let i: u64 = 0
+    while i < GridStyleTracks.len(t) {
+        let s = GridStyleTracks.at(t, i)
+        if s.auto_fit && s.min_px > 0 {
+            // CSS Grid §7.2.1: fit as many minmax(min, ..) tracks as possible.
+            let denom = s.min_px + gap
+            let rep = if denom == 0 { 1 } else { (available + gap) / denom }
+            let k: u64 = 0
+            while k < rep && out.len() < GRID_STYLE_TRACK_CAP {
+                out.push(GridTrack.new(s.fr == 0, s.size, s.fr))
+                k += 1
+            }
+        } else {
+            let size = if s.pct > 0 { available * s.pct / 100 } else { s.size }
+            out.push(GridTrack.new(s.is_auto, size, s.fr))
+        }
+        i += 1
+    }
+    out
+}
+
+// Anonymous grid item for a direct text child (CSS Grid §8). Lays out the
+// text run in a stretchable block box at the item's grid area.
+fn layout_grid_text_item(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, aw: u64, ah: u64, mut pending_abs: Vec<AbsoluteItem>, pos_cb: u64) -> (u64, u64) {
+    let ist = Style.resolve(styles[node], aw)
+    let idx = add_box(mut l, node, true, x, y, aw, 0, ist, "")
+    add_child(mut l, parent_box, idx)
+    let tokens: Vec<Token> = []
+    let groups: Vec<Style> = [Style.default()]
+    collect_tokens(d, styles, node, 0, 0, false, aw, mut groups, mut tokens)
+    let yy = y
+    let content_y = if tokens.len() > 0 {
+        layout_lines(mut l, d, styles, idx, tokens, groups, x, mut yy, aw, ist.text_align, false)
+    } else { y }
+    let content_h = if content_y > y { content_y - y } else { 0 }
+    let h: u64 = if ist.height > 0 { ist.height } else if ist.height_pct > 0 { ah } else { content_h }
+    l.boxes[idx].height = h
+    if ist.position == .Relative {
+        let (dx, dy) = relative_delta(ist)
+        shift_boxes(mut l, idx, dx, dy)
+    }
+    let target = if ah > ist.margin.vertical() { ah - ist.margin.vertical() } else { 0 }
+    if ist.height == 0 && ist.height_pct == 0 && target > l.boxes[idx].height {
+        l.boxes[idx].height = target
+    }
+    (aw, l.boxes[idx].height)
+}
+
+fn grid_measure_item(d: Dom, styles: Vec<Style>, node: u64, aw: u64, res: Resources, fonts: FontDb, depth: u64) -> (u64, u64) {
+    if d.kind(node) != .Text { return measure_node(d, styles, node, aw, res, fonts, depth) }
+    let tmp = Layout.new()
+    tmp.res = Resources.metrics_only(res)
+    tmp.fonts = fonts.clone()
+    tmp.measuring = true
+    tmp.depth = if depth < MAX_DOM_DEPTH - 16 { MAX_DOM_DEPTH - 16 } else { MAX_DOM_DEPTH }
+    let r = add_box(mut tmp, 0, true, 0, 0, aw, 0, Style.default(), "")
+    let pending: Vec<AbsoluteItem> = []
+    let (_, h) = layout_grid_text_item(mut tmp, d, styles, node, r, 0, 0, aw, 0, mut pending, r)
+    (aw, h)
+}
+
+fn grid_area_span(widths: Vec<u64>, gap: u64, start: u64, span: u64) -> u64 {
+    let total: u64 = 0
+    let k: u64 = 0
+    while k < span {
+        let i = start + k
+        if i < widths.len() { total += widths[i] }
+        if k + 1 < span { total += gap }
+        k += 1
+    }
+    total
+}
+
+// Lays a grid container and its items (CSS Grid §7.2, §8.5, §10, §12.6-12.7).
+// Track sizing uses grid_resolve; each item is laid out with its grid area as
+// containing block so auto-sized items stretch to the area minus margins.
+fn layout_grid(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, cb_width: u64, mut pending_abs: Vec<AbsoluteItem>, pos_cb: u64, cb_height: u64) -> u64 {
+    let st = Style.resolve(styles[node], cb_width)
+    let bx = border_x_of(st, x, cb_width)
+    let content_w = content_width_of(st, cb_width)
+    let content_x = bx + st.border.left + st.padding.left
+    let content_top = y + st.border.top + st.padding.top
+    let border_w = content_w + st.padding.horizontal() + st.border.horizontal()
+    let own_h = resolved_height(st, cb_height)
+    let idx = add_box(mut l, node, true, bx, y, border_w, 0, st, "")
+    add_child(mut l, parent_box, idx)
+    let child_cb = if st.position != .Static { idx } else { pos_cb }
+    let gap_x = Style.grid_column_gap(st)
+    let gap_y = Style.grid_row_gap(st)
+
+    // CSS Grid §8: element children and non-empty direct text runs are grid
+    // items (text runs become anonymous items).
+    let items: Vec<u64> = []
+    for i in 0..d.child_count(node) {
+        let c = d.child(node, i)
+        if d.kind(c) == .Text {
+            if d.text(c).trim().len() > 0 { items.push(c) }
+            continue
+        }
+        if d.kind(c) != .Element { continue }
+        if styles[c].display == .None { continue }
+        if styles[c].position == .Absolute || styles[c].position == .Fixed {
+            let acb = if styles[c].position == .Fixed { l.root } else { child_cb }
+            pending_abs.push(AbsoluteItem { node: c, cb: acb, sx: content_x, sy: content_top })
+            continue
+        }
+        items.push(c)
+    }
+    let requests: Vec<GridRequest> = []
+    for it in items {
+        let ist = styles[it]
+        requests.push(grid_item_request(st, ist))
+    }
+    let col_tracks = grid_tracks_of(st.grid_cols, content_w, gap_x)
+    while col_tracks.len() < st.grid_areas.cols { col_tracks.push(GridTrack.new(false, 0, 1)) }
+    let (areas, ncols, nrows) = grid_place_items(requests, col_tracks.len())
+    // shortcut: implicit columns are 1fr and multi-row spans contribute their
+    // height to the first row only, raise with CSS Grid §12.6 span distribution.
+    while col_tracks.len() < ncols { col_tracks.push(GridTrack.new(false, 0, 1)) }
+    let col_widths = grid_resolve(col_tracks, content_w, gap_x)
+
+    // Content-based hints for auto rows (CSS Grid §12.5-12.6).
+    let row_hints: Vec<u64> = []
+    let k: u64 = 0
+    while k < nrows { row_hints.push(0); k += 1 }
+    let i: u64 = 0
+    while i < items.len() {
+        let a = areas[i]
+        let aw = grid_area_span(col_widths, gap_x, a.col, a.col_span)
+        let (_, mh) = grid_measure_item(d, styles, items[i], aw, l.res, l.fonts, l.depth)
+        let hint = mh + styles[items[i]].margin.vertical()
+        if a.row < row_hints.len() && hint > row_hints[a.row] { row_hints[a.row] = hint }
+        i += 1
+    }
+    let row_avail = if own_h > st.padding.vertical() + st.border.vertical() {
+        own_h - st.padding.vertical() - st.border.vertical()
+    } else { 0 }
+    let row_tracks = grid_tracks_of(st.grid_rows, row_avail, gap_y)
+    while row_tracks.len() < nrows { row_tracks.push(GridTrack.new(true, 0, 0)) }
+    k = 0
+    while k < row_tracks.len() {
+        let hint = if k < row_hints.len() { row_hints[k] } else { 0 }
+        let t = row_tracks[k]
+        if t.auto || (own_h == 0 && t.fr > 0) {
+            row_tracks[k] = GridTrack.new(true, hint, 0)
+        }
+        k += 1
+    }
+    let row_heights = grid_resolve(row_tracks, row_avail, gap_y)
+    let content_h = grid_area_span(row_heights, gap_y, 0, row_heights.len())
+
+    i = 0
+    while i < items.len() {
+        let it = items[i]
+        let a = areas[i]
+        let ix = content_x + grid_offset(col_widths, gap_x, a.col)
+        let iy = content_top + grid_offset(row_heights, gap_y, a.row)
+        let aw = grid_area_span(col_widths, gap_x, a.col, a.col_span)
+        let ah = grid_area_span(row_heights, gap_y, a.row, a.row_span)
+        let ist = Style.resolve(styles[it], aw)
+        if d.kind(it) == .Text {
+            let _ = layout_grid_text_item(mut l, d, styles, it, idx, ix, iy, aw, ah, mut pending_abs, child_cb)
+            i += 1
+            continue
+        }
+        let before = l.boxes.len()
+        layout_node(mut l, d, styles, it, idx, ix, iy, aw, mut pending_abs, child_cb, ah)
+        if ist.position == .Relative {
+            let (dx, dy) = relative_delta(ist)
+            shift_boxes(mut l, before, dx, dy)
+        }
+        if ist.height == 0 && ist.height_pct == 0 {
+            let target = if ah > ist.margin.vertical() { ah - ist.margin.vertical() } else { 0 }
+            if target > 0 { set_box_height(mut l, before, it, target) }
+        }
+        i += 1
+    }
+    let total_h = if own_h > 0 { own_h } else { content_h }
+    l.boxes[idx].height = total_h + st.padding.vertical() + st.border.vertical()
+    y + l.boxes[idx].height
+}
+
+/// Placement request of one item inside `container`.
+pub fn grid_item_request(container: Style, item: Style) -> GridRequest {
+    if item.grid_area_name != 0 {
+        match GridNamedAreas.find(container.grid_areas, item.grid_area_name) {
+            .Some(a) => return GridRequest.new(a.col.to_u64() + 1, (a.col_end - a.col).to_u64(), a.row.to_u64() + 1, (a.row_end - a.row).to_u64()),
+            .None => {},
+        }
+    }
+    GridRequest.new(item.grid_column_start, item.grid_column_span, item.grid_row_start, item.grid_row_span)
+}

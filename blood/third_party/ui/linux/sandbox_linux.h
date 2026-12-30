@@ -1,5 +1,5 @@
 /* C prototypes for the Cruor Linux sandbox FFI backend
- * (linux/sandbox_linux.c, #33, WP P0.1 + WP P0.5 + WP P0.7d).
+ * (linux/sandbox_linux.c, linux/sandbox_seccomp.c, #33, WP P0.1 + WP P0.5 + WP P0.7d).
  *
  * `blood_cruor_landlock_version` returns the kernel Landlock ABI version, or 0
  * when Landlock is unavailable.
@@ -8,7 +8,10 @@
  * the paths passed in `buf` (a sequence of [flags:uint8_t][path:NUL] records,
  * bit 0 = writable, bit 1 = executable, otherwise read-only) and then applies
  * process hardening (PR_SET_DUMPABLE=0, PR_SET_PDEATHSIG=SIGKILL, rlimits and
- * a deny-by-default seccomp-BPF filter). When `allow_network == 0` and ABI >= 4,
+ * a deny-by-default seccomp-BPF filter). An empty buffer (`len == 0`) installs
+ * a zero-rule domain that denies all handled filesystem access; callers must
+ * only pass it for an explicit deny-all-filesystem policy. When
+ * `allow_network == 0` and ABI >= 4,
  * `handled_access_net` handles TCP bind/connect with no allow rules and seccomp
  * additionally rejects network syscalls with EACCES; ABI < 4 fails closed with
  * -2 instead of installing a partial domain. When `allow_network != 0`,
@@ -62,6 +65,11 @@ int64_t blood_cruor_landlock_apply(
     uint64_t len,
     uint64_t allow_network
 );
+
+/* Installs the SIGSYS logger and the deny-by-default seccomp-BPF allowlist in
+ * sandbox_seccomp.c. Denied syscalls trap with SIGSYS and log only their number
+ * to stderr. Returns CRUOR_HARDEN_OK or a negative CRUOR_HARDEN_ERR_* code. */
+int64_t blood_cruor_install_sandbox_seccomp(uint64_t allow_network);
 
 /* Installs dumpable=0, pdeathsig=SIGKILL, RLIMIT_CORE=0, RLIMIT_NOFILE,
  * RLIMIT_AS, no_new_privs and a seccomp-BPF allowlist. `as_limit_bytes == 0`

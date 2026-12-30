@@ -283,9 +283,13 @@ fn leading_parents(path: str) -> u64 {
 /// True when `candidate` lies inside the document directory `base`.
 pub fn path_within(base: str, candidate: str) -> bool {
     if candidate.len() == 0 || has_url_scheme(candidate) { return false }
-    if base.len() == 0 || base == "/" { return true }
+    // Fail closed: an empty base (e.g. a nav-cache dir collapsed by
+    // resource_root) cannot prove containment of any candidate.
+    if base.len() == 0 { return false }
+    if base == "/" { return candidate.starts_with("/") }
+    if leading_parents(candidate.clone()) > leading_parents(base.clone()) { return false }
     let b = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
-    if b.len() == 0 { return true }
+    if b.len() == 0 { return false }
     candidate == b || candidate.starts_with("${b}/")
 }
 
@@ -314,7 +318,7 @@ pub fn effective_base(d: Dom, input_path: str) -> str {
             let href = d.attr(i, "href") ?? ""
             if href.len() > 0 && !is_data_uri(href) && !has_url_scheme(href) {
                 let resolved = resolve_ref(base, href)
-                if resolved.len() > 0 && path_within(base, resolved) { return resolved }
+                if resolved.len() > 0 && (base.len() == 0 || path_within(base, resolved)) { return resolved }
             }
             return base
         }
@@ -333,15 +337,12 @@ fn file_within_limit(path: str) -> bool needs { std.sys.Fs } {
     st.len <= RESOURCE_MAX_BYTES
 }
 
-fn read_text_file(path: str) -> str needs { std.sys.Fs } {
-    if !file_within_limit(path) { return "" }
-    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+fn read_text_file(root: str, path: str) -> str needs { std.sys.Fs } {
+    local_read_text(root, path, RESOURCE_MAX_BYTES)
 }
 
-fn read_binary_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
-    let empty: Vec<u8> = []
-    if !file_within_limit(path) { return empty }
-    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => empty }
+fn read_binary_file(root: str, path: str) -> Vec<u8> needs { std.sys.Fs } {
+    local_read_bytes(root, path, RESOURCE_MAX_BYTES)
 }
 
 /// Text of a stylesheet reference: data: URI payload, remote cache text or
@@ -349,10 +350,19 @@ fn read_binary_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
 pub fn load_text(base: str, reference: str) -> str needs { std.sys.Fs } {
     let r = reference.trim()
     if is_data_uri(r) { return data_uri_text(r) }
-    if is_remote_ref(r) || is_nav_cache_dir(base) { return read_text_file(nav_subres_cache_path(base, r)) }
+    if is_remote_ref(r) {
+        let path = nav_subres_cache_path(base.clone(), r)
+        if path.len() == 0 { return "" }
+        return read_text_file(remote_cache_root_default(), path)
+    }
+    if is_nav_cache_dir(base) {
+        let path = nav_subres_cache_path(base.clone(), r)
+        if path.len() == 0 { return "" }
+        return read_text_file(base.clone(), path)
+    }
     let path = resolve_ref(base, r)
     if path.len() == 0 { return "" }
-    read_text_file(path)
+    read_text_file(base.clone(), path)
 }
 
 /// Decodes an image reference (data: URI, remote cache or local file). A 0x0
@@ -362,12 +372,15 @@ pub fn load_image(base: str, reference: str) -> Image needs { std.sys.Fs } {
     let bytes: Vec<u8> = if is_data_uri(r) {
         data_uri_bytes(r)
     } else {
-        let path = if is_remote_ref(r) || is_nav_cache_dir(base) { nav_subres_cache_path(base, r) } else { resolve_ref(base, r) }
+        let remote = is_remote_ref(r)
+        let path = if remote || is_nav_cache_dir(base) { nav_subres_cache_path(base.clone(), r) } else { resolve_ref(base, r) }
         if path.len() == 0 {
             let none: Vec<u8> = []
             none
+        } else if remote {
+            read_binary_file(remote_cache_root_default(), path)
         } else {
-            read_binary_file(path)
+            read_binary_file(base.clone(), path)
         }
     }
     if bytes.len() == 0 { return empty_image() }
@@ -383,80 +396,21 @@ pub fn load_images(d: Dom, base: str) -> Resources needs { std.sys.Fs } {
     load_images_vp(d, base, Viewport.new(1024, 600))
 }
 
+/// Same images as `load_images_vp`, reusing the cascade already computed for
+/// `sheet`, unless the document's CSP filters that stylesheet.
+pub fn load_images_reusing(d: Dom, base: str, vp: Viewport, sheet: str, rules: Vec<Rule>, styles: Vec<Style>) -> Resources needs { std.sys.Fs } {
+    let csp = csp_from_header_and_dom("".clone(), d.clone())
+    if csp_filter_css(sheet.clone(), csp, base.clone()) != sheet { return load_images_vp(d, base, vp) }
+    load_images_with_styles(d, base, vp, rules, styles)
+}
+
 /// Viewport-aware image loading: @media rules in stylesheets, CSS backgrounds
 /// and list-style-image resolve against `vp` instead of a fixed 1024x600.
 pub fn load_images_vp(d: Dom, base: str, vp: Viewport) -> Resources needs { std.sys.Fs } {
-    let sheet = load_sheet_with_imports(d, base.clone(), vp)
-    let rules = parse_stylesheet(sheet)
+    let csp = csp_from_header_and_dom("".clone(), d.clone())
+    let sheet = csp_filter_css(load_sheet_with_imports(d, base.clone(), vp), csp, base.clone())
+    let rules = parse_stylesheet(sheet, vp)
     let styles = compute_all_vp(d, rules.clone(), vp)
     load_images_with_styles(d, base, vp, rules, styles)
 }
 
-// ---------- painting ----------
-
-fn blend_px(sc: u8, sa: u64, dc: u8, da: u64, out_a: u64) -> u8 {
-    ((sc.to_u64() * sa + dc.to_u64() * da * (255 - sa) / 255) / out_a).to_u8()
-}
-
-// Nearest-neighbour scaled blit of one decoded image, alpha-blended and
-// clipped to the canvas. The sampling uses the full (w, h) even when clipped.
-fn blit_image(mut c: Canvas, img: Image, x: u64, y: u64, w: u64, h: u64) {
-    if img.width == 0 || img.height == 0 || w == 0 || h == 0 || x >= c.width || y >= c.height { return }
-    let vis_w = if w > c.width - x { c.width - x } else { w }
-    let vis_h = if h > c.height - y { c.height - y } else { h }
-    let iw = img.width
-    let ih = img.height
-    let row: u64 = 0
-    while row < vis_h {
-        let dy = y + row
-        if dy < c.clip_y0 || dy >= c.clip_y1 { row += 1; continue }
-        let sy = row * ih / h
-        let col: u64 = 0
-        while col < vis_w {
-            let dx = x + col
-            if dx < c.clip_x0 || dx >= c.clip_x1 { col += 1; continue }
-            let sx = col * iw / w
-            let si = (sy * iw + sx) * 4
-            let sa = img.pixels[si + 3].to_u64()
-            if sa > 0 {
-                let di = (dy * c.width + dx) * 4
-                let sr = img.pixels[si]
-                let sg = img.pixels[si + 1]
-                let sb = img.pixels[si + 2]
-                if sa == 255 {
-                    c.pixels[di] = sr
-                    c.pixels[di + 1] = sg
-                    c.pixels[di + 2] = sb
-                    c.pixels[di + 3] = 255
-                } else {
-                    let dr = c.pixels[di]
-                    let dg = c.pixels[di + 1]
-                    let db = c.pixels[di + 2]
-                    let da = c.pixels[di + 3].to_u64()
-                    let out_a = sa + da * (255 - sa) / 255
-                    if out_a > 0 {
-                        c.pixels[di] = blend_px(sr, sa, dr, da, out_a)
-                        c.pixels[di + 1] = blend_px(sg, sa, dg, da, out_a)
-                        c.pixels[di + 2] = blend_px(sb, sa, db, da, out_a)
-                        c.pixels[di + 3] = out_a.to_u8()
-                    }
-                }
-            }
-            col += 1
-        }
-        row += 1
-    }
-}
-
-/// Draws the image registered for `node` scaled into the w x h box at
-/// (x, y) with nearest-neighbour sampling, alpha-blended onto the canvas.
-pub fn Resources.paint_image(r: Resources, mut c: Canvas, node: u64, x: u64, y: u64, w: u64, h: u64) {
-    if !r.has_image(node) || w == 0 || h == 0 { return }
-    blit_image(mut c, r.images[node], x, y, w, h)
-}
-
-/// Draws one CSS background-image tile registered for `node`.
-pub fn Resources.paint_bg_image(r: Resources, mut c: Canvas, node: u64, x: u64, y: u64, w: u64, h: u64) {
-    if !r.has_bg_image(node) || w == 0 || h == 0 { return }
-    blit_image(mut c, r.bg_images[node], x, y, w, h)
-}

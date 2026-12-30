@@ -1,0 +1,259 @@
+namespace cruor
+
+// Pure tests for the isolated renderer protocol/meta/policy helpers.
+
+test "isolation protocol round-trips load, resource, event and result frames" {
+    let html = std.bytes.of_str("<html><body>ok</body></html>")
+    let ins: Vec<WorkerIn> = [
+        WorkerIn.Load { html: html.clone(), url: "https://a.test/p", base: ".cruor-nav-cache/x", width: 800u32, height: 600u32, now_ms: 42u64, storage: "{}".clone(), csp: "script-src 'none'".clone() },
+        WorkerIn.Resource { req_id: 9u64, kind: 0u32, status: 0u32, url: "https://a.test/a.css".clone(), local_path: ".cruor-nav-cache/x/a.css".clone(), bytes: std.bytes.of_str("p{}") },
+        WorkerIn.Event { kind: "click".clone(), x: 12i64, y: -3i64, value: "".clone(), now_ms: 99u64 },
+    ]
+    let i: u64 = 0
+    while i < ins.len() {
+        let buf = sandbox_frame_encode_in(i + 1u64, ins[i].clone())
+        match sandbox_frame_decode_in(buf.clone()) {
+            .Some((id, msg, consumed)) => {
+                assert id == i + 1u64
+                assert consumed == buf.len()
+                assert msg == ins[i]
+            }
+            .None => assert false,
+        }
+        i += 1u64
+    }
+    let outs: Vec<WorkerOut> = [
+        WorkerOut.Request { req_id: 3u64, kind: 1u32, context: "https://a.test/p".clone(), url: "img.png".clone() },
+        WorkerOut.Doc { meta: "{}".clone() },
+        WorkerOut.Pixels { w: 2u32, h: 2u32, offset: 0u32, total: 16u32, bytes: [1u8, 2u8, 3u8] },
+        WorkerOut.Storage { data: "{}".clone() },
+    ]
+    let j: u64 = 0
+    while j < outs.len() {
+        let buf = sandbox_frame_encode_out(j + 7u64, outs[j].clone())
+        match sandbox_frame_decode_out(buf.clone()) {
+            .Some((id, msg, consumed)) => {
+                assert id == j + 7u64
+                assert consumed == buf.len()
+                assert msg == outs[j]
+            }
+            .None => assert false,
+        }
+        j += 1u64
+    }
+}
+
+test "isolation meta round-trips utf-8 metadata and form request" {
+    let r = render_document_pure(
+        "<html><head><title>· Hola</title></head><body><a href=\"/x\">link</a><form action=\"/go\"><input name=\"q\" value=\"v\"><button>Go</button></form></body></html>".clone(),
+        400u64, "".clone(),
+    )
+    let form = FormRequest { method: "POST".clone(), url: "https://a.test/go".clone(), content_type: "application/x-www-form-urlencoded".clone(), body: "q=v".clone() }
+    let encoded = iso_meta_encode_with_form(r.clone(), Option.Some(form.clone()))
+    assert encoded.len() <= ISO_META_MAX_BYTES
+    let meta = match iso_meta_decode(encoded) {
+        .Some(m) => m,
+        .None => { assert false; return }
+    }
+    assert meta.title == "· Hola"
+    assert meta.width == r.width && meta.height == r.height
+    assert meta.links.len() == r.links.len()
+    assert meta.controls.len() == r.controls.len()
+    assert meta.hit_boxes.len() == r.hit_boxes.len()
+    assert meta.form is .Some(f) && f.method == "POST" && f.url == "https://a.test/go" && f.body == "q=v"
+}
+
+test "isolation meta decode rejects invalid, oversized and out-of-range input" {
+    assert iso_meta_decode("").is_none()
+    assert iso_meta_decode("not json").is_none()
+    assert iso_meta_decode("{}").is_none()
+    assert iso_meta_decode("[]").is_none()
+    assert iso_meta_decode(std.text.repeat("x", ISO_META_MAX_BYTES + 1u64)).is_none()
+    let bad_title = "{\"title\":1,\"width\":10,\"height\":10,\"has_scripts\":false,\"scripts_run\":0,\"script_error\":\"\",\"links\":[],\"controls\":[],\"hit_boxes\":[],\"form\":null}"
+    assert iso_meta_decode(bad_title).is_none()
+    let bad_width = "{\"title\":\"t\",\"width\":999999,\"height\":10,\"has_scripts\":false,\"scripts_run\":0,\"script_error\":\"\",\"links\":[],\"controls\":[],\"hit_boxes\":[],\"form\":null}"
+    assert iso_meta_decode(bad_width).is_none()
+    let bad_link = "{\"title\":\"t\",\"width\":10,\"height\":10,\"has_scripts\":false,\"scripts_run\":0,\"script_error\":\"\",\"links\":[[1,2,3]],\"controls\":[],\"hit_boxes\":[],\"form\":null}"
+    assert iso_meta_decode(bad_link).is_none()
+    let bad_form = "{\"title\":\"t\",\"width\":10,\"height\":10,\"has_scripts\":false,\"scripts_run\":0,\"script_error\":\"\",\"links\":[],\"controls\":[],\"hit_boxes\":[],\"form\":{\"method\":\"DELETE\",\"url\":\"x\",\"content_type\":\"\",\"body\":\"\"}}"
+    assert iso_meta_decode(bad_form).is_none()
+    let ok = "{\"title\":\"t\",\"width\":10,\"height\":10,\"has_scripts\":false,\"scripts_run\":0,\"script_error\":\"\",\"links\":[],\"controls\":[],\"hit_boxes\":[],\"form\":null}"
+    assert iso_meta_decode(ok) is .Some(_)
+}
+
+test "isolation resource policy helpers reject escapes and cap kinds" {
+    assert iso_text_field_ok("a.css", 16u64)
+    assert !iso_text_field_ok("", 16u64)
+    assert !iso_text_field_ok("a\nb", 16u64)
+    assert !iso_text_field_ok(std.text.repeat("a", 17u64), 16u64)
+    assert iso_path_confined("fixtures", "fixtures/a.css")
+    assert !iso_path_confined("fixtures", "fixtures/../secret.css")
+    assert !iso_path_confined("fixtures", "/etc/passwd")
+    assert iso_path_confined("", "a.css")
+    assert !iso_path_confined("", "../a.css")
+    assert iso_max_resource_bytes(ISO_KIND_SCRIPT) == 8u64 * 1024u64 * 1024u64
+    assert iso_max_resource_bytes(ISO_KIND_CSS) == 2u64 * 1024u64 * 1024u64
+    assert iso_max_resource_bytes(ISO_KIND_FONT) == ISO_MAX_RESOURCE_BYTES
+}
+
+test "isolation error page is a local non-empty render" {
+    let r = iso_error_page(640u64)
+    assert r.width == 640u64
+    assert r.height > 0u64
+    assert r.pixels.len() == r.width * r.height * 4u64
+    assert r.title.contains("renderer error")
+    let empty = IsoLoaded.empty()
+    assert empty.session is .None
+    assert empty.form is .None
+}
+
+test "hostile child: truncated and giant frames are rejected" {
+    let ping = sandbox_frame_encode_out(1u64, WorkerOut.Pong)
+    let cut: Vec<u8> = []
+    let i: u64 = 0u64
+    while i + 1u64 < ping.len() {
+        cut.push(ping[i])
+        i += 1u64
+    }
+    assert sandbox_frame_decode(cut.clone()).is_none()
+    let c = WorkerClient.new()
+    assert worker_client_ingest(mut c, cut.view_of())
+    assert c.pending_len() > 0u64
+    assert c.queued_len() == 0u64
+    let giant: Vec<u8> = []
+    let n = SANDBOX_MAX_FRAME_BYTES + 1u64
+    giant.push((n & 0xFFu64).to_u8())
+    giant.push(((n >> 8u64) & 0xFFu64).to_u8())
+    giant.push(((n >> 16u64) & 0xFFu64).to_u8())
+    giant.push(((n >> 24u64) & 0xFFu64).to_u8())
+    assert sandbox_frame_decode(giant.clone()).is_none()
+    let c2 = WorkerClient.new()
+    assert !worker_client_ingest(mut c2, giant.view_of())
+    assert c2.pending_len() == 0u64 && c2.queued_len() == 0u64
+}
+
+test "hostile child: unknown tags and kinds are rejected" {
+    let buf = sandbox_frame_encode_out(1u64, WorkerOut.Pong)
+    buf[5u64] = 0xFEu8
+    assert sandbox_frame_decode(buf.clone()).is_none()
+    assert sandbox_frame_type(0xFEu8).is_none()
+    assert iso_kind_valid(ISO_KIND_CSS)
+    assert iso_kind_valid(ISO_KIND_FETCH)
+    assert !iso_kind_valid(ISO_KIND_FETCH + 1u32)
+    assert !iso_kind_valid(999u32)
+    let bad = "{\"title\":\"t\",\"width\":10,\"height\":10,\"has_scripts\":false,\"scripts_run\":0,\"script_error\":\"\",\"links\":[[1,2,3,4,\"x\",99]],\"controls\":[],\"hit_boxes\":[],\"form\":null}"
+    assert iso_meta_decode(bad).is_none()
+}
+
+test "hostile child: false origin contexts and excess requests are refused" {
+    let served: Vec<str> = ["https://cdn.test/style.css".clone()]
+    assert iso_context_known(served.clone(), "".clone(), "https://a.test/page".clone(), "d".clone())
+    assert iso_context_known(served.clone(), "https://cdn.test/style.css".clone(), "https://a.test/page".clone(), "d".clone())
+    assert !iso_context_known(served.clone(), "https://a.test/style.css".clone(), "https://a.test/page".clone(), "d".clone())
+    assert !iso_context_known(served, "d/sub/x.css".clone(), "https://a.test/page".clone(), "d".clone())
+    assert iso_request_count_ok(0u64)
+    assert iso_request_count_ok(ISO_MAX_REQUESTS)
+    assert !iso_request_count_ok(ISO_MAX_REQUESTS + 1u64)
+    assert iso_request_bytes_ok(0u64, ISO_MAX_TOTAL_BYTES)
+    assert !iso_request_bytes_ok(ISO_MAX_TOTAL_BYTES, 1u64)
+    assert !iso_request_bytes_ok(ISO_MAX_TOTAL_BYTES - 1u64, 2u64)
+    assert !iso_request_bytes_ok(ISO_MAX_TOTAL_BYTES + 1u64, 0u64)
+}
+
+test "hostile child: metadata round-trips storage and timer flags" {
+    let r = render_document_pure("<html><body><p>x</p></body></html>".clone(), 200u64, "".clone())
+    let enc = iso_meta_encode_full(r.clone(), Option.None, true)
+    let m = match iso_meta_decode(enc) {
+        .Some(v) => v,
+        .None => { assert false; return }
+    }
+    assert m.has_timers
+    assert m.form is .None
+    let empty = IsoLoaded.empty()
+    assert empty.storage == "" && !empty.has_timers
+}
+
+test "hostile child: parent fetch uses its own origin and enforces CORS" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://app.test/api".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("OK")))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://evil.test/x".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("NO")))
+    provide { http.Client.Stub(move cfg) } {
+        let jar = CookieJar.new()
+        let (same, _) = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "https://app.test/api".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert same.ok && same.status == 200u16 && (std.text.from_utf8(same.body) ?? "") == "OK"
+        let (cross, _) = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "https://evil.test/x".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !cross.ok && cross.error.contains("CORS")
+        let (bad_method, _) = iso_parent_fetch("https://app.test/page".clone(), jar, 0u64, false, [], "https://app.test/api".clone(), "TRACE".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !bad_method.ok
+    }
+}
+
+fn isot_hdrs(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs { h.append(p.0.clone(), p.1.clone()) ?? () }
+    h
+}
+
+fn isot_req_cookie(req: http.ClientRequest) -> str {
+    match req.headers.get("Cookie") {
+        .Some(v) => v.clone(),
+        .None => "".clone(),
+    }
+}
+
+test "hostile child: fetch enforces mixed content, CSP connect-src and IP policy" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "http://127.0.0.1/ok".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("OK")))
+    provide { http.Client.Stub(move cfg) } {
+        let jar = CookieJar.new()
+        let (mixed, _) = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "http://app.test/x".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !mixed.ok && mixed.error.contains("Mixed Content")
+        let csp = csp_from_header_and_dom("connect-src 'self'".clone(), parse(""))
+        let (blocked, _) = iso_parent_fetch("https://app.test/page".clone(), jar.clone(), 0u64, false, [], "https://api.test/x".clone(), "GET".clone(), [], [], "same-origin".clone(), csp)
+        assert !blocked.ok && blocked.error.contains("CSP")
+        let (private_blocked, _) = iso_parent_fetch("http://app.test/page".clone(), jar.clone(), 0u64, false, [], "http://127.0.0.1/ok".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !private_blocked.ok && private_blocked.error.contains("Private")
+        let (private_ok, _) = iso_parent_fetch("http://app.test/page".clone(), jar.clone(), 0u64, true, [], "http://127.0.0.1/ok".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !private_ok.error.contains("Private")
+        let (meta_blocked, _) = iso_parent_fetch("http://app.test/page".clone(), jar, 0u64, true, [], "http://169.254.169.254/latest".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !meta_blocked.ok
+    }
+}
+
+test "hostile child: fetch credentials, Set-Cookie and HttpOnly isolation" {
+    let set_hdrs = isot_hdrs([
+        ("Set-Cookie", "sid=secret; Path=/; HttpOnly".clone()),
+        ("Content-Type", "text/plain".clone()),
+    ])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://app.test/set".clone() }, 200u16, set_hdrs, std.bytes.of_str("set")))
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://app.test/check".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("ok")))
+    provide { http.Client.Stub(move cfg) } {
+        let (first, jar1) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://app.test/set".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert first.ok
+        assert !first.headers_json.contains("sid") && !first.headers_json.contains("set-cookie")
+        let has_sid = false
+        for c in jar1.cookies { if c.name == "sid" && c.value == "secret" { has_sid = true } }
+        assert has_sid
+        let (_, _) = iso_parent_fetch("https://app.test/page".clone(), jar1.clone(), 0u64, false, [], "https://app.test/check".clone(), "GET".clone(), [], [], "omit".clone(), csp_empty())
+        let (_, _) = iso_parent_fetch("https://app.test/page".clone(), jar1.clone(), 0u64, false, [], "https://app.test/check".clone(), "GET".clone(), [], [], "same-origin".clone(), csp_empty())
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3u64
+        assert isot_req_cookie(sent[1].clone()) == ""
+        assert isot_req_cookie(sent[2].clone()).contains("sid=secret")
+        let (_, jar_omit) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://app.test/set".clone(), "GET".clone(), [], [], "omit".clone(), csp_empty())
+        assert jar_omit.cookies.len() == 0u64
+    }
+}
+
+test "hostile child: fetch CORS preflight and response blocks false origins" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: "https://api.test/data".clone() }, 200u16, http.ClientHeaders.new(), std.bytes.of_str("NO")))
+    provide { http.Client.Stub(move cfg) } {
+        let (cross, _) = iso_parent_fetch("https://app.test/page".clone(), CookieJar.new(), 0u64, false, [], "https://api.test/data".clone(), "PUT".clone(), [], [], "same-origin".clone(), csp_empty())
+        assert !cross.ok && (cross.error.contains("CORS") || cross.error.contains("preflight"))
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert sent[0].method is http.Method.Options
+    }
+}

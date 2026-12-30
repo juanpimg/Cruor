@@ -1,0 +1,92 @@
+namespace cruor
+
+// --isolation-compare and the state it builds from a loaded document.
+
+/// Compares the legacy in-process render with the isolated renderer for one
+/// local/remote document (pixels, metadata and a typing interaction).
+pub fn iso_compare_cli(page: str, width: u64) -> u8 needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess, std.sys.Stdio, std.sys.Random } {
+    let w: u64 = if width > 0u64 { width } else { 1000u64 }
+    let base_state = State.empty()
+    base_state.view_w = w
+    let (s1, a) = load_target_cached_policy(mut base_state.clone(), page.clone(), false, [])
+    let (s2, b) = load_target_cached_isolated(mut base_state.clone(), page.clone(), false, [], "Downloads".clone())
+    let dims_ok = a.width == b.width && a.height == b.height && a.pixels.len() == b.pixels.len()
+    let changed = iso_pixel_diff(a.pixels.clone(), b.pixels.clone(), dims_ok)
+    let links_ok = a.links.len() == b.links.len()
+    let controls_ok = a.controls.len() == b.controls.len()
+    let hits_ok = a.hit_boxes.len() == b.hit_boxes.len()
+    let title_ok = a.title == b.title
+    let controls_a = a.controls.clone()
+    let sa = iso_state_from_loaded(s1, move a)
+    let sb = iso_state_from_loaded(s2, move b)
+    let inter_ok = true
+    let inter_note = "none".clone()
+    let typed = false
+    for ctrl in controls_a.clone() {
+        if (ctrl.tag == "input" || ctrl.tag == "textarea") && ctrl.kind != "checkbox" && ctrl.kind != "submit" && ctrl.kind != "button" {
+            sa.focused_control = Option.Some(ctrl.clone())
+            sb.focused_control = Option.Some(ctrl.clone())
+            let _ = handle_form_key(mut sa, ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, false)
+            if sa.needs_relayout {
+                sa.needs_relayout = false
+                relayout_script_dom(mut sa)
+            }
+            let jar = sb.jar.clone()
+            let _ = iso_browser_key(mut sb, ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, false, jar)
+            inter_ok = sa.width == sb.width && sa.height == sb.height && iso_pixel_diff(sa.pixels.clone(), sb.pixels.clone(), true) == 0u64
+            inter_note = "type".clone()
+            typed = true
+            break
+        }
+    }
+    for ctrl in controls_a {
+        if ctrl.tag == "button" && ctrl.kind == "button" {
+                let cx = (ctrl.x + ctrl.w / 2u64).to_f32()
+                let cy = (ctrl.y + ctrl.h / 2u64).to_f32()
+                browser_handle_click(mut sa, cx, cy)
+                if sa.needs_relayout {
+                    sa.needs_relayout = false
+                    relayout_script_dom(mut sa)
+                }
+                let jar = sb.jar.clone()
+                let _ = iso_browser_click(mut sb, cx, cy, jar)
+                inter_ok = inter_ok && sa.width == sb.width && sa.height == sb.height && iso_pixel_diff(sa.pixels.clone(), sb.pixels.clone(), true) == 0u64
+                inter_note = if typed { "type+click".clone() } else { "click".clone() }
+                break
+            }
+    }
+    iso_close_state(mut sa)
+    iso_close_state(mut sb)
+    let ok = dims_ok && changed == 0u64 && links_ok && controls_ok && hits_ok && title_ok && inter_ok
+    std.sys.Stdio.eprintln("isolation-compare: page=${page} legacy=${sa.width}x${sa.height} isolated=${sb.width}x${sb.height} bytes_changed=${changed} links=${links_ok} controls=${controls_ok} hits=${hits_ok} title=${title_ok} interact=${inter_note}/${inter_ok} ok=${ok}")
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn iso_pixel_diff(a: Vec<u8>, b: Vec<u8>, dims_ok: bool) -> u64 {
+    if !dims_ok || a.len() != b.len() { return a.len() + b.len() + 1u64 }
+    let changed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { changed += 1u64 }
+        i += 1u64
+    }
+    changed
+}
+
+fn iso_state_from_loaded(base: State, move loaded: Loaded) -> State {
+    let h = History.push(History.new(), loaded.url.clone())
+    let first_iso = loaded.iso
+    let s = State {
+        url: loaded.url.clone(), history: h, status: loaded.status, title: loaded.title.clone(),
+        loading: false, doc_url: loaded.base.clone(), width: loaded.width, height: loaded.height,
+        pixels: loaded.pixels, links: loaded.links, page_image: ui.ImageId.none(), needs_upload: true,
+        pending: Option.None, scroll: 0, budget: FrameBudget.new(), cache: base.cache.clone(), jar: base.jar.clone(),
+        revision: 1, dy_carry: 0.0, history_before_pending: History.new(),
+        data_dir: base.data_dir.clone(), script_host: loaded.script_host,
+        shell: Option.Some(ShellState.new(loaded.url.clone(), loaded.title.clone())),
+        controls: loaded.controls, hit_boxes: loaded.hit_boxes, page_url: loaded.url.clone(),
+        iso: first_iso, iso_has_timers: loaded.has_timers,
+    }
+    s.view_w = base.view_w
+    s
+}

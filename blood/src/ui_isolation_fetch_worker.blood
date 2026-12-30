@@ -1,0 +1,91 @@
+namespace cruor
+
+// Child-side pump for JS fetch()/XHR requests: each queued request is sent to
+// the parent as an IPC resource request (kind FETCH) with a bounded descriptor;
+// the parent decides origin/CORS/cookies and returns the response body + meta.
+
+fn iso_fetch_json_u64(v: JsonVal, key: str) -> u64 {
+    match json_get(v, key) {
+        .Some(JsonVal.Num(n)) => if n.is_finite() && n >= 0.0 { n.to_u64() } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+fn iso_fetch_json_str(v: JsonVal, key: str) -> str {
+    match json_get(v, key) {
+        .Some(JsonVal.Str(s)) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn iso_worker_fetch_pump(mut sh: ScriptHost, page_url: str) -> u64 needs { WorkerProcess } {
+    let _ = page_url
+    let settled: u64 = 0u64
+    let round: u64 = 0u64
+    while round < 4u64 {
+        let raw = sh.ix.eval_str_expr("__cruor_take_fetches_json()")
+        let items = match json_parse(raw) {
+            .Some(JsonVal.Arr(a)) => a,
+            _ => break,
+        }
+        if items.len() == 0u64 { break }
+        for item in items {
+            let id = iso_fetch_json_u64(item.clone(), "id")
+            if id == 0u64 || id > 1_000_000u64 { continue }
+            let raw_url = iso_fetch_json_str(item.clone(), "url")
+            let method = iso_fetch_json_str(item.clone(), "method")
+            let body = iso_fetch_json_str(item.clone(), "body")
+            let creds = iso_fetch_json_str(item.clone(), "credentials")
+            let headers_val = json_get(item.clone(), "headers") ?? JsonVal.Null
+            let headers_json = iso_json_val_encode(headers_val)
+            if raw_url.len() == 0u64 || raw_url.len() > 2048u64 || body.len() > 65_536u64 || headers_json.len() > 16_384u64 {
+                iso_run_asking(mut sh, "__cruor_settle_fetch(${id}, false, 0, '', '', 'NetworkError', {});".clone())
+                settled += 1u64
+                continue
+            }
+            let context = "{\"id\":${id},\"method\":${iso_json_quote(method)},\"body\":${iso_json_quote(body)},\"credentials\":${iso_json_quote(creds)},\"headers\":${headers_json}}"
+            let req_id = 0x40000000u64 + id
+            let wire = sandbox_frame_encode_out(req_id, WorkerOut.Request {
+                req_id,
+                kind: ISO_KIND_FETCH,
+                context,
+                url: raw_url,
+            })
+            if !worker_send_wire(WORKER_CHILD_FD, wire) {
+                iso_run_asking(mut sh, "__cruor_settle_fetch(${id}, false, 0, '', '', 'NetworkError', {});".clone())
+                settled += 1u64
+                continue
+            }
+            let reply = iso_wait_resource(req_id)
+            match reply {
+                .Some(WorkerIn.Resource { req_id: _, kind: _, status, url: meta_raw, local_path: _, bytes }) => {
+                    if status != 0u32 {
+                        iso_run_asking(mut sh, "__cruor_settle_fetch(${id}, false, 0, '', '', 'NetworkError', {});".clone())
+                    } else {
+                        let meta = match json_parse(meta_raw) { .Some(v) => v, .None => JsonVal.Null }
+                        let ok = match json_get(meta.clone(), "ok") { .Some(JsonVal.Bool(b)) => b, _ => false }
+                        let err = iso_fetch_json_str(meta.clone(), "error")
+                        if ok {
+                            let st = iso_fetch_json_u64(meta.clone(), "status").to_u32().to_u16()
+                            let st_text = iso_fetch_json_str(meta.clone(), "status_text")
+                            let rurl = iso_fetch_json_str(meta.clone(), "url")
+                            let hdrs = iso_fetch_json_str(meta.clone(), "headers")
+                            let hdrs_obj = if hdrs.len() > 0u64 && hdrs.starts_with("{") { hdrs } else { "{}".clone() }
+                            let body_text = match frame_try_from_utf8(bytes) { .Some(t) => t, .None => "".clone() }
+                            iso_run_asking(mut sh, "__cruor_settle_fetch(${id}, true, ${st}, ${iso_json_quote(st_text)}, ${iso_json_quote(rurl)}, ${iso_json_quote(body_text)}, ${hdrs_obj});".clone())
+                        } else {
+                            let reason = if err.len() > 0u64 { err } else { "NetworkError".clone() }
+                            iso_run_asking(mut sh, "__cruor_settle_fetch(${id}, false, 0, '', '', ${iso_json_quote(reason)}, {});".clone())
+                        }
+                    }
+                }
+                _ => {
+                    iso_run_asking(mut sh, "__cruor_settle_fetch(${id}, false, 0, '', '', 'NetworkError', {});".clone())
+                }
+            }
+            settled += 1u64
+        }
+        round += 1u64
+    }
+    settled
+}

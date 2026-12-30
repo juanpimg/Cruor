@@ -6,10 +6,16 @@ namespace cruor
 
 // Lays `node` out in a throwaway arena and reports its border-box size.
 // `res` keeps real image sizes visible to the measurement.
-fn measure_node(d: Dom, styles: Vec<Style>, node: u64, avail_w: u64, res: Resources) -> (u64, u64) {
+fn measure_node(d: Dom, styles: Vec<Style>, node: u64, avail_w: u64, res: Resources, fonts: FontDb, depth: u64) -> (u64, u64) {
     let tmp = Layout.new()
     tmp.res = Resources.metrics_only(res)
+    tmp.fonts = fonts.clone()
     tmp.measuring = true
+    // Carry the caller's recursion depth: a fresh Layout resets `depth` to 0,
+    // which would otherwise let nested measurement recurse without a bound.
+    // shortcut: intrinsic measurement descends at most 16 nested containers,
+    // raise with a shared recursion budget across throwaway arenas.
+    tmp.depth = if depth < MAX_DOM_DEPTH - 16 { MAX_DOM_DEPTH - 16 } else { MAX_DOM_DEPTH }
     let r = add_box(mut tmp, 0, true, 0, 0, avail_w, 0, Style.default(), "")
     let pending: Vec<AbsoluteItem> = []
     layout_node(mut tmp, d, styles, node, r, 0, 0, avail_w, mut pending, r, 0)
@@ -25,16 +31,16 @@ fn measure_node(d: Dom, styles: Vec<Style>, node: u64, avail_w: u64, res: Resour
 }
 
 // Shrink-to-fit outer (margin box) width for an auto-width flex item.
-fn auto_outer_width(d: Dom, styles: Vec<Style>, it: u64, content_w: u64, res: Resources) -> u64 {
+fn auto_outer_width(d: Dom, styles: Vec<Style>, it: u64, content_w: u64, res: Resources, fonts: FontDb, depth: u64) -> u64 {
     let ist = Style.resolve(styles[it], content_w)
     let pad_border = ist.padding.horizontal() + ist.border.horizontal()
     let chrome = ist.margin.horizontal() + pad_border
     let avail = if content_w > chrome { content_w - chrome } else { 0 }
-    let pref = content_extent(d, styles, it, 1000000, res)
+    let pref = content_extent(d, styles, it, 1000000, res, fonts, depth)
     let w = if pref <= avail {
         pref
     } else {
-        let minc = content_extent(d, styles, it, 1, res)
+        let minc = content_extent(d, styles, it, 1, res, fonts, depth)
         if avail > minc { avail } else { minc }
     }
     w + chrome
@@ -79,14 +85,23 @@ fn grow_extra(free: u64, base: Vec<u64>, grows: Vec<u64>) -> Vec<u64> {
     extra
 }
 
-fn justify_start(st: Justify, leftover: u64) -> u64 {
-    if st == .Center { leftover / 2 }
-    else if st == .End { leftover }
-    else { 0 }
+// CSS Flexbox §8.2: leading offset and inter-item gap for justify-content.
+fn flex_distribute(st: Justify, leftover: u64, n: u64) -> (u64, u64) {
+    if n == 0 || leftover == 0 { return (0, 0) }
+    if st == .Center { return (leftover / 2, 0) }
+    if st == .End { return (leftover, 0) }
+    if st == .SpaceBetween && n > 1 { return (0, leftover / (n - 1)) }
+    if st == .SpaceAround { return (leftover / (2 * n), leftover / n) }
+    if st == .SpaceEvenly { let gap = leftover / (n + 1); return (gap, gap) }
+    (0, 0)
 }
 
-fn justify_between(st: Justify, leftover: u64, n: u64) -> u64 {
-    if st == .SpaceBetween && n > 1 { leftover / (n - 1) } else { 0 }
+fn align_of(align: AlignItems, align_self: u64) -> AlignItems {
+    if align_self == 1 { .Start }
+    else if align_self == 2 { .Center }
+    else if align_self == 3 { .End }
+    else if align_self == 4 { .Stretch }
+    else { align }
 }
 
 fn align_offset(align: AlignItems, cross: u64, outer: u64) -> u64 {
@@ -103,22 +118,34 @@ fn layout_flex_row_line(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u6
     let gaps = if n > 1 { st.gap * (n - 1) } else { 0 }
     let used: u64 = gaps
     for b in base { used += b }
-    // CSS Flexbox §9.7: default flex-shrink: 1 clamps overflowing non-wrap rows.
+    // CSS Flexbox §9.7: default flex-shrink: 1 clamps overflowing non-wrap
+    // rows, weighted by each item's base size times its flex-shrink factor.
     let shrunk = false
     if used > content_w && content_w > gaps && used > gaps {
         shrunk = true
         let avail_items = content_w - gaps
         let item_sum = used - gaps
-        let assigned: u64 = 0
+        let weight_sum: u64 = 0
+        let weights: Vec<u64> = []
         for k in 0..n {
-            let scaled = std.u64.saturating_mul(base[k], avail_items) / item_sum
-            base[k] = if scaled > 0 { scaled } else { 1 }
-            assigned += base[k]
+            let w = std.u64.saturating_mul(base[k], styles[items[k]].flex_shrink)
+            weights.push(w)
+            weight_sum += w
         }
-        if assigned < avail_items {
-            base[n - 1] += avail_items - assigned
+        if weight_sum > 0 {
+            let assigned: u64 = 0
+            for k in 0..n {
+                let scaled = std.u64.saturating_mul(weights[k], avail_items) / weight_sum
+                base[k] = if scaled > 0 { scaled } else { 1 }
+                assigned += base[k]
+            }
+            if assigned < avail_items {
+                let rem = avail_items - assigned
+                base[n - 1] += rem
+                assigned += rem
+            }
+            used = gaps + assigned
         }
-        used = gaps + assigned
     }
     let free = if content_w > used { content_w - used } else { 0 }
     let grows: Vec<u64> = []
@@ -127,8 +154,7 @@ fn layout_flex_row_line(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u6
     let grown: u64 = 0
     for e in extra { grown += e }
     let leftover = free - grown
-    let start_off = justify_start(st.justify, leftover)
-    let between = justify_between(st.justify, leftover, n)
+    let (start_off, between) = flex_distribute(st.justify, leftover, n)
 
     // Width overrides only when some item grows or shrinks (avoids cloning styles).
     let has_grow = shrunk || grown > 0
@@ -186,12 +212,13 @@ fn layout_flex_row_line(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u6
     for k in 0..n {
         let it = items[k]
         let ist = Style.resolve(styles[it], content_w)
-        let stretch = st.align_items == .Stretch && container_h > 0 && ist.height == 0 && ist.height_pct == 0
+        let eff = align_of(st.align_items, styles[it].align_self)
+        let stretch = eff == .Stretch && container_h > 0 && ist.height == 0 && ist.height_pct == 0
         if stretch {
             let target = if cross > ist.margin.vertical() { cross - ist.margin.vertical() } else { 0 }
             if target > 0 { set_box_height(mut l, starts[k], it, target) }
-        } else if st.align_items == .Center || st.align_items == .End {
-            let off = align_offset(st.align_items, cross, outer_hs[k])
+        } else if eff == .Center || eff == .End {
+            let off = align_offset(eff, cross, outer_hs[k])
             if off > 0 {
                 shift_boxes_range(mut l, starts[k], ends[k], 0, off.to_i64())
                 if content_top + off + outer_hs[k] > max_bottom {
@@ -214,7 +241,7 @@ fn layout_flex_row(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u64>, f
             let share = if n > 0 { content_w / n } else { content_w }
             if share > 0 { share } else { 1 }
         } else {
-            auto_outer_width(d, styles, it, content_w, l.res)
+            auto_outer_width(d, styles, it, content_w, l.res, l.fonts, l.depth)
         }
         base.push(outer)
     }
@@ -266,19 +293,20 @@ fn layout_flex_col(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u64>, f
         for k in 0..n {
             let it = items[k]
             let ist = Style.resolve(styles[it], content_w)
-            let outer_w = if st.align_items == .Stretch {
+            let eff = align_of(st.align_items, styles[it].align_self)
+            let outer_w = if eff == .Stretch {
                 content_w
             } else if ist.width > 0 || ist.width_pct > 0 {
                 content_width_of(ist, content_w) + ist.padding.horizontal() + ist.border.horizontal() + ist.margin.horizontal()
             } else if l.measuring {
                 content_w
             } else {
-                auto_outer_width(d, styles, it, content_w, l.res)
+                auto_outer_width(d, styles, it, content_w, l.res, l.fonts, l.depth)
             }
-            let ix: u64 = if st.align_items == .Stretch {
+            let ix: u64 = if eff == .Stretch {
                 content_x
             } else {
-                content_x + align_offset(st.align_items, content_w, outer_w)
+                content_x + align_offset(eff, content_w, outer_w)
             }
             let iy = cursor + ist.margin.top
             let before = l.boxes.len()
@@ -301,8 +329,7 @@ fn layout_flex_col(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u64>, f
             let used: u64 = gaps
             for h in outer_hs { used += h }
             let leftover = if container_h > used { container_h - used } else { 0 }
-            let start_off = justify_start(st.justify, leftover)
-            let between = justify_between(st.justify, leftover, n)
+            let (start_off, between) = flex_distribute(st.justify, leftover, n)
             for k in 0..n {
                 let dy = start_off + k * between
                 if dy > 0 { shift_boxes_range(mut l, starts[k], ends[k], 0, dy.to_i64()) }
@@ -315,13 +342,14 @@ fn layout_flex_col(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u64>, f
     let heights: Vec<u64> = []
     for it in items {
         let ist = Style.resolve(styles[it], content_w)
-        let (mw, mh) = measure_node(d, styles, it, content_w, l.res)
-        let w = if st.align_items == .Stretch {
+        let eff = align_of(st.align_items, styles[it].align_self)
+        let (mw, mh) = measure_node(d, styles, it, content_w, l.res, l.fonts, l.depth)
+        let w = if eff == .Stretch {
             content_w
         } else if ist.width > 0 || ist.width_pct > 0 {
             mw + ist.margin.horizontal()
         } else {
-            auto_outer_width(d, styles, it, content_w, l.res)
+            auto_outer_width(d, styles, it, content_w, l.res, l.fonts, l.depth)
         }
         widths.push(w)
         heights.push(mh + ist.margin.vertical())
@@ -336,8 +364,7 @@ fn layout_flex_col(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u64>, f
     let grown: u64 = 0
     for e in extra { grown += e }
     let leftover = free - grown
-    let start_off = justify_start(st.justify, leftover)
-    let between = justify_between(st.justify, leftover, n)
+    let (start_off, between) = flex_distribute(st.justify, leftover, n)
 
     let cursor = content_top + start_off
     let max_bottom: u64 = content_top
@@ -346,11 +373,12 @@ fn layout_flex_col(mut l: Layout, d: Dom, styles: Vec<Style>, items: Vec<u64>, f
         let it = items[k]
         let ist = Style.resolve(styles[it], content_w)
         let outer_h = heights[k] + extra[k]
-        let outer_w = if st.align_items == .Stretch { content_w } else { widths[k] }
-        let ix: u64 = if st.align_items == .Stretch {
+        let eff = align_of(st.align_items, styles[it].align_self)
+        let outer_w = if eff == .Stretch { content_w } else { widths[k] }
+        let ix: u64 = if eff == .Stretch {
             content_x
         } else {
-            content_x + align_offset(st.align_items, content_w, outer_w)
+            content_x + align_offset(eff, content_w, outer_w)
         }
         if extra[k] > 0 {
             let chrome = ist.padding.vertical() + ist.border.vertical()
@@ -389,11 +417,27 @@ fn layout_flex(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box:
         let c = d.child(node, i)
         if d.kind(c) != .Element { continue }
         if styles[c].display == .None { continue }
-        if styles[c].position == .Absolute {
-            pending_abs.push(AbsoluteItem { node: c, cb: child_cb, sx: content_x, sy: content_top })
+        if styles[c].position == .Absolute || styles[c].position == .Fixed {
+            let acb = if styles[c].position == .Fixed { l.root } else { child_cb }
+            pending_abs.push(AbsoluteItem { node: c, cb: acb, sx: content_x, sy: content_top })
             continue
         }
         items.push(c)
+    }
+
+    // CSS Flexbox §5.4: `order` is a signed integer; items with equal order
+    // stay in document order (stable insertion sort).
+    let i: u64 = 1
+    while i < items.len() {
+        let cur = items[i]
+        let key = styles[cur].order
+        let j = i
+        while j > 0 && styles[items[j - 1]].order > key {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = cur
+        i += 1
     }
 
     let content_h = if st.flex_direction == .Row {

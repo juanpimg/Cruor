@@ -1,0 +1,105 @@
+namespace cruor
+
+// Parent-mediated RFC 6455 policy + hostile-child IPC frame validation tests.
+
+fn ws_test_csp(directive: str) -> Csp {
+    csp_from_header_and_dom(directive, Dom.new())
+}
+
+test "ws_parent: policy rejects private IPs, mixed content and CSP connect-src" {
+    let csp = ws_test_csp("")
+    let parsed: Option<http.Url> = try { Option.Some(http.ws_parse_url("ws://pub.test/sock")?) } catch { _ => Option.None }
+    assert parsed.is_some()
+    assert agent_origin_allowed(agent_host_from_url("http://pub.test/sock"), [])
+    assert iso_ip_policy_ok("http://pub.test/sock", false)
+    assert csp_connect_allowed(csp.clone(), "http://pub.test/", "http://pub.test/sock")
+    assert !mixed_content_blocks("http://pub.test/", "ws://pub.test/sock", "websocket")
+    assert iso_ws_policy_ok("http://pub.test/", "ws://pub.test/sock", false, [], csp.clone()).is_some()
+    assert iso_ws_policy_ok("https://pub.test/", "wss://pub.test/sock", false, [], csp.clone()).is_some()
+    // RFC 6455 §4.1 / W3C Mixed Content §4: ws:// on https page is blocked.
+    assert iso_ws_policy_ok("https://pub.test/", "ws://pub.test/sock", false, [], csp.clone()).is_none()
+    // SSRF guard: loopback needs --allow-private-ips.
+    assert iso_ws_policy_ok("http://127.0.0.1/", "ws://127.0.0.1:9000/", false, [], csp.clone()).is_none()
+    assert iso_ws_policy_ok("http://127.0.0.1/", "ws://127.0.0.1:9000/", true, [], csp.clone()).is_some()
+    // Metadata IP always blocked.
+    assert iso_ws_policy_ok("http://169.254.169.254/", "ws://169.254.169.254/", true, [], csp.clone()).is_none()
+    // CSP connect-src applies to ws/wss (CSP3 §6.1).
+    let strict = ws_test_csp("connect-src 'self'")
+    assert iso_ws_policy_ok("https://pub.test/", "wss://pub.test/sock", false, [], strict.clone()).is_some()
+    assert iso_ws_policy_ok("https://pub.test/", "wss://other.test/sock", false, [], strict.clone()).is_none()
+    // Origin allowlist enforced by the parent.
+    assert iso_ws_policy_ok("http://pub.test/", "ws://pub.test/sock", false, ["blocked.test"], csp).is_none()
+}
+
+test "ws_ipc: WS frames roundtrip through sandbox_protocol" {
+    let c1 = sandbox_frame_encode_out(7u64, WorkerOut.WsConnect { ws_id: 3u64, url: "ws://x.test/s".clone(), protocols: "[\"chat\"]".clone() })
+    match sandbox_frame_decode_out(c1.view_of()) {
+        .Some((7u64, WorkerOut.WsConnect { ws_id, url, protocols }, n)) => {
+            assert ws_id == 3u64
+            assert url == "ws://x.test/s"
+            assert protocols == "[\"chat\"]"
+            assert n == c1.len()
+        },
+        _ => assert false,
+    }
+    let s1 = sandbox_frame_encode_out(0u64, WorkerOut.WsSend { ws_id: 3u64, is_text: true, data: std.bytes.of_str("hello") })
+    match sandbox_frame_decode_out(s1.view_of()) {
+        .Some((_, WorkerOut.WsSend { ws_id, is_text, data }, _)) => {
+            assert ws_id == 3u64 && is_text
+            assert (frame_try_from_utf8(data) ?? "?") == "hello"
+        },
+        _ => assert false,
+    }
+    let s2 = sandbox_frame_encode_in(9u64, WorkerIn.WsClose { ws_id: 3u64, code: 1000u16, reason: "bye".clone(), was_clean: true })
+    match sandbox_frame_decode_in(s2.view_of()) {
+        .Some((9u64, WorkerIn.WsClose { ws_id, code, reason, was_clean }, _)) => {
+            assert ws_id == 3u64 && code == 1000u16 && was_clean && reason == "bye"
+        },
+        _ => assert false,
+    }
+    let m1 = sandbox_frame_encode_out(0u64, WorkerOut.WsClose { ws_id: 3u64, code: 1001u16, reason: "going away".clone() })
+    match sandbox_frame_decode_out(m1.view_of()) {
+        .Some((_, WorkerOut.WsClose { ws_id, code, reason }, _)) => {
+            assert ws_id == 3u64 && code == 1001u16 && reason == "going away"
+        },
+        _ => assert false,
+    }
+    let e1 = sandbox_frame_encode_in(2u64, WorkerIn.WsMessage { ws_id: 3u64, is_text: false, data: [1u8, 2u8, 255u8] })
+    match sandbox_frame_decode_in(e1.view_of()) {
+        .Some((_, WorkerIn.WsMessage { is_text, data, .. }, _)) => {
+            assert !is_text && data.len() == 3u64 && data[2] == 255u8
+        },
+        _ => assert false,
+    }
+    // Hostile child: truncated frames and unknown tags decode as None.
+    assert sandbox_frame_decode_out(s1[0..s1.len() - 1u64]).is_none()
+    let bad = s1.clone()
+    bad[5] = 0x77u8
+    assert sandbox_frame_decode_out(bad.view_of()).is_none()
+    assert sandbox_frame_type(0x77u8).is_none()
+}
+
+test "ws_child: JS WebSocket queues real open/send/close and honors close frames" {
+    let html = "<html><body><div id='out'></div><script>"
+    html.push("var o = document.getElementById('out');")
+    html.push("var ws = new WebSocket('ws://127.0.0.1:9/echo', ['chat']);")
+    html.push("ws.onopen = function (e) { o.setAttribute('open', ws.protocol); ws.send('hi'); };")
+    html.push("ws.onmessage = function (e) { o.setAttribute('msg', e.data); ws.close(1000, 'done'); };")
+    html.push("ws.onclose = function (e) { o.setAttribute('close', e.code + ':' + e.wasClean); };")
+    html.push("var q = JSON.parse(__cruor_take_websockets_json()); __cruor_websocket_open(q[0].id, 'chat');")
+    html.push("var sends = JSON.parse(__cruor_take_websocket_sends_json()); o.setAttribute('send', sends[0].data);")
+    html.push("__cruor_websocket_message(q[0].id, 'echo:hi', true);")
+    html.push("var c = JSON.parse(__cruor_take_websocket_sends_json())[0]; o.setAttribute('reqclose', c.code + ':' + c.reason);")
+    html.push("__cruor_websocket_close(q[0].id, 1000, 'done', true);")
+    html.push("var bad = false; try { ws.send('after'); } catch (e) { bad = true; } o.setAttribute('after', String(bad));")
+    html.push("</script></body></html>")
+    let d = parse(html)
+    let r = js.run_scripts_interp(move d, 16u64, 65536u64, 0u64)
+    assert r.errors.len() == 0u64
+    assert w5_attr_by_id(r.ix.dom, "out", "open") == "chat"
+    assert w5_attr_by_id(r.ix.dom, "out", "send") == "hi"
+    assert w5_attr_by_id(r.ix.dom, "out", "msg") == "echo:hi"
+    assert w5_attr_by_id(r.ix.dom, "out", "reqclose") == "1000:done"
+    assert w5_attr_by_id(r.ix.dom, "out", "close") == "1000:true"
+    assert w5_attr_by_id(r.ix.dom, "out", "after") == "true"
+}

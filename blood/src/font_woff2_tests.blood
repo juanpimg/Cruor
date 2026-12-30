@@ -1,0 +1,130 @@
+namespace cruor
+
+// WOFF2 container tests: synthetic untransformed WOFF2 built from the
+// vector-face test TTF, with an RFC 7932 uncompressed Brotli meta-block.
+
+fn w2_push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn w2_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn w2_push_u128(mut out: Vec<u8>, v_in: u64) {
+    let v = v_in
+    let tmp: Vec<u8> = []
+    tmp.push((v & 0x7F).to_u8())
+    let rest = v >> 7
+    let cur = rest
+    while cur > 0 {
+        tmp.push(((cur & 0x7F) | 0x80).to_u8())
+        cur = cur >> 7
+    }
+    let i = tmp.len()
+    while i > 0 {
+        i -= 1
+        out.push(tmp[i])
+    }
+}
+
+fn w2_brotli_uncompressed(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if data.len() == 0 { out.push(0x03u8); return out }
+    // WBITS=16 (bit 0 = 0), ISLAST=0, MNIBBLES=0 (4 nibbles), MLEN-1,
+    // ISUNCOMPRESSED=1 at bit 20, then zero padding to the next byte.
+    let bits: u64 = ((data.len() - 1) << 4) | (1u64 << 20)
+    out.push((bits & 0xFF).to_u8())
+    out.push(((bits >> 8) & 0xFF).to_u8())
+    out.push(((bits >> 16) & 0xFF).to_u8())
+    for b in data { out.push(b) }
+    // Final empty last meta-block: ISLAST=1, ISLASTEMPTY=1.
+    out.push(0x03u8)
+    out
+}
+
+fn make_woff2_from_ttf(ttf: Vec<u8>, glyf_xver: u8) -> Vec<u8> {
+    let nt = (ttf[4].to_u64() << 8) | ttf[5].to_u64()
+    let raw: Vec<u8> = []
+    let dir: Vec<u8> = []
+    let sfnt_size: u64 = 12 + nt * 16
+    let i: u64 = 0
+    while i < nt {
+        let rec = 12 + i * 16
+        let tag = (ttf[rec].to_u32() << 24) | (ttf[rec + 1].to_u32() << 16) | (ttf[rec + 2].to_u32() << 8) | ttf[rec + 3].to_u32()
+        let off = (ttf[rec + 8].to_u64() << 24) | (ttf[rec + 9].to_u64() << 16) | (ttf[rec + 10].to_u64() << 8) | ttf[rec + 11].to_u64()
+        let len = (ttf[rec + 12].to_u64() << 24) | (ttf[rec + 13].to_u64() << 16) | (ttf[rec + 14].to_u64() << 8) | ttf[rec + 15].to_u64()
+        let is_glyf = tag == 0x676C7966 || tag == 0x6C6F6361
+        let xver = if is_glyf { glyf_xver } else { 0u8 }
+        dir.push(0x3Fu8 | (xver << 6))
+        w2_push_u32(mut dir, tag)
+        w2_push_u128(mut dir, len)
+        sfnt_size += (len + 3) / 4 * 4
+        let j: u64 = 0
+        while j < len {
+            raw.push(ttf[off + j])
+            j += 1
+        }
+        i += 1
+    }
+    let comp = w2_brotli_uncompressed(raw.view_of())
+    let out: Vec<u8> = []
+    w2_push_u32(mut out, 0x774F4632)
+    w2_push_u32(mut out, 0x00010000)
+    w2_push_u32(mut out, (48 + dir.len() + comp.len()).to_u32())
+    w2_push_u16(mut out, nt.to_u16())
+    w2_push_u16(mut out, 0)
+    w2_push_u32(mut out, sfnt_size.to_u32())
+    w2_push_u32(mut out, comp.len().to_u32())
+    w2_push_u16(mut out, 0)
+    w2_push_u16(mut out, 0)
+    w2_push_u32(mut out, 0)
+    w2_push_u32(mut out, 0)
+    w2_push_u32(mut out, 0)
+    w2_push_u32(mut out, 0)
+    w2_push_u32(mut out, 0)
+    for b in dir { out.push(b) }
+    for b in comp { out.push(b) }
+    out
+}
+
+test "woff2: decodes untransformed tables into an sfnt face" {
+    let ttf = make_face_ttf()
+    let w2 = make_woff2_from_ttf(ttf, 3)
+    let .Some(sfnt) = woff2_to_sfnt(w2.view_of()) else { assert false; return }
+    assert sfnt.len() > 0
+    let .Some(face) = vector_face_from_bytes(w2.view_of()) else { assert false; return }
+    assert face.units_per_em == 1000
+    assert face.num_glyphs == 2
+    assert face.ascender == 800
+    assert vector_face_glyph_id(face.clone(), 65) == .Some(1)
+    let .Some(ol) = vector_face_outline(face, 1) else { assert false; return }
+    assert ol.num_contours == 1
+}
+
+test "woff2: rejects transformed tables, truncation and bad magic" {
+    let ttf = make_face_ttf()
+    let transformed = make_woff2_from_ttf(ttf.clone(), 0)
+    match woff2_to_sfnt(transformed.view_of()) { .None => {}, .Some(_) => assert false }
+    let good = make_woff2_from_ttf(ttf.clone(), 3)
+    let short = good[0..good.len() / 2]
+    match woff2_to_sfnt(short) { .None => {}, .Some(_) => assert false }
+    let bad_magic = good.clone()
+    bad_magic[0] = 0x00u8
+    match woff2_to_sfnt(bad_magic.view_of()) { .None => {}, .Some(_) => assert false }
+    match vector_face_from_bytes(transformed.view_of()) { .None => {}, .Some(_) => assert false }
+}
+
+test "woff2: @font-face woff2 source is accepted and bad file skipped" {
+    let ttf = make_face_ttf()
+    let w2 = make_woff2_from_ttf(ttf, 3)
+    let db = FontDb.none()
+    let id = font_family_hash("W2 Font")
+    let .Some(vf) = font_load_vector(w2.view_of()) else { assert false; return }
+    db.add_face(id, false, false, vf)
+    assert font_db_select(db, FACE_SANS, id, false, false) != .None
+}

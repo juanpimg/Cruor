@@ -1,169 +1,232 @@
 #!/usr/bin/env python3
-"""Architecture linter for the Cruor workspace.
+"""Architecture linter for the Blood engine (``blood/src``).
 
-Checks the production crate DAG, forbidden ownership patterns and file-size limits.
-Dev-dependencies are intentionally excluded (e.g. `cruor-net` uses `cruor-js` only
-in PAC tests), so "no JS engine in the light build" means `cargo tree -e normal`.
-Anything recorded in docs/architecture-baseline.json is reported as `legacy`
-(informational); anything new is a violation (exit 1).
+Every production ``blood/src/*.blood`` file is classified into a layer by the
+explicit ``[files]`` map in ``docs/architecture-deps.toml``. Qualified
+references to another layer's namespace (for example ``cruor_core.Dom`` or
+``js.Value``) are compared with the layer DAG in ``[edges]`` of the same
+manifest. Pre-existing forbidden edges are frozen in
+``docs/architecture-baseline.toml`` and reported as informational; only new
+forbidden edges or unclassified production files make the gate fail.
+
+Known limits of the detection (documented in docs/ARCHITECTURE.md):
+- Only explicit qualified namespace references are detected. Unqualified calls
+  and same-namespace ``cruor.*`` references are not resolved, because the flat
+  ``cruor`` namespace spans many layers and needs a full Blood name resolver.
+- Inline ``test`` blocks inside production files are scanned with the rest of
+  the file.
+- Files mapped in the manifest but not present yet (for example
+  ``worker_framing.blood``) are ignored rather than reported as errors.
+- Test-only files (``*_tests.blood``, ``tests_*.blood``, ``js_tests_*.blood``,
+  ``html5lib_cases_*.blood``, ``core_test_helpers.blood`` and
+  ``html5lib_runner.blood``) are not production files and need no mapping.
 """
 
 from __future__ import annotations
 
-import json
+import argparse
 import re
 import sys
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE_PATH = ROOT / "docs" / "architecture-baseline.json"
-MAX_LINES = 500
+DEPS_PATH = Path("docs/architecture-deps.toml")
+BASELINE_PATH = Path("docs/architecture-baseline.toml")
+MAX_LINES = 500  # AGENTS.md §4 hard limit, checked by the sizes gate
 
-# #1763: match both angle-bracket types and static constructors (`Rc::new`,
-# `Weak::upgrade`, ...). `unsafe` matches the keyword followed by a word boundary.
-FORBIDDEN_RE = re.compile(r"\b(?:Rc::|Weak::|Rc<|Weak<|unsafe(?=\s|\{))")
-QUALIFIED_RE = re.compile(r"\b(?:::)?(cruor_[a-z0-9_]+)::")
+TEST_ONLY_EXACT = {"core_test_helpers.blood", "html5lib_runner.blood"}
 
 
-def qualified_edges(line: str, known: set[str], local_modules: set[str] | None = None) -> set[str]:
-    """Crates referenced through a fully qualified path in an expression."""
-    local = local_modules or set()
-    return {normalize(match.group(1)) for match in QUALIFIED_RE.finditer(line)} & known - local
+def _root(root: Path | str | None = None) -> Path:
+    return Path(root).resolve() if root is not None else ROOT
 
 
-def normalize(name: str) -> str:
-    """Crate names may be `cruor-core`, `cruor_core` or plain `core`."""
-    n = name.replace("-", "_")
-    return n[5:] if n.startswith("cruor_") else n
+def _load_manifest(root: Path) -> dict:
+    return tomllib.loads((root / DEPS_PATH).read_text(encoding="utf-8"))
 
 
-def allowed_edges() -> dict[str, set[str]]:
-    """Target DAG from docs/architecture-deps.toml (single source of truth, #1838).
+def allowed_edges(root: Path | str | None = None) -> dict[str, set[str]]:
+    """Target layer DAG from docs/architecture-deps.toml (single source)."""
+    manifest = _load_manifest(_root(root))
+    return {name: set(deps) for name, deps in manifest.get("edges", {}).items()}
 
-    AGENTS.md §3 and docs/ARCHITECTURE.md document the same edges in prose;
-    tools/test_check_arch.py asserts the manifest stays in sync with them.
-    """
-    manifest = tomllib.loads((ROOT / "docs" / "architecture-deps.toml").read_text())
-    return {name: set(deps) for name, deps in manifest["edges"].items()}
+
+def file_layers(root: Path | str | None = None) -> dict[str, str]:
+    """Explicit ``blood/src`` file name -> layer map."""
+    manifest = _load_manifest(_root(root))
+    return dict(manifest.get("files", {}))
+
+
+def namespace_layers(root: Path | str | None = None) -> dict[str, str]:
+    """Map qualified namespace prefix (``cruor_core``, ``js``, ...) to a layer."""
+    manifest = _load_manifest(_root(root))
+    return dict(manifest.get("namespaces", {}))
+
+
+def is_test_only(name: str) -> bool:
+    stem = name[:-6] if name.endswith(".blood") else name
+    return (
+        name in TEST_ONLY_EXACT
+        or stem.endswith("_tests")
+        or stem.startswith("tests_")
+        or stem.startswith("js_tests_")
+        or stem.startswith("html5lib_cases_")
+    )
+
+
+def production_files(root: Path | str | None = None) -> list[Path]:
+    """Every production ``blood/src/*.blood`` file, sorted by name."""
+    src = _root(root) / "blood" / "src"
+    if not src.is_dir():
+        return []
+    return sorted(
+        path
+        for path in src.rglob("*.blood")
+        if path.is_file() and not is_test_only(path.name)
+    )
+
+
+def strip_comments(text: str) -> str:
+    """Drop ``//`` and ``/* ... */`` comments while preserving newlines."""
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    string: str | None = None
+    block = False
+    line = False
+    while index < length:
+        char = text[index]
+        nxt = text[index + 1] if index + 1 < length else ""
+        if line:
+            if char == "\n":
+                line = False
+                out.append(char)
+            index += 1
+            continue
+        if block:
+            if char == "*" and nxt == "/":
+                block = False
+                index += 2
+                continue
+            if char == "\n":
+                out.append(char)
+            index += 1
+            continue
+        if string is not None:
+            out.append(char)
+            if char == "\\" and index + 1 < length:
+                out.append(text[index + 1])
+                index += 2
+                continue
+            if char == string:
+                string = None
+            index += 1
+            continue
+        if char == "/" and nxt == "/":
+            line = True
+            index += 2
+            continue
+        if char == "/" and nxt == "*":
+            block = True
+            index += 2
+            continue
+        if char in ('"', "'"):
+            string = char
+            out.append(char)
+            index += 1
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
 
 
 def violations_for_edge(src: str, dst: str, allowed: dict[str, set[str]]) -> list[str]:
-    """Return a non-empty list when `src -> dst` is not an allowed edge."""
-    a, b = normalize(src), normalize(dst)
-    if a == b:
-        return []  # a crate referring to itself by package name is not an edge
-    if a not in allowed:
-        return [f"unknown source crate: {src}"]
-    if b in allowed[a]:
+    """Return a non-empty list when ``src -> dst`` is not an allowed edge."""
+    if src == dst:
+        return []  # a file referring to its own layer is not an edge
+    if src not in allowed:
+        return [f"unknown source layer: {src}"]
+    if dst in allowed[src]:
         return []
-    return [f"forbidden edge: {a} -> {b}"]
+    return [f"forbidden edge: {src} -> {dst}"]
 
 
-def is_legacy(path: str, baseline: dict) -> bool:
-    """True when the oversized file was already recorded in the baseline."""
-    return str(path) in baseline.get("oversized_files", {})
+def _reference_pattern(namespaces: dict[str, str]) -> re.Pattern[str]:
+    prefixes = sorted(namespaces, key=len, reverse=True)
+    if not prefixes:
+        return re.compile(r"(?!)")
+    return re.compile(
+        r"\b(" + "|".join(re.escape(prefix) for prefix in prefixes) + r")\.([A-Za-z_][A-Za-z0-9_]*)"
+    )
 
 
-def _package_names() -> dict[str, str]:
-    """Map `crates/<dir>` to the normalized package name."""
-    root = tomllib.loads((ROOT / "Cargo.toml").read_text())
-    out: dict[str, str] = {}
-    for member in root["workspace"]["members"]:
-        manifest = ROOT / member / "Cargo.toml"
-        if manifest.exists():
-            name = tomllib.loads(manifest.read_text())["package"]["name"]
-            out[member] = normalize(name)
-    return out
+def _baseline_edges(root: Path) -> dict[str, str]:
+    path = root / BASELINE_PATH
+    if not path.is_file():
+        return {}
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    return {str(key): str(value) for key, value in data.get("edges", {}).items()}
 
 
-def _comment_free(line: str) -> bool:
-    s = line.strip()
-    return not (s.startswith("//") or s.startswith("/*") or s.startswith("*"))
-
-
-def scan() -> tuple[list[str], int]:
-    baseline = json.loads(BASELINE_PATH.read_text())
-    allowed = allowed_edges()
-    packages = _package_names()
-    known = set(packages.values())
-    legacy_edges = {k: set(v) for k, v in baseline.get("edges", {}).items()}
+def scan(root: Path | str | None = None) -> tuple[list[str], int]:
+    """Return ``(new_violations, frozen_count)`` for ``blood/src``."""
+    base = _root(root)
+    allowed = allowed_edges(base)
+    layers = file_layers(base)
+    namespaces = namespace_layers(base)
+    prefix_to_layer = {prefix: layer for layer, prefix in namespaces.items()}
+    pattern = _reference_pattern(prefix_to_layer)
+    baseline = _baseline_edges(base)
     violations: list[str] = []
-    legacy_count = 0
+    frozen_count = 0
 
-    use_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?:cruor_)?([a-z0-9_]+)\s*(?:::|as\b|;)")
-
-    for member, name in packages.items():
-        manifest = tomllib.loads((ROOT / member / "Cargo.toml").read_text())
-        # Dev-dependencies are intentionally not part of the production DAG.
-        for dep in manifest.get("dependencies", {}):
-            dst = normalize(dep)
-            if dst not in known:
+    for path in production_files(base):
+        relative = path.relative_to(base).as_posix()
+        layer = layers.get(path.name)
+        if layer is None:
+            violations.append(
+                f"{relative}: unclassified production file "
+                "(add it to [files] in docs/architecture-deps.toml)"
+            )
+            continue
+        if layer not in allowed:
+            violations.append(f"{relative}: layer {layer!r} is not declared in [edges]")
+            continue
+        text = strip_comments(path.read_text(encoding="utf-8", errors="replace"))
+        seen_edges: set[str] = set()
+        for match in pattern.finditer(text):
+            prefix, symbol = match.group(1), match.group(2)
+            target = prefix_to_layer[prefix]
+            if target == layer:
                 continue
-            msgs = violations_for_edge(name, dst, allowed)
-            if msgs and dst not in legacy_edges.get(name, set()):
-                violations.append(f"{member}/Cargo.toml: {msgs[0]}")
-            elif msgs:
-                legacy_count += 1
-
-        src = ROOT / member / "src"
-        local_modules = set()
-        if src.exists():
-            local_modules = {p.stem for p in src.glob("*.rs") if p.stem not in {"lib", "main"}}
-            for p in src.rglob("*.rs"):
-                local_modules.update(
-                    re.findall(r"(?:pub\s+)?mod\s+([a-z0-9_]+)\s*;", p.read_text(errors="replace"))
-                )
-        # AGENTS.md §4 caps EVERY .rs file, including integration tests.
-        # Report size violations for both src/ and tests/; only src/ is scanned
-        # for import edges (dev-dependencies are not part of the production DAG).
-        size_roots = [r for r in (src, ROOT / member / "tests") if r.exists()]
-        sized = sorted({p for root in size_roots for p in root.rglob("*.rs")})
-        for path in sized:
-            rel = path.relative_to(ROOT).as_posix()
-            lines = path.read_text(errors="replace").splitlines()
-            if len(lines) > MAX_LINES:
-                if is_legacy(rel, baseline):
-                    legacy_count += 1
-                else:
-                    violations.append(f"{rel}: {len(lines)} lines (max {MAX_LINES})")
-        for path in sorted(src.rglob("*.rs")) if src.exists() else []:
-            src_rel = path.relative_to(ROOT).as_posix()
-            src_lines = path.read_text(errors="replace").splitlines()
-            for lineno, line in enumerate(src_lines, 1):
-                if "forbid(unsafe_code)" in line or not _comment_free(line):
-                    continue
-                key = f"{src_rel}:{lineno}"
-                if FORBIDDEN_RE.search(line):
-                    if key in baseline.get("forbidden_patterns", {}):
-                        legacy_count += 1
-                    else:
-                        violations.append(f"{key}: forbidden ownership/unsafe pattern")
-                m = use_re.match(line)
-                if m and m.group(1) in local_modules:
-                    continue  # a module of this crate, not an external edge
-                if m and m.group(1) in known:
-                    msgs = violations_for_edge(name, m.group(1), allowed)
-                    if msgs and m.group(1) not in legacy_edges.get(name, set()):
-                        violations.append(f"{key}: {msgs[0]}")
-                    elif msgs:
-                        legacy_count += 1
-                for dst in qualified_edges(line, known, local_modules):
-                    msgs = violations_for_edge(name, dst, allowed)
-                    if msgs and dst not in legacy_edges.get(name, set()):
-                        violations.append(f"{key}: {msgs[0]}")
-                    elif msgs:
-                        legacy_count += 1
-    return violations, legacy_count
+            key = f"{relative} -> {target}"
+            if key in seen_edges:
+                continue
+            seen_edges.add(key)
+            messages = violations_for_edge(layer, target, allowed)
+            if not messages:
+                continue
+            if key in baseline:
+                frozen_count += 1
+                continue
+            line = text.count("\n", 0, match.start()) + 1
+            violations.append(
+                f"{relative}:{line}: {messages[0]} (via {prefix}.{symbol})"
+            )
+    return violations, frozen_count
 
 
-def main() -> int:
-    violations, legacy_count = scan()
-    print(f"check_arch: {legacy_count} legacy items (informational)")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    args = parser.parse_args(argv)
+    violations, frozen_count = scan(args.root)
+    print(f"check_arch: {frozen_count} frozen legacy violation(s) (informational)")
     if violations:
         print(f"check_arch: {len(violations)} violation(s):")
-        for v in violations:
-            print(f"  - {v}")
+        for violation in violations:
+            print(f"  - {violation}")
         return 1
     print("check_arch: OK")
     return 0

@@ -44,14 +44,62 @@ pub fn Interp.make_class(
     let ctor_params: Vec<Param> = []
     let ctor_body: Vec<Stmt> = []
     let has_ctor = false
+    let instance_fields: Vec<(str, Expr)> = []
+    let pending_field_key: Option<Value> = Option.None
     let i = 0
     while i < methods.len() {
-        if methods[i].name == "constructor" && !methods[i].is_static && methods[i].kind == 0 {
+        if methods[i].kind == 5 {
+            let f = ix.make_function([], methods[i].body.clone(), "".clone())
+            pending_field_key = match f {
+                .Obj(fh) => Option.Some(try {
+                    ix.call(Value.Obj(fh), Value.Undefined, [])?
+                } catch { JsError.Thrown { .. } => Value.Undefined }),
+                _ => Option.None,
+            }
+        } else if methods[i].name == "constructor" && !methods[i].is_static && methods[i].kind == 0 {
             ctor_params = methods[i].params.clone()
             ctor_body = methods[i].body.clone()
             has_ctor = true
+        } else if methods[i].kind == 3 && !methods[i].is_static {
+            // Instance class field (ECMA-262 §15.7.4).
+            let fkey = match pending_field_key.clone() { .Some(v) => ix.key_of(v), .None => methods[i].name.clone() }
+            match field_init_expr(methods[i].body.clone()) {
+                .Some(init) => instance_fields.push((fkey, init)),
+                .None => {},
+            }
         }
+        if methods[i].kind != 5 { pending_field_key = Option.None }
         i += 1
+    }
+    // Lower instance fields into constructor statements, after super() when
+    // derived (ECMA-262 §15.7.4 step 5) or at the start of a base constructor.
+    if instance_fields.len() > 0 {
+        let inits: Vec<Stmt> = []
+        for field in instance_fields {
+            inits.push(Stmt.ExprStmt(Expr.Assign(
+                AssignTarget.Member(Expr.This, Expr.Str(field.0)), field.1,
+            )))
+        }
+        if !has_ctor {
+            if parent_ctor is .Some(_) {
+                let sup_args: Vec<Expr> = []
+                ctor_body.push(Stmt.ExprStmt(Expr.Call(Expr.Ident("super".clone()), sup_args)))
+            }
+            for st in move inits { ctor_body.push(st) }
+            has_ctor = true
+        } else {
+            let at = if parent_ctor is .Some(_) {
+                let s = super_call_index(ctor_body.clone()) + 1u64
+                if s > ctor_body.len() { ctor_body.len() } else { s }
+            } else { 0 }
+            let merged: Vec<Stmt> = []
+            for st in move ctor_body { merged.push(st) }
+            for st in move inits {
+                let _ = merged.insert(at, st) ?? ()
+                at += 1
+            }
+            ctor_body = merged
+        }
     }
 
     let ctor_v = ix.make_function(ctor_params, ctor_body, name.clone())
@@ -75,12 +123,55 @@ pub fn Interp.make_class(
     }
 
     let mi = 0
+    let pending_key: Option<Value> = Option.None
     while mi < methods.len() {
         let m = methods[mi].clone()
+        if m.kind == 5 {
+            // Computed key marker: evaluate key expression for the next element.
+            let f = ix.make_function([], m.body.clone(), "".clone())
+            pending_key = match f {
+                .Obj(fh) => Option.Some(try {
+                    ix.call(Value.Obj(fh), Value.Undefined, [])?
+                } catch { JsError.Thrown { .. } => Value.Undefined }),
+                _ => Option.None,
+            }
+            mi += 1
+            continue
+        }
+        if m.kind == 4 {
+            // Static class field: evaluate initializer with `this` = constructor.
+            match field_init_expr(m.body.clone()) {
+                .Some(init) => {
+                    let body: Vec<Stmt> = []
+                    body.push(Stmt.Return(Option.Some(init)))
+                    let f = ix.make_function([], body, "".clone())
+                    match f {
+                        .Obj(fh) => {
+                            let val = try {
+                                ix.call(Value.Obj(fh), Value.Obj(ch), [])?
+                            } catch { JsError.Thrown { .. } => Value.Undefined }
+                            let k = match pending_key.clone() { .Some(v) => ix.key_of(v), .None => m.name }
+                            ix.define_data(ch, k, val)
+                        },
+                        _ => {},
+                    }
+                },
+                .None => {},
+            }
+            pending_key = Option.None
+            mi += 1
+            continue
+        }
+        if m.kind == 3 {
+            pending_key = Option.None
+            mi += 1
+            continue
+        }
         if m.name != "constructor" {
             let mv = ix.make_function(m.params.clone(), m.body.clone(), m.name.clone())
             match mv {
                 .Obj(mh) => {
+                    if m.async { ix.heap[mh].async = true }
                     match parent_ctor {
                         .Some(pch) => {
                             if m.is_static {
@@ -102,18 +193,43 @@ pub fn Interp.make_class(
                             }
                         },
                     }
+                    let key = match pending_key.clone() { .Some(v) => ix.key_of(v), .None => m.name.clone() }
                     let target = if m.is_static { ch } else { ph }
                     if m.kind == 0 {
-                        ix.push_prop(target, m.name.clone(), Value.Obj(mh))
+                        ix.push_prop(target, key, Value.Obj(mh))
                     } else {
-                        ix.add_accessor(target, m.name.clone(), m.kind, Value.Obj(mh))
+                        ix.add_accessor(target, key, m.kind, Value.Obj(mh))
                     }
                 },
                 _ => {},
             }
         }
+        pending_key = Option.None
         mi += 1
     }
 
     Value.Obj(ch)
+}
+
+fn field_init_expr(move body: Vec<Stmt>) -> Option<Expr> {
+    if body.len() == 0 { return Option.None }
+    let first = std.mem.replace(mut body[0], Stmt.Empty)
+    match move first {
+        .Return(init) => init,
+        _ => Option.None,
+    }
+}
+
+fn super_call_index(body: Vec<Stmt>) -> u64 {
+    let i = 0
+    while i < body.len() {
+        match body[i] {
+            .ExprStmt(Expr.Call(Expr.Ident(n), _)) => {
+                if n == "super" { return i }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    0
 }

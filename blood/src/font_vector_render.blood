@@ -36,23 +36,23 @@ pub fn font_vector_metrics(font: VectorFont, glyph_id: u64, size_px: u64) -> Opt
     let upem = font.units_per_em
     if upem == 0 { return .None }
     let sz = if size_px == 0 { 1 } else { size_px }
-    let scale64 = (sz * 64 + upem / 2) / upem
+    let scale = sz.to_f64() / upem.to_f64()
     let adv64 = match vfr_advance_64ths(font, glyph_id, sz) { .Some(v) => v, .None => 0 }
     let width: u32 = 0
     let height: u32 = 0
     let left: i32 = 0
     let top: i32 = 0
     if glyph_id <= 65535 {
-        match sfnt_parse_glyph_outline(font.bytes, font.tables, glyph_id.to_u16()) {
+        match vector_glyph_outline_resolved(font.bytes, font.tables, font.loca, font.num_glyphs, glyph_id) {
             .Some(ol) => {
-                let sxmin_f = ol.x_min.to_f64() * scale64.to_f64() / 64.0
-                let sxmax_f = ol.x_max.to_f64() * scale64.to_f64() / 64.0
-                let symin_f = ol.y_min.to_f64() * scale64.to_f64() / 64.0
-                let symax_f = ol.y_max.to_f64() * scale64.to_f64() / 64.0
+                let sxmin_f = ol.x_min.to_f64() * scale
+                let sxmax_f = ol.x_max.to_f64() * scale
+                let symin_f = ol.y_min.to_f64() * scale
+                let symax_f = ol.y_max.to_f64() * scale
                 let origin_x = sxmin_f.floor()
-                let origin_y = symin_f.floor()
+                let origin_y = (-symax_f).floor()
                 let wf = (sxmax_f - origin_x).ceil()
-                let hf = (symax_f - origin_y).ceil()
+                let hf = ((-symin_f) - origin_y).ceil()
                 if wf > 0.0 { width = wf.to_u32() }
                 if hf > 0.0 { height = hf.to_u32() }
                 if width > GLYPH_MASK_MAX_DIM { width = 0 }
@@ -79,18 +79,8 @@ pub fn font_vector_metrics(font: VectorFont, glyph_id: u64, size_px: u64) -> Opt
 pub fn font_vector_glyph_bitmap(font: VectorFont, mut cache: GlyphCache, glyph_id: u64, size_px: u32, quarter_px: u8, contrast: u8) -> Option<GlyphMask> {
     if glyph_id >= font.num_glyphs { return .None }
     if size_px == 0 { return .None }
-    let vf = VectorFace {
-        bytes: font.bytes.clone(),
-        tables: font.tables.clone(),
-        units_per_em: font.units_per_em,
-        ascender: font.ascender,
-        descender: font.descender,
-        line_gap: font.line_gap,
-        num_glyphs: font.num_glyphs,
-        cmap: font.cmap.clone(),
-        hmtx: font.hmtx.clone(),
-    }
-    match vector_face_mask(mut cache, vf, glyph_id, size_px, quarter_px, contrast) {
+    match vector_face_mask_parts(mut cache, font.bytes, font.tables, font.loca,
+        font.units_per_em, font.num_glyphs, font.face_id, glyph_id, std.u32.saturating_mul(size_px, 100), quarter_px, contrast) {
         .Some(m) => {
             let adv64 = match vfr_advance_64ths(font, glyph_id, size_px.to_u64()) { .Some(v) => v, .None => 0 }
             let adv_f = adv64.to_f64() / 64.0
@@ -218,7 +208,7 @@ pub fn font_vector_draw_text(
                     match font_vector_glyph_bitmap(font, mut cache, g, size_px, qpx, 128u8) {
                         .Some(mask) => {
                             let gx = pen_px + mask.left
-                            let gy = y - mask.top - mask.height.to_i32()
+                            let gy = y + mask.top
                             let _ = c.blend_mask(mask, gx, gy, color)
                         }
                         .None => {}
@@ -280,12 +270,12 @@ pub fn paint_vector(l: Layout, mut c: Canvas, font: VectorFont) {
 
 /// Renders an HTML document using the system sans-serif TrueType `VectorFont`
 /// when available, falling back to the atlas `paint()` path otherwise.
-pub fn render_document_vector(html: str, width: u64, base: str) -> Rendered needs { std.sys.Fs } {
+pub fn render_document_vector(html: str, width: u64, base: str, entropy: Vec<u8> = []) -> Rendered needs { std.sys.Fs } {
     let d = parse(html)
-    let (d, scripts_run, script_error) = run_document_scripts(move d, html.clone())
-    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.new(width, 600)))
-    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
-    let res = load_images_vp(d, base.clone(), Viewport.new(width, 600))
+    let (d, scripts_run, script_error) = run_document_scripts(move d, html.clone(), entropy)
+    let rules = parse_stylesheet(load_sheet_with_imports(d, base.clone(), Viewport.width_only(width)), Viewport.width_only(width))
+    let styles = compute_all_cq(d, rules, Viewport.width_only(width))
+    let res = load_images_vp(d, base.clone(), Viewport.width_only(width))
     let tree = layout_res(d, styles, width, move res)
     let height = Layout.height(tree)
     let canvas = Canvas.new(width, height)

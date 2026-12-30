@@ -1,0 +1,99 @@
+namespace cruor
+
+// What a script will import, for loading only: import maps (HTML §8.1.5) and
+// literal `import()` targets. The js module loader applies neither yet.
+//
+// shortcut: first import map only, no "scopes"; `import()` targets are found
+// textually (a match in a comment only costs a fetch) and capped per script,
+// subir when the module loader calls the host for them.
+
+const ISO_MAX_DYNAMIC_IMPORTS: u64 = 16
+
+fn iso_url_like(spec: str) -> bool {
+    spec.starts_with("/") || spec.starts_with("./") || spec.starts_with("../")
+        || spec.starts_with("http://") || spec.starts_with("https://")
+}
+
+fn iso_normalize_specifier(spec: str, base: str) -> str {
+    if iso_url_like(spec) { module_specifier_resolve(base, spec) } else { spec.clone() }
+}
+
+/// `(specifier key, absolute URL)` pairs of the document's import map.
+pub fn iso_importmap_from_dom(d: Dom, base: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..d.len() {
+        if d.kind(i) != .Element || std.text.ascii_lower_str(d.tag(i)) != "script" { continue }
+        if std.text.ascii_lower_str((d.attr(i, "type") ?? "").trim()) != "importmap" { continue }
+        let root = match json_parse(iso_node_text(d.clone(), i)) { .Some(v) => v, .None => return out }
+        match json_get(root, "imports") {
+            .Some(JsonVal.Obj(entries)) => {
+                for (key, value) in entries {
+                    match value {
+                        .Str(target) => if iso_url_like(target.clone()) {
+                            out.push((iso_normalize_specifier(key.clone(), base.clone()), module_specifier_resolve(base.clone(), target.clone())))
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            _ => {},
+        }
+        return out
+    }
+    out
+}
+
+/// The URL `spec` loads from, seen from `referrer`; None for an unmapped bare
+/// specifier. Exact keys win, then the longest key ending in "/".
+pub fn iso_import_resolve(map: Vec<(str, str)>, spec: str, referrer: str) -> Option<str> {
+    let wanted = iso_normalize_specifier(spec.clone(), referrer)
+    let best: u64 = 0
+    let found: Option<str> = .None
+    for (key, target) in map {
+        if key == wanted { return .Some(target.clone()) }
+        if key.ends_with("/") && key.len() > best && wanted.starts_with(key.clone()) {
+            best = key.len()
+            found = .Some("${target}${wanted[key.len()..wanted.len()]}")
+        }
+    }
+    match found {
+        .Some(url) => .Some(url.clone()),
+        .None => if iso_url_like(spec) { .Some(wanted.clone()) } else { .None },
+    }
+}
+
+fn iso_identifier_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 || b == 36u8 || b == 46u8
+}
+
+fn iso_skip_blank(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == 32u8 || s.byte(i) == 9u8 || s.byte(i) == 10u8 || s.byte(i) == 13u8) { i += 1u64 }
+    i
+}
+
+/// Specifiers of `import("literal")` calls in `source`.
+pub fn iso_dynamic_import_specs(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while out.len() < ISO_MAX_DYNAMIC_IMPORTS {
+        let at = match (try source.find_from("import", from)) { .Ok(i) => i, .Err(_) => break }
+        from = at + 6u64
+        if at > 0u64 && iso_identifier_byte(source.byte(at - 1u64)) { continue }
+        let open = iso_skip_blank(source.clone(), from)
+        if open >= source.len() || source.byte(open) != 40u8 { continue }
+        let quote_at = iso_skip_blank(source.clone(), open + 1u64)
+        if quote_at >= source.len() { break }
+        let quote = source.byte(quote_at)
+        if quote != 34u8 && quote != 39u8 && quote != 96u8 { continue }
+        let end = quote_at + 1u64
+        while end < source.len() && source.byte(end) != quote && source.byte(end) != 10u8 { end += 1u64 }
+        if end >= source.len() || source.byte(end) != quote { continue }
+        let after = iso_skip_blank(source.clone(), end + 1u64)
+        if after >= source.len() || (source.byte(after) != 41u8 && source.byte(after) != 44u8) { continue }
+        let spec = source[quote_at + 1u64..end].clone()
+        if spec.len() > 0u64 && !spec.contains("$") { out.push(spec) }
+    }
+    out
+}

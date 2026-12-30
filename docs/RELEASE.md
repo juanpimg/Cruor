@@ -1,8 +1,7 @@
 # Release process
 
 > **Estado (2026-12-24): pre-alpha Blood, sin release reproducible ni canal
-> verificado.** El motor es 100 % Blood (el árbol Rust está retirado en
-> `crates/_retired/`). La sección «Histórico (etapa Rust)» al final conserva el
+> verificado.** El motor es 100 % Blood (el árbol Rust está retirado). La sección «Histórico (etapa Rust)» al final conserva el
 > proceso anterior **solo como referencia**: no ejecutes sus comandos `cargo`
 > ni publiques sus cifras como estado vigente. Antes de publicar, consulta
 > [`README.md`](../README.md) (**Landlock enforced en el renderer headless**,
@@ -44,6 +43,8 @@
    - `.github/workflows/release.yml` construye `cd blood && tools/blood1 build -o out`
      y publica `cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz` junto con su
      `.sha256`, consumidos por `aur.yml` y `flatpak.yml` (hallazgo #4c cerrado).
+     Ambos solo se ejecutan desde `release.yml`, tras `check`, `test` y `build`;
+     para reintentar, relanza el job fallido de esa ejecución.
 4. **Post-release**
    - Verificar el artefacto y su `*.sha256` antes de anunciar el tag.
 
@@ -64,7 +65,7 @@ Antes del cutover a Blood, `docs/RELEASE.md` describía un proceso basado en
 `cargo test --workspace --locked`, artefactos `x86_64-unknown-linux-gnu` /
 `aarch64-apple-darwin` / `x86_64-pc-windows-msvc` y SBOM `cargo-cyclonedx`.
 Aquel árbol Rust (y sus workflows de release, verificación y firma `cosign`) está
-retirado en `crates/_retired/`; esos comandos y artefactos **no son vigentes**.
+retirado del repositorio; esos comandos y artefactos **no son vigentes**.
 
 ## Notas
 

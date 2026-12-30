@@ -13,6 +13,9 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                 if ix.has_own_prop(h, "prototype") {
                     match ix.lookup_prop_data(h, "prototype") {
                         .Obj(ph) => {
+                            if ph == ARRAY_PROTO {
+                                return ix.array_ctor(args)
+                            }
                             if ph == OBJECT_PROTO {
                                 let v = arg(args, 0)
                                 if ix.is_symbol(v.clone()) {
@@ -61,6 +64,10 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                 },
                 .None => {},
             }
+            // Async functions return a promise and run until their first await.
+            if ix.heap[h].async {
+                return ix.call_async_function(h, this_v.clone(), args.clone())
+            }
             // A generator function call makes a generator object instead of
             // running the body.
             if ix.heap[h].generator {
@@ -71,6 +78,10 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                 return ix.run_promise_callback(h, arg(args, 0))
             }
             ix.step()?
+            // Byte-budgeted native stack guard: covers getter/toString/JSON
+            // recursion paths that reach Interp.call through builtins too.
+            ix.stack_enter()?
+            defer { ix.stack_leave() }
             // Audit R2 #8: `frames` is an arena that never shrinks, so track
             // live call depth separately (RangeError on runaway recursion).
             if ix.call_depth >= ix.max_call_depth {
@@ -80,9 +91,13 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
             ix.call_depth += 1
             let parent = ix.heap[h].env
             let caller = ix.current
-            ix.frames.push(Frame { parent, vars: [], function_scope: true })
-            let id = ix.frames.len() - 1
+            ix.push_root(Value.Obj(h))
+            ix.push_root(this_v.clone())
+            for i in 0..args.len() { ix.push_root(args[i].clone()) }
+            let root_n = 2 + args.len()
+            let id = ix.push_frame(parent, true)
             ix.current = id
+            ix.debug_stack.push(ix.heap[h].name.clone())
             let result: Outcome = try {
                 let params = ix.heap[h].params.clone()
                 let i = 0
@@ -146,6 +161,8 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
             }
             ix.current = caller
             ix.call_depth -= 1
+            ix.pop_roots(root_n)
+            let _ = ix.debug_stack.pop() ?? "".clone()
             match result {
                 .Flow(flow) => match flow {
                     .Return(v) => v,
@@ -154,8 +171,25 @@ pub fn Interp.call(mut ix: Interp, move callee: Value, move this_v: Value, args:
                 .Thrown(v) => fail JsError.Thrown { value: v },
             }
         },
-        .Builtin(b) => ix.call_builtin(b, this_v, args)?,
-        _ => Value.Undefined,
+        .Builtin(b) => {
+            ix.builtin_depth += 1
+            let outcome: Result<Value, Value> = try {
+                Result.Ok(ix.call_builtin(b, this_v, args)?)
+            } catch {
+                JsError.Thrown { value } => Result.Err(value),
+            }
+            ix.builtin_depth -= 1
+            match outcome {
+                .Ok(v) => v,
+                .Err(e) => fail JsError.Thrown { value: e },
+            }
+        },
+        other => {
+            // ECMA-262 §13.3.6.1: calling a non-callable (including a missing
+            // method, i.e. undefined) throws TypeError.
+            let err = ix.make_error("TypeError", "${ix.to_js_string(other)} is not a function")
+            fail JsError.Thrown { value: err }
+        },
     }
 }
 
@@ -205,7 +239,7 @@ pub fn Interp.construct_with(mut ix: Interp, move callee: Value, args: Vec<Value
                 return match ix.lookup_prop_data(h, "prototype") {
                     .Obj(ph) => {
                         if ph == ARRAY_PROTO {
-                            Value.Obj(ix.alloc_array([]))
+                            ix.array_ctor(args)
                         } else {
                             Value.Obj(ix.alloc_object(Option.Some(ph)))
                         }

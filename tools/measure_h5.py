@@ -41,6 +41,32 @@ SITES = [
     ("curl_se", "tests/fixtures/real-sites/curl_se.html", 1024),
 ]
 
+# Fixed held-out sample chosen 2026-12-29 before measuring: all
+# tests/fixtures/real-sites/*.html sorted alphabetically, minus the 3 legacy
+# sites, then every 5th entry (indices 0,5,...,95), capped at 20.
+EXTENDED_SITES = [
+    ("68k_news", "tests/fixtures/real-sites/68k_news.html", 1024),
+    ("fedora_docs", "tests/fixtures/real-sites/fedora_docs.html", 1024),
+    ("libsdl_org", "tests/fixtures/real-sites/libsdl_org.html", 1024),
+    ("nginx_docs", "tests/fixtures/real-sites/nginx_docs.html", 1024),
+    ("openbsd_org", "tests/fixtures/real-sites/openbsd_org.html", 1024),
+    ("postgres_docs", "tests/fixtures/real-sites/postgres_docs.html", 1024),
+    ("rust_async", "tests/fixtures/real-sites/rust_async.html", 1024),
+    ("rust_miri", "tests/fixtures/real-sites/rust_miri.html", 1024),
+    ("rust_std", "tests/fixtures/real-sites/rust_std.html", 1024),
+    ("sqlite_atomic", "tests/fixtures/real-sites/sqlite_atomic.html", 1024),
+    ("sqlite_faq", "tests/fixtures/real-sites/sqlite_faq.html", 1024),
+    ("sqlite_locking", "tests/fixtures/real-sites/sqlite_locking.html", 1024),
+    ("sqlite_testing", "tests/fixtures/real-sites/sqlite_testing.html", 1024),
+    ("torproject", "tests/fixtures/real-sites/torproject.html", 1024),
+    ("wiki_git", "tests/fixtures/real-sites/wiki_git.html", 1024),
+    ("wiki_jpeg", "tests/fixtures/real-sites/wiki_jpeg.html", 1024),
+    ("wiki_quic_en", "tests/fixtures/real-sites/wiki_quic_en.html", 1024),
+    ("wiki_tls", "tests/fixtures/real-sites/wiki_tls.html", 1024),
+    ("wiki_webassembly", "tests/fixtures/real-sites/wiki_webassembly.html", 1024),
+    ("zig_learn", "tests/fixtures/real-sites/zig_learn.html", 1024),
+]
+
 CHROME_FLAGS_BASE = [
     "--headless=new",
     "--no-sandbox",
@@ -195,12 +221,12 @@ def aggregate(entries):
 
 def human_summary(report):
     lines = ["H5 parity measurement (threshold 16)", ""]
-    for section in ("fixtures", "sites"):
+    for section in ("fixtures", "sites", "extended_sites"):
         entries = report.get(section, {})
         agg = (report.get("aggregates") or {}).get(section)
         if not entries:
             continue
-        label = "Fixtures" if section == "fixtures" else "Sites"
+        label = "Fixtures" if section == "fixtures" else ("Sites" if section == "sites" else "Extended sites")
         if agg is not None:
             lines.append(
                 "%s (%d): %s%% mean parity (%s%% changed)"
@@ -233,6 +259,9 @@ def main(argv):
     group.add_argument(
         "--sites-only", action="store_true", help="measure only the real-site snapshots"
     )
+    group.add_argument(
+        "--extended-only", action="store_true", help="measure only the 20 held-out real sites"
+    )
     parser.add_argument(
         "--out", type=Path, default=None, help="directory for the PNG captures"
     )
@@ -252,8 +281,9 @@ def main(argv):
     )
     args = parser.parse_args(argv)
 
-    measure_fixtures = not args.sites_only
-    measure_sites = not args.fixtures_only
+    measure_fixtures = not args.sites_only and not args.extended_only
+    measure_sites = not args.fixtures_only and not args.extended_only
+    measure_extended = args.extended_only
 
     items = []
     if measure_fixtures:
@@ -262,6 +292,9 @@ def main(argv):
     if measure_sites:
         for item_id, relative, width in SITES:
             items.append((item_id, relative, width, "sites"))
+    if measure_extended:
+        for item_id, relative, width in EXTENDED_SITES:
+            items.append((item_id, relative, width, "extended_sites"))
 
     binary = resolve_binary(args.binary)
     chrome = resolve_chrome(args.chrome)
@@ -282,7 +315,7 @@ def main(argv):
         out_dir = args.out
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    report = {"fixtures": {}, "sites": {}, "aggregates": {}}
+    report = {"fixtures": {}, "sites": {}, "extended_sites": {}, "aggregates": {}}
     failures = 0
     try:
         for item_id, relative, width, section in items:
@@ -303,7 +336,7 @@ def main(argv):
         if temp_dir is not None:
             temp_dir.cleanup()
 
-    for section in ("fixtures", "sites"):
+    for section in ("fixtures", "sites", "extended_sites"):
         if report[section]:
             report["aggregates"][section] = aggregate(list(report[section].values()))
         else:
@@ -312,7 +345,7 @@ def main(argv):
     if failures:
         print("measure_h5: %d measurement(s) failed" % failures, file=sys.stderr)
         return 1
-    if not report["fixtures"] and not report["sites"]:
+    if not report["fixtures"] and not report["sites"] and not report["extended_sites"]:
         print("measure_h5: no measurements produced", file=sys.stderr)
         return 1
 

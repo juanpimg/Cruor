@@ -69,11 +69,14 @@ fn agent_nearest_element(d: Dom, mut node: u64) -> Option<u64> {
 /// shortcut: no z-index/transparency; when no element box covers the point,
 /// resolve to the nearest element ancestor, else the first element in the DOM;
 /// subir con P1.4 audit.blood y display_hit_test.blood.
-fn agent_hit_test(d: Dom, x: u64, y: u64) -> Option<u64> needs { std.sys.Fs } {
-    let rules = parse_stylesheet(load_sheet_with_imports(d.clone(), ".", Viewport.new(1000, 600)))
-    let styles = compute_all_vp(d.clone(), rules, Viewport.new(1000, 600))
-    let res = load_images_vp(d.clone(), ".", Viewport.new(1000, 600))
-    let tree = layout_res(d.clone(), styles, 1000, move res)
+fn agent_hit_test(d: Dom, x: u64, y: u64, vp: Viewport) -> Option<u64> needs { std.sys.Fs } {
+    let sheet_text = load_sheet_with_imports(d.clone(), ".", vp)
+    let rules = parse_stylesheet(sheet_text.clone(), vp)
+    let styles = compute_all_cq(d.clone(), rules.clone(), vp)
+    let res = load_images_reusing(d.clone(), ".", vp, sheet_text.clone(), rules.clone(), styles.clone())
+    let fonts = load_font_db_styles(".".clone(), sheet_text, styles.clone())
+    font_db_add_scripts(mut fonts, d)
+    let tree = layout_res_vp_fonts(d.clone(), styles, vp, move res, move fonts)
     let best: u64 = NO_PARENT
     let best_area: u64 = std.u64.MAX
     let fallback: u64 = NO_PARENT
@@ -143,7 +146,7 @@ pub fn agent_resolve_target(s: AgentSession, target: str) -> Option<u64> needs {
         let x = std.num.parse_u64(parts[0].trim().clone()) ?? std.u64.MAX
         let y = std.num.parse_u64(parts[1].trim().clone()) ?? std.u64.MAX
         if x < std.u64.MAX && y < std.u64.MAX {
-            return agent_hit_test(agent_dom_of(s), x, y)
+            return agent_hit_test(agent_dom_of(s), x, y, Viewport.new(s.st.view_w, s.st.view_h))
         }
     }
     agent_resolve_simple(s, target)
@@ -227,6 +230,40 @@ fn agent_fill_ix(move ix: js.Interp, node: u64, text: str) -> js.Interp {
     let _ = ix.dispatch_event_named(target.clone(), "input")
     let _ = ix.dispatch_event_named(target, "change")
     ix
+}
+
+// HTML §4.10.7: picks the option whose value (or text) is `value`.
+fn agent_select_ix(move ix: js.Interp, node: u64, value: str) -> (js.Interp, str) {
+    if cruor.Dom.tag(ix.dom, node) != "select" { return (ix, "select: target is not a <select>") }
+    let opts: Vec<u64> = []
+    collect_select_options(ix.dom, node, mut opts, 0)
+    let chosen: Option<u64> = .None
+    for o in opts.clone() {
+        let own = ix.dom.attr(o, "value") ?? iso_node_text(ix.dom, o).trim().clone()
+        if own == value { chosen = .Some(o) }
+    }
+    let pick = match chosen { .Some(o) => o, .None => return (ix, "select: no option '${value}'") }
+    for o in opts { cruor.Dom.remove_attr(mut ix.dom, o, "selected") }
+    cruor.Dom.put_attr(mut ix.dom, pick, "selected", "selected")
+    let target = ix.dom_wrap(node)
+    let _ = ix.dispatch_event_named(target.clone(), "input")
+    let _ = ix.dispatch_event_named(target, "change")
+    (ix, "")
+}
+
+pub fn agent_select_step(move s: AgentSession, target: str, value: str) -> (AgentSession, StepOutcome) {
+    let host = match s.host.clone() {
+        .Some(h) => h,
+        .None => return agent_finish_step(move s, "select", "no document open", "", false),
+    }
+    let node = match agent_resolve_simple(s, target.clone()) {
+        .Some(n) => n,
+        .None => return agent_finish_step(move s, "select", "target not found: ${target}", "", false),
+    }
+    let ix = host.ix.clone()
+    let (ix2, err) = agent_select_ix(move ix, node, value)
+    s.host = Option.Some(agent_host_with_ix(move host, move ix2))
+    agent_finish_step(move s, "select", err, "", false)
 }
 
 fn agent_press_ix(move ix: js.Interp, key: str, activated: Option<u64>) -> js.Interp {
@@ -391,7 +428,7 @@ fn agent_commit_open(move s: AgentSession, move st: State, move loaded: Loaded) 
 
 /// Executes one parsed step, returning the updated session and its outcome.
 pub fn agent_exec_step(move s: AgentSession, step: AgentStep) -> (AgentSession, StepOutcome)
-    needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
     if step.cmd != .Open {
         return agent_dom_step(move s, step)
     }
@@ -403,7 +440,7 @@ pub fn agent_exec_step(move s: AgentSession, step: AgentStep) -> (AgentSession, 
     }
     let (st, loaded) = load_target_cached_policy(mut s.st.clone(), step.arg1.clone(), s.allow_private, s.allowed_origins.clone())
     let status = loaded.status.clone()
-    let err = if loaded.width == 0 && loaded.height == 0 {
+    let err = if loaded.error || (loaded.width == 0 && loaded.height == 0) {
         if status.len() > 0 { status.clone() } else { "could not open ${step.arg1}".clone() }
     } else { "" }
     let result = if err.len() == 0 { status.clone() } else { "" }
@@ -412,7 +449,7 @@ pub fn agent_exec_step(move s: AgentSession, step: AgentStep) -> (AgentSession, 
 }
 
 fn agent_step_loop(move s: AgentSession, steps: Vec<AgentStep>, start: u64, json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.sys.Random } fails { std.sys.IoError } {
     let idx = start
     while idx < steps.len() {
         let (next, out) = agent_exec_step(move s, steps[idx].clone())
@@ -426,14 +463,14 @@ fn agent_step_loop(move s: AgentSession, steps: Vec<AgentStep>, start: u64, json
 
 /// Runs the parsed step sequence and returns the process exit status (0/1).
 pub fn agent_run_steps(move st: State, steps: Vec<AgentStep>, json: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.sys.Random } fails { std.sys.IoError } {
     let sess = AgentSession.new(move st)
     agent_step_loop(move sess, steps, 0, json)?
 }
 
 /// Policy-aware variant (main passes parsed flags/origins).
 pub fn agent_run_steps_policy(move st: State, steps: Vec<AgentStep>, json: bool, allow_private: bool, allowed_origins: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, std.sys.Random } fails { std.sys.IoError } {
     let sess = AgentSession.new(move st)
     sess.allow_private = allow_private
     sess.allowed_origins = allowed_origins.clone()

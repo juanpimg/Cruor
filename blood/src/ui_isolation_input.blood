@@ -1,0 +1,331 @@
+namespace cruor
+
+// Parent-side input routing for isolated documents: clicks and key events are
+// forwarded to the sandboxed child, whose re-render result replaces the tab's
+// bitmap/metadata. Links and scrolling stay in the parent.
+
+/// Sends one input/tick event to the child and collects its new render.
+pub fn iso_send_event(
+    mut session: IsolationSession,
+    kind: str,
+    x: i64,
+    y: i64,
+    value: str,
+    now_ms: u64,
+    jar: CookieJar,
+) -> (IsoLoaded, str) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    // A blocked child reads nothing but the answer it is waiting for.
+    if session.ask is .Some(_) {
+        return (IsoLoaded { suspended: true, jar: jar.clone(), ..IsoLoaded.empty() }, "".clone())
+    }
+    let gesture = kind == "click" || (kind == "key" && value == "enter")
+    if gesture { session.dialogs_used = 0u64 }
+    session.ask_gesture = gesture
+    session.ask_link = ""
+    let id = session.next_id
+    session.next_id += 1u64
+    if !iso_send_bounded(session.handle, id, WorkerIn.Event {
+        kind: kind.clone(),
+        x,
+        y,
+        value: value.clone(),
+        now_ms,
+    }, session.total_timeout_ms) {
+        iso_abort_for_input(session.handle)
+        return (IsoLoaded.empty(), "renderer crashed or timed out".clone())
+    }
+    let (loaded, err) = iso_collect_response(
+        mut session,
+        id,
+        session.page_url.clone(),
+        session.base_dir.clone(),
+        jar,
+        now_ms / 1000u64,
+    )
+    loaded.gesture = gesture
+    (loaded, err)
+}
+
+/// Whether a form request reported by the (hostile) child may be followed.
+/// http(s) targets follow the normal navigation rules; a local path needs a
+/// local document, a GET, a user activation and stays inside its directory.
+pub fn iso_form_target_allowed(page_url: str, req: FormRequest, gesture: bool) -> bool {
+    let low = iso_lower_ascii(req.url.clone())
+    if low.starts_with("http://") || low.starts_with("https://") { return true }
+    if req.method != "GET" || !gesture || is_navigable_url(page_url.clone()) { return false }
+    let path = strip_query_fragment(req.url.clone())
+    if has_url_scheme(path.clone()) { return false }
+    iso_path_confined(dir_name(page_url), path)
+}
+
+fn iso_abort_for_input(h: WorkerHandle) needs { WorkerProcess } {
+    let _ = worker_kill_child(h.pid, 9i32)
+    let _ = worker_close_msg(h.fd)
+    let _ = worker_wait_child(h.pid, 1000i64)
+}
+
+pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) needs { std.sys.Fs } {
+    let form = loaded.form.clone()
+    s.jar = loaded.jar.clone()
+    if loaded.suspended {
+        s.needs_upload = true
+        return
+    }
+    if loaded.storage.len() > 0u64 {
+        let page_url = if s.page_url.len() > 0u64 { s.page_url.clone() } else { s.url.clone() }
+        let _ = host_storage_write_origin(s.data_dir.clone(), page_url, loaded.storage.clone())
+    }
+    s.title = loaded.title
+    s.width = loaded.width
+    s.height = loaded.height
+    s.pixels = loaded.pixels
+    s.links = loaded.links
+    s.controls = loaded.controls
+    s.hit_boxes = loaded.hit_boxes
+    s.iso_has_timers = loaded.has_timers
+    s.extras.runs = loaded.runs
+    if loaded.mixed { security_mark(mut s, s.page_url.clone(), MARK_MIXED) }
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    s.needs_upload = true
+    let gesture = loaded.gesture
+    match form {
+        .Some(req) => {
+            s.focused_control = Option.None
+            if !iso_form_target_allowed(s.page_url.clone(), req.clone(), gesture) {
+                s.status = "blocked form action".clone()
+            } else if req.method == "GET" {
+                s.history_before_pending = s.history.clone()
+                s.pending = Option.Some(req.url.clone())
+                s.status = "submitting form...".clone()
+            } else {
+                s.pending_post = Option.Some(req)
+                // Chosen files are attached when the POST is flushed.
+                s.status = "submitting POST...".clone()
+            }
+        }
+        .None => {},
+    }
+}
+
+fn iso_fail_page(mut s: State, reason: str) {
+    let r = iso_error_page(s.width)
+    s.title = r.title
+    s.width = r.width
+    s.height = r.height
+    s.pixels = r.pixels
+    s.links = r.links
+    s.controls = r.controls
+    s.hit_boxes = r.hit_boxes
+    s.status = reason.clone()
+    s.iso = Option.None
+    // An error page is never vouched for with the previous document's label.
+    security_mark(mut s, s.page_url.clone(), MARK_BAD)
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+    s.needs_upload = true
+}
+
+/// Re-renders the isolated page when the window size differs from the one its
+/// child has (first draw, resize, tab switch).
+pub fn iso_sync_viewport(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return,
+    }
+    if session.view_w == s.view_w && session.view_h == s.view_h { return }
+    session.view_w = s.view_w
+    session.view_h = s.view_h
+    let (loaded, err) = iso_send_event(mut session, "resize".clone(), s.view_w.to_i64(), s.view_h.to_i64(), "".clone(), wall_secs() * 1000u64, s.jar.clone())
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return
+    }
+    s.iso = Option.Some(session)
+    iso_apply_loaded(mut s, move loaded)
+}
+
+/// Sends a throttled tick event while the child has pending timers.
+pub fn iso_tick(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    if s.iso is .None || !s.iso_has_timers { return }
+    let now_ms = wall_secs() * 1000u64
+    if now_ms < s.iso_last_tick_ms + 50u64 { return }
+    s.iso_last_tick_ms = now_ms
+    let session_opt = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return,
+    }
+    let session = session_opt
+    let (loaded, err) = iso_send_event(mut session, "tick".clone(), 0i64, 0i64, "".clone(), now_ms, s.jar.clone())
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return
+    }
+    s.iso = Option.Some(session)
+    iso_apply_loaded(mut s, move loaded)
+}
+
+pub fn iso_follow_link(mut s: State, href: str) {
+    s.focused_control = Option.None
+    if href.starts_with("#") {
+        jump_to_fragment(mut s, href)
+        return
+    }
+    match resolve_click_nav(s.url.clone(), href) {
+        .Some(u) => {
+            s.history_before_pending = s.history.clone()
+            s.pending = Option.Some(u)
+        }
+        .None => { s.status = "blocked link".clone() },
+    }
+}
+
+/// Click routing for `--isolated`: forwards the hit node to the child, then
+/// handles link navigation in the parent. Returns true when isolated.
+pub fn iso_browser_click(mut s: State, x: f32, y: f32, jar: CookieJar) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session_opt = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let zoom = match s.shell {
+        .Some(sh) => shell_clamp_zoom(sh.zoom),
+        .None => 1.0,
+    }
+    let vx = x / zoom
+    let vy = y / zoom
+    let (px, py) = page_point(vx, vy, s.scroll)
+    let hit_node: Option<u64> = if px >= 0 && py >= 0 {
+        hit_node_at(s.hit_boxes.clone(), px.to_u64(), py.to_u64())
+    } else {
+        Option.None
+    }
+    let session = session_opt
+    match hit_node {
+        .Some(nid) => {
+            let (loaded, err) = iso_send_event(
+                mut session, "click".clone(), nid.to_i64(), 0i64, "".clone(), wall_secs() * 1000u64, jar.clone(),
+            )
+            if err.len() > 0u64 {
+                iso_fail_page(mut s, err)
+                return true
+            }
+            s.iso = Option.Some(session)
+            let has_form = loaded.form is .Some(_)
+            let waiting = loaded.suspended
+            let prevented = loaded.prevented
+            iso_apply_loaded(mut s, move loaded)
+            if waiting {
+                // The link is followed after the answer, unless it is cancelled.
+                let link = s.link_at_point(vx, vy) ?? "".clone()
+                match s.iso.clone() {
+                    .Some(blocked) => {
+                        blocked.ask_link = link
+                        s.iso = .Some(blocked)
+                    }
+                    .None => {},
+                }
+                return true
+            }
+            if has_form || prevented { return true }
+            let focus: Option<PageControl> = Option.None
+            for c in s.controls.clone() {
+                if c.node == nid && (c.tag == "input" || c.tag == "textarea")
+                    && c.kind != "checkbox" && c.kind != "submit" && c.kind != "button" {
+                    focus = Option.Some(c.clone())
+                }
+            }
+            s.focused_control = focus
+            match s.focused_control.clone() {
+                .Some(c) => { s.status = "typing in ${c.tag}".clone() },
+                .None => {},
+            }
+        }
+        .None => {},
+    }
+    match s.link_at_point(vx, vy) {
+        .Some(href) => {
+            iso_follow_link(mut s, href)
+            return true
+        }
+        .None => {},
+    }
+    if hit_node is .None { s.status = "no link here".clone() }
+    true
+}
+
+
+/// Pastes cleaned clipboard text into the focused form control in the child.
+pub fn iso_browser_paste(mut s: State, node: u64, form_id: u64, text: str, jar: CookieJar) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session_opt = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let session = session_opt
+    let (loaded, err) = iso_send_event(
+        mut session, "paste".clone(), node.to_i64(), form_id.to_i64(), text, wall_secs() * 1000u64, jar,
+    )
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return false
+    }
+    s.iso = Option.Some(session)
+    iso_apply_loaded(mut s, move loaded)
+    s.status = "pasted".clone()
+    true
+}
+
+/// Key routing for `--isolated`: focused form controls are edited inside the
+/// child and re-rendered; Enter submits the owning form.
+pub fn iso_browser_key(mut s: State, k: ui.KeyIn, mods: ui.Mods, up: bool, jar: CookieJar) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session_opt = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if up || mods.ctrl || mods.opt || mods.cmd { return false }
+    let ctrl = match s.focused_control.clone() {
+        .Some(c) => c,
+        .None => return false,
+    }
+    let value = match k {
+        .Escape => {
+            s.focused_control = Option.None
+            s.status = "unfocused".clone()
+            return true
+        }
+        .Enter => "enter".clone(),
+        .Backspace => "backspace".clone(),
+        .Space => "space".clone(),
+        .Char { ch } => {
+            if ch < 32u32 { return false }
+            std.text.from_scalar(ch)
+        }
+        _ => return false,
+    }
+    let session = session_opt
+    let (loaded, err) = iso_send_event(
+        mut session,
+        "key".clone(),
+        ctrl.node.to_i64(),
+        ctrl.form_id.to_i64(),
+        value,
+        wall_secs() * 1000u64,
+        jar,
+    )
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return true
+    }
+    s.iso = Option.Some(session)
+    let has_form = loaded.form is .Some(_)
+    iso_apply_loaded(mut s, move loaded)
+    if !has_form {
+        match control_at(s.controls.clone(), ctrl.x, ctrl.y) {
+            .Some(c) => {
+                if c.node == ctrl.node {
+                    s.focused_control = Option.Some(c)
+                    s.status = "input".clone()
+                }
+            }
+            .None => {},
+        }
+    }
+    true
+}

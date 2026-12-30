@@ -1,0 +1,438 @@
+namespace js
+
+// Resumable expression evaluation for async functions and generators. Every
+// expression frame advances one step; child expressions without suspension
+// points run synchronously through the normal evaluator, while children with
+// await/yield push their own frame and suspend without re-evaluation.
+
+fn Interp.expr_start_child(mut ix: Interp, move cont: AsyncCont, child: Expr) -> AsyncAction {
+    let c = cont
+    c.stage += 1
+    if expr_needs_frame(child.clone()) {
+        return AsyncAction.Push(c, new_cont(AsyncContKind.Expr(child.clone())))
+    }
+    let sig = ix.async_sync_eval(child)
+    if sig.kind != .Normal {
+        return AsyncAction.Complete(sig)
+    }
+    c.pending_value = sig.value
+    return AsyncAction.Replace(c)
+}
+
+fn expr_take_child(move cont: AsyncCont, has_child: bool, child: AsyncSignal) -> (AsyncCont, bool) {
+    let c = cont
+    if has_child {
+        if child.kind != .Normal {
+            return (c, false)
+        }
+        c.pending_value = child.value.clone()
+    }
+    (c, true)
+}
+
+fn expr_short(op: LogicalOp, v: Value) -> bool {
+    match op {
+        .And => !Value.truthy(v),
+        .Or => Value.truthy(v),
+        .Nullish => !match v { .Null | .Undefined => true, _ => false },
+    }
+}
+
+fn expr_step_number(n: f64, inc: bool) -> Value {
+    if inc { Value.Number(n + 1.0) } else { Value.Number(n - 1.0) }
+}
+
+fn expr_nullish(v: Value) -> bool {
+    match v {
+        .Null | .Undefined => true,
+        _ => false,
+    }
+}
+
+fn Interp.expr_bind_const_destructure(mut ix: Interp, names: Vec<str>, v: Value, from_object: bool, rest: bool) -> () fails { JsError } {
+    for i in 0..names.len() {
+        let is_rest = rest && i + 1 == names.len()
+        let item = if is_rest {
+            ix.rest_of(v.clone(), from_object, names.clone(), i)?
+        } else {
+            let key = if from_object { Value.Str(names[i].clone()) } else { Value.Number(i.to_f64()) }
+            ix.get_member(v.clone(), key)?
+        }
+        ix.define_const(names[i].clone(), item)
+    }
+}
+
+pub fn Interp.async_step_expr(mut ix: Interp, move cont: AsyncCont, move e: Expr, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+    let ext = decode_ast_ext(e.clone())
+    match ext {
+        .None => {},
+        .ConstDecl(name, init) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, init) }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            ix.define_const(name, pair.0.pending_value.clone())
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .ConstDestructure(names, init, from_object, rest) => {
+            if cont.stage == 0 {
+                let init_e = match init { .Some(x) => x, .None => Expr.Undefined }
+                return ix.expr_start_child(cont, init_e)
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            ix.expr_bind_const_destructure(names, pair.0.pending_value.clone(), from_object, rest)?
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .BitUnary(op, inner) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, inner) }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let v = ix.eval_bit_unary(op, pair.0.pending_value.clone())?
+            return AsyncAction.Complete(signal_normal(v))
+        },
+        .BitBinary(op, l, r) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, l) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                c.vals.push(c.pending_value.clone())
+                return ix.expr_start_child(c, r)
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let c = pair.0
+            let v = ix.eval_bit_binary(op, c.vals[0].clone(), c.pending_value.clone())?
+            return AsyncAction.Complete(signal_normal(v))
+        },
+        .BitCompound(op, target, rhs) => {
+            // Resolve the target once, then evaluate rhs and assign.
+            let tgt = target.clone()
+            match tgt {
+                .Name(n) => {
+                    if cont.stage == 0 {
+                        let old = ix.lookup(n)
+                        let c = cont
+                        c.vals.push(old)
+                        c.stage = 1
+                        return ix.expr_start_child(c, rhs)
+                    }
+                    let pair = expr_take_child(cont, has_child, child.clone())
+                    if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                    let c = pair.0
+                    let nv = ix.eval_bit_binary(op, c.vals[0].clone(), c.pending_value.clone())?
+                    ix.assign_checked(n, nv.clone())?
+                    return AsyncAction.Complete(signal_normal(nv))
+                },
+                .Member(obj, key) => {
+                    if cont.stage == 0 { return ix.expr_start_child(cont, obj) }
+                    if cont.stage == 1 {
+                        let pair = expr_take_child(cont, has_child, child.clone())
+                        if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                        let c = pair.0
+                        c.vals.push(c.pending_value.clone())
+                        return ix.expr_start_child(c, key)
+                    }
+                    if cont.stage == 2 {
+                        let pair = expr_take_child(cont, has_child, child.clone())
+                        if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                        let c = pair.0
+                        c.vals.push(c.pending_value.clone())
+                        let old = ix.get_member(c.vals[0].clone(), c.vals[1].clone())?
+                        let cc = c
+                        cc.vals.push(old)
+                        return ix.expr_start_child(cc, rhs)
+                    }
+                    let pair = expr_take_child(cont, has_child, child.clone())
+                    if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                    let c = pair.0
+                    let nv = ix.eval_bit_binary(op, c.vals[2].clone(), c.pending_value.clone())?
+                    ix.set_member(c.vals[0].clone(), c.vals[1].clone(), nv.clone())?
+                    return AsyncAction.Complete(signal_normal(nv))
+                },
+            }
+        },
+    }
+    match move e {
+        .Unary(.Await, inner) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, inner) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                let ph = match ix.is_promise(c.pending_value.clone()) {
+                    .Some(h) => h,
+                    .None => {
+                        let h = ix.alloc_promise()
+                        ix.promise_settle(h, PROMISE_FULFILLED, c.pending_value.clone())
+                        h
+                    },
+                }
+                let cc = c
+                cc.stage = 2
+                return AsyncAction.Await(cc, ph)
+            }
+            // Resumed after the awaited promise settled.
+            if has_child {
+                if child.kind == .Normal { return AsyncAction.Complete(signal_normal(child.value.clone())) }
+                return AsyncAction.Complete(child.clone())
+            }
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .Yield(inner, delegate) => {
+            if delegate {
+                if cont.stage == 0 {
+                    let ie = match inner { .Some(x) => x, .None => Expr.Undefined }
+                    return ix.expr_start_child(cont, ie)
+                }
+                if cont.stage == 1 {
+                    let pair = expr_take_child(cont, has_child, child.clone())
+                    if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                    let vals = ix.iter_values_checked(pair.0.pending_value.clone())?
+                    let c = pair.0
+                    c.vals = vals
+                    c.index = 0
+                    c.stage = 2
+                    return AsyncAction.Replace(c)
+                }
+                if cont.stage == 2 {
+                    if cont.index >= cont.vals.len() {
+                        return AsyncAction.Complete(signal_normal(Value.Undefined))
+                    }
+                    let v = cont.vals[cont.index].clone()
+                    let c = cont
+                    c.index += 1
+                    c.stage = 3
+                    return AsyncAction.Yield(c, v)
+                }
+                if has_child {
+                    if child.kind == .Throw || child.kind == .Return { return AsyncAction.Complete(child.clone()) }
+                }
+                let c = cont
+                c.stage = 2
+                return AsyncAction.Replace(c)
+            }
+            if cont.stage == 0 {
+                match inner {
+                    .Some(x) => return ix.expr_start_child(cont, x),
+                    .None => {
+                        let c = cont
+                        c.vals.push(Value.Undefined)
+                        c.stage = 2
+                        return AsyncAction.Replace(c)
+                    },
+                }
+            }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                c.stage = 2
+                return AsyncAction.Replace(c)
+            }
+            if cont.stage == 2 {
+                let c = cont
+                c.stage = 3
+                let v = c.pending_value.clone()
+                return AsyncAction.Yield(c, v)
+            }
+            if has_child {
+                if child.kind == .Normal { return AsyncAction.Complete(signal_normal(child.value.clone())) }
+                return AsyncAction.Complete(child.clone())
+            }
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .Unary(op, inner) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, inner) }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let v = ix.unary(op, pair.0.pending_value.clone())?
+            return AsyncAction.Complete(signal_normal(v))
+        },
+        .Binary(op, l, r) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, l) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                c.vals.push(c.pending_value.clone())
+                return ix.expr_start_child(c, r)
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let c = pair.0
+            let v = ix.binary(op, c.vals[0].clone(), c.pending_value.clone())?
+            return AsyncAction.Complete(signal_normal(v))
+        },
+        .Logical(op, l, r) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, l) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                if expr_short(op, c.pending_value.clone()) {
+                    return AsyncAction.Complete(signal_normal(c.pending_value.clone()))
+                }
+                return ix.expr_start_child(c, r)
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            return AsyncAction.Complete(signal_normal(pair.0.pending_value.clone()))
+        },
+        .Sequence(a, b) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, a) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                return ix.expr_start_child(c, b)
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            return AsyncAction.Complete(signal_normal(pair.0.pending_value.clone()))
+        },
+        .Ternary(cond, yes, no) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, cond) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                if Value.truthy(c.pending_value.clone()) {
+                    return ix.expr_start_child(c, yes)
+                }
+                return ix.expr_start_child(c, no)
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            return AsyncAction.Complete(signal_normal(pair.0.pending_value.clone()))
+        },
+        .Member(obj, key) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, obj) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                c.vals.push(c.pending_value.clone())
+                return ix.expr_start_child(c, key)
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let c = pair.0
+            let v = ix.get_member(c.vals[0].clone(), c.pending_value.clone())?
+            return AsyncAction.Complete(signal_normal(v))
+        },
+        .OptMember(obj, key) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, obj) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                if expr_nullish(c.pending_value.clone()) {
+                    return AsyncAction.Complete(signal_normal(Value.Undefined))
+                }
+                c.vals.push(c.pending_value.clone())
+                return ix.expr_start_child(c, key)
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let c = pair.0
+            let v = ix.get_member(c.vals[0].clone(), c.pending_value.clone())?
+            return AsyncAction.Complete(signal_normal(v))
+        },
+        .Assign(target, val) => {
+            return ix.async_step_assign(cont, target, val, has_child, child)?
+        },
+        .Compound(target, op, val) => {
+            return ix.async_step_compound(cont, target, op, val, has_child, child)?
+        },
+        .LogicalAssign(target, op, val) => {
+            return ix.async_step_logical_assign(cont, target, op, val, has_child, child)?
+        },
+        .Update(prefix, inc, target) => {
+            return ix.async_step_update(cont, prefix, inc, target, has_child, child)?
+        },
+        .Call(callee, args) => {
+            return ix.async_step_call(cont, callee, args, false, has_child, child)?
+        },
+        .OptCall(callee, args) => {
+            return ix.async_step_call(cont, callee, args, true, has_child, child)?
+        },
+        .New(callee, args) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, callee) }
+            if cont.stage == 1 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                c.vals.push(c.pending_value.clone())
+                c.index = 0
+                c.stage = 2
+                return AsyncAction.Replace(c)
+            }
+            if cont.stage == 2 {
+                let c = cont
+                if c.index >= args.len() {
+                    let callee_v = c.vals[0].clone()
+                    let cargs: Vec<Value> = []
+                    let i: u64 = 1
+                    while i < c.vals.len() {
+                        cargs.push(c.vals[i].clone())
+                        i += 1
+                    }
+                    let r = ix.construct(callee_v, cargs)?
+                    return AsyncAction.Complete(signal_normal(r))
+                }
+                let a = args[c.index].clone()
+                match a {
+                    .Spread(inner) => {
+                        let cc = c
+                        cc.flag = true
+                        return ix.expr_start_child(cc, inner)
+                    },
+                    other => {
+                        let cc = c
+                        cc.flag = false
+                        return ix.expr_start_child(cc, other)
+                    },
+                }
+            }
+            if cont.stage == 3 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                if c.flag {
+                    let vals = ix.iter_values_checked(c.pending_value.clone())?
+                    for v in vals { c.vals.push(v.clone()) }
+                    c.flag = false
+                } else {
+                    c.vals.push(c.pending_value.clone())
+                }
+                c.index += 1
+                c.stage = 2
+                return AsyncAction.Replace(c)
+            }
+            return AsyncAction.Complete(signal_normal(Value.Undefined))
+        },
+        .Array(items) => {
+            return ix.async_step_array(cont, items, has_child, child)?
+        },
+        .Object(entries) => {
+            return ix.async_step_object(cont, entries, has_child, child)?
+        },
+        .Template(parts) => {
+            return ix.async_step_template(cont, parts, has_child, child)?
+        },
+        .TaggedTemplate(tag, parts) => {
+            return ix.async_step_tagged_template(cont, tag, parts, has_child, child)?
+        },
+        .Spread(inner) => {
+            if cont.stage == 0 { return ix.expr_start_child(cont, inner) }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            return AsyncAction.Complete(signal_normal(pair.0.pending_value.clone()))
+        },
+        other => {
+            let sig = ix.async_sync_eval(other)
+            return AsyncAction.Complete(sig)
+        },
+    }
+}

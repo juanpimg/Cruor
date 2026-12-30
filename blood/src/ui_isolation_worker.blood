@@ -1,0 +1,468 @@
+namespace cruor
+
+// Isolated renderer worker: parses, styles, runs JS, lays out and rasterizes a
+// document inside the sandboxed child. All filesystem/network reads are
+// mediated by the parent over IPC; bytes received from the parent are stored in
+// an in-memory `std.sys.MemFs`, so the existing pure render path works without
+// ever granting the child OS filesystem or network authority.
+
+// // shortcut: 8 MiB document cap (wire sent in 64 KiB chunks), raise with shared memory.
+pub const ISO_MAX_DOCUMENT_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+// // shortcut: 8 MiB per resource reply (wire sent in 64 KiB chunks), raise with shared memory.
+pub const ISO_MAX_RESOURCE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+// // shortcut: 1100 requests (1000 images plus sheets, scripts and fonts),
+// // 128 MiB and 20 s of fetching per load, raise with streaming paint.
+pub const ISO_MAX_REQUESTS: u64 = 1100u64
+pub const ISO_MAX_TOTAL_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const ISO_FETCH_BUDGET_NS: u64 = 20_000_000_000u64
+// // shortcut: 256 KiB pixel chunks and 64 MiB bitmap cap, raise with streaming paint.
+pub const ISO_PIXEL_CHUNK: u64 = 256u64 * 1024u64
+pub const ISO_MAX_PIXELS: u64 = 128u64 * 1024u64 * 1024u64
+pub const ISO_MAX_WIDTH: u64 = 4096u64
+pub const ISO_MAX_HEIGHT: u64 = 131072u64
+pub const ISO_MAX_PATH_BYTES: u64 = 512u64
+
+pub const ISO_KIND_CSS: u32 = 0u32
+pub const ISO_KIND_IMAGE: u32 = 1u32
+pub const ISO_KIND_SCRIPT: u32 = 2u32
+pub const ISO_KIND_IMPORT: u32 = 3u32
+pub const ISO_KIND_FONT: u32 = 4u32
+pub const ISO_KIND_FETCH: u32 = 5u32
+pub const ISO_FONT_SLOTS: u64 = 13u64
+
+pub struct IsoWorkerDoc {
+    pub url: str,
+    pub base: str,
+    pub width: u64,
+    pub view_h: u64 = DEFAULT_VIEWPORT_HEIGHT,
+    pub now_ms: u64,
+    pub dom: Dom,
+    pub sh: Option<ScriptHost>,
+    pub resources: Vec<(str, Vec<u8>)> = [],
+    pub controls: Vec<PageControl> = [],
+    pub hit_boxes: Vec<HitBox> = [],
+    pub form: Option<FormRequest> = .None,
+}
+
+pub fn iso_lower_ascii(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn iso_is_http_url(s: str) -> bool {
+    let r = s.trim()
+    r.starts_with("http://") || r.starts_with("https://")
+}
+
+fn iso_skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { i += 1u64 } else { break }
+    }
+    i
+}
+
+fn iso_read_css_ref(s: str, from: u64) -> (str, u64) {
+    let i = iso_skip_ws(s, from)
+    if i >= s.len() { return ("".clone(), i) }
+    let quote = s.byte(i)
+    if quote == 34u8 || quote == 39u8 {
+        let start = i + 1u64
+        let j = start
+        while j < s.len() && s.byte(j) != quote { j += 1u64 }
+        return (s[start..j].trim().clone(), if j < s.len() { j + 1u64 } else { j })
+    }
+    let start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 41u8 || b == 59u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { break }
+        i += 1u64
+    }
+    (s[start..i].trim().clone(), i)
+}
+
+fn iso_match_at(s: str, at: u64, needle: str) -> bool {
+    if at + needle.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < needle.len() {
+        let b = s.byte(at + i)
+        let want = needle.byte(i)
+        if b >= 65u8 && b <= 90u8 { if b + 32u8 != want { return false } }
+        else if b != want { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn iso_push_ref(mut out: Vec<(u32, str, str)>, kind: u32, context: str, reference: str) {
+    let r = reference.trim().clone()
+    if r.len() == 0 || r.len() > 2048u64 { return }
+    let low = iso_lower_ascii(r.clone())
+    if low.starts_with("data:") || low.starts_with("#") || low.starts_with("javascript:") { return }
+    out.push((kind, context.clone(), r))
+}
+
+/// Scans CSS text for `@import` and `url(...)` references and appends requests.
+pub fn iso_scan_css(css: str, context: str, mut out: Vec<(u32, str, str)>) {
+    let i: u64 = 0
+    while i < css.len() {
+        if css.byte(i) == 64u8 && iso_match_at(css, i, "@import") {
+            let p = iso_skip_ws(css, i + 7u64)
+            if p < css.len() && iso_match_at(css, p, "url(") {
+                let (r, np) = iso_read_css_ref(css, p + 4u64)
+                iso_push_ref(mut out, ISO_KIND_IMPORT, context.clone(), r)
+                i = if np > p { np } else { p + 1u64 }
+                continue
+            }
+            let (r, np) = iso_read_css_ref(css, p)
+            iso_push_ref(mut out, ISO_KIND_IMPORT, context.clone(), r)
+            i = if np > i { np } else { i + 1u64 }
+            continue
+        }
+        if iso_match_at(css, i, "url(") {
+            let (r, np) = iso_read_css_ref(css, i + 4u64)
+            iso_push_ref(mut out, ISO_KIND_IMAGE, context.clone(), r)
+            i = if np > i { np } else { i + 1u64 }
+            continue
+        }
+        i += 1u64
+    }
+}
+
+pub fn iso_node_text(d: Dom, node: u64) -> str {
+    let text = ""
+    for i in 0..d.child_count(node) {
+        let ch = d.child(node, i)
+        if d.kind(ch) == .Text { text.push(d.text(ch)) }
+    }
+    text
+}
+
+fn iso_rel_has_stylesheet(rel: str) -> bool {
+    for part in iso_lower_ascii(rel).split(" ") {
+        if part.trim() == "stylesheet" { return true }
+    }
+    false
+}
+
+fn iso_collect_dom(d: Dom, page_url: str) -> Vec<(u32, str, str)> {
+    let out: Vec<(u32, str, str)> = []
+    for i in 0..d.len() {
+        if d.kind(i) != .Element { continue }
+        let tag = iso_lower_ascii(d.tag(i))
+        if tag == "link" && iso_rel_has_stylesheet(d.attr(i, "rel") ?? "") {
+            iso_push_ref(mut out, ISO_KIND_CSS, page_url.clone(), d.attr(i, "href") ?? "")
+        } else if tag == "img" {
+            iso_push_ref(mut out, ISO_KIND_IMAGE, page_url.clone(), d.attr(i, "src") ?? "")
+        } else if tag == "script" {
+            iso_push_ref(mut out, ISO_KIND_SCRIPT, page_url.clone(), d.attr(i, "src") ?? "")
+        } else if tag == "style" {
+            iso_scan_css_in_use(iso_node_text(d, i), page_url.clone(), d.clone(), mut out)
+        }
+        match d.attr(i, "style") {
+            .Some(s) => iso_scan_css(s, page_url.clone(), mut out),
+            .None => {},
+        }
+    }
+    for target in iso_inline_imports(d.clone(), resolve_doc_base(page_url.clone(), first_base_href(d))) {
+        out.push((ISO_KIND_SCRIPT, page_url.clone(), target.clone()))
+    }
+    out
+}
+
+fn iso_inline_sheets(d: Dom, page_url: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && iso_lower_ascii(d.tag(i)) == "style" { out.push((iso_node_text(d, i), page_url.clone())) }
+    }
+    out
+}
+
+
+/// Maps leading `../` segments to `_up/` so MemFs never sees parent segments.
+pub fn iso_mem_alias(path: str) -> str {
+    let rest = path.clone()
+    let prefix = ""
+    while rest.starts_with("../") {
+        prefix.push("_up/")
+        rest = rest[3..rest.len()].clone()
+    }
+    if prefix.len() == 0u64 { return path.clone() }
+    "${prefix}${rest}".clone()
+}
+
+fn iso_mem_path_ok(path: str) -> bool {
+    if path.len() == 0 || path.len() > ISO_MAX_PATH_BYTES { return false }
+    if path.contains("\0") { return false }
+    for seg in path.split("/") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+pub fn iso_mem_write(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if !iso_mem_path_ok(path.clone()) { return false }
+    let dir = dir_name(path.clone())
+    if dir.len() > 0 {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+    }
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// `patient` waits as long as the parent lives (a user answering a dialog).
+pub fn iso_wait_resource(req_id: u64, patient: bool = false) -> Option<WorkerIn> needs { WorkerProcess } {
+    let loop_state = WorkerIpcLoop.new()
+    let buf: Vec<u8> = []
+    let k: u64 = 0u64
+    while k < WORKER_FRAME_CHUNK {
+        buf.push(0u8)
+        k += 1u64
+    }
+    loop {
+        let n = worker_recv_msg(WORKER_CHILD_FD, mut buf, 30000i64)
+        if patient && n == WORKER_ERR_TIMEOUT { continue }
+        if n <= 0i64 { return .None }
+        let got: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            got.push(buf[i])
+            i += 1u64
+        }
+        let frames = worker_ipc_ingest(mut loop_state, got.view_of())
+        if loop_state.failed { return .None }
+        for frame in frames {
+            let (fid, msg) = frame.clone()
+            match msg.clone() {
+                WorkerIn.Resource { req_id: rid, kind: _, status: _, url: _, local_path: _, bytes: _ } => {
+                    if rid == req_id { return .Some(msg.clone()) }
+                }
+                WorkerIn.Close => return .None,
+                _ => { let _ = fid },
+            }
+        }
+    }
+}
+
+pub fn iso_error_frames(id: u64, code: u32, message: str) -> Vec<SandboxFrame> {
+    let out: Vec<SandboxFrame> = []
+    out.push(SandboxFrame.Out { id, msg: WorkerOut.Error { code, message: message.clone() } })
+    out
+}
+
+pub fn iso_pixel_frames(id: u64, rendered: Rendered) -> Vec<SandboxFrame> {
+    let out: Vec<SandboxFrame> = []
+    let w = rendered.width
+    let h = rendered.height
+    let pixels = rendered.pixels
+    let total = pixels.len()
+    if total > ISO_MAX_PIXELS { return iso_error_frames(id, 3u32, "bitmap exceeds isolation cap".clone()) }
+    let offset: u64 = 0u64
+    while offset < total {
+        let end = if total - offset > ISO_PIXEL_CHUNK { offset + ISO_PIXEL_CHUNK } else { total }
+        let chunk: Vec<u8> = []
+        let i = offset
+        while i < end {
+            chunk.push(pixels[i])
+            i += 1u64
+        }
+        out.push(SandboxFrame.Out {
+            id,
+            msg: WorkerOut.Pixels {
+                w: w.to_u32(),
+                h: h.to_u32(),
+                offset: offset.to_u32(),
+                total: total.to_u32(),
+                bytes: chunk,
+            },
+        })
+        offset = end
+    }
+    out
+}
+
+fn iso_worker_load(
+    id: u64,
+    html_bytes: Vec<u8>,
+    url: str,
+    base: str,
+    width: u32,
+    height: u32,
+    now_ms: u64,
+    storage: str,
+    csp: str,
+    mut st: RendererWorkerState,
+) -> Vec<SandboxFrame> needs { WorkerProcess, std.sys.Random } {
+    if html_bytes.len() > ISO_MAX_DOCUMENT_BYTES {
+        return iso_error_frames(id, 2u32, "document exceeds isolation cap".clone())
+    }
+    if storage.len() > 65_536u64 {
+        return iso_error_frames(id, 2u32, "storage payload too large".clone())
+    }
+    let html = match frame_try_from_utf8(html_bytes) {
+        .Some(t) => t,
+        .None => return iso_error_frames(id, 2u32, "document is not valid utf-8".clone()),
+    }
+    let w: u64 = if width > 0u32 { width.to_u64() } else { 1000u64 }
+    if w > ISO_MAX_WIDTH { return iso_error_frames(id, 2u32, "width exceeds isolation cap".clone()) }
+    let view_h: u64 = if height > 0u32 { height.to_u64() } else { DEFAULT_VIEWPORT_HEIGHT }
+    let frames: Vec<SandboxFrame> = []
+    provide { std.sys.MemFs } {
+        let d = parse(html.clone())
+        let queue: Vec<(u32, str, str)> = []
+        for slot in 0..ISO_FONT_SLOTS {
+            queue.push((ISO_KIND_FONT, "".clone(), "${slot}".clone()))
+        }
+        let dom_q = iso_collect_dom(d.clone(), url.clone())
+        for q in dom_q { queue.push(q.clone()) }
+        let got = IsoFetched { seen: Map.new<str, bool>() }
+        iso_fetch_queue(queue, d.clone(), url.clone(), mut got)
+        let externals = got.externals.clone()
+        let init_script = if storage.len() > 0u64 {
+            "__cruor_import_storage(${iso_json_quote(storage.clone())}); __cruor_storage_mark_saved();".clone()
+        } else { "".clone() }
+        let render_base = iso_mem_alias(base.clone())
+        let gate = DialogGate {}
+        let done: Option<(Rendered, ScriptHost)> = .None
+        while done is .None {
+            let (first, host) = render_document_hosted_with_externals_init_csp(
+                html.clone(), w, render_base.clone(), now_ms, externals.clone(), "${init_script}${iso_dialog_arm(gate)}".clone(), csp.clone(), url.clone(), view_h, host_entropy(),
+            )
+            if !iso_dialog_resolve(mut host, mut gate) { done = .Some((first, host)) }
+        }
+        let (rendered0, sh) = match move done { .Some(v) => v, .None => return iso_error_frames(id, 5u32, "script host lost".clone()) }
+        let settled = iso_worker_fetch_pump(mut sh, url.clone())
+        // Rules that only match what scripts added: fetch their images now.
+        let late: Vec<(u32, str, str)> = []
+        for (css, context) in got.sheets.clone() { iso_scan_css_in_use(css, context, sh.ix.dom.clone(), mut late) }
+        for (css, context) in iso_inline_sheets(sh.ix.dom.clone(), url.clone()) { iso_scan_css_in_use(css, context, sh.ix.dom.clone(), mut late) }
+        let before = got.resources.len()
+        iso_fetch_queue(late, sh.ix.dom.clone(), url.clone(), mut got)
+        let resources = got.resources.clone()
+        let rendered = if settled > 0u64 || resources.len() > before {
+            finish_render(sh.ix.dom.clone(), w, render_base.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone(), view_h, Option.Some(sh.clone()))
+        } else {
+            rendered0
+        }
+        let timers = sh.has_timers()
+        let meta = iso_meta_encode_full(rendered.clone(), Option.None, timers)
+        frames.push(SandboxFrame.Out { id, msg: WorkerOut.Doc { meta } })
+        let storage_out = iso_storage_export(mut sh)
+        if storage_out.len() > 0u64 {
+            frames.push(SandboxFrame.Out { id, msg: WorkerOut.Storage { data: storage_out } })
+        }
+        let px = iso_pixel_frames(id, rendered.clone())
+        for f in px { frames.push(f.clone()) }
+        let ws_frames = iso_worker_ws_pump(mut sh)
+        for f in ws_frames {
+            match move f {
+                .Out { id: _, msg: wm } => frames.push(SandboxFrame.Out { id, msg: wm.clone() }),
+                _ => {},
+            }
+        }
+        st.html = ""
+        st.width = w
+        st.iso = Option.Some(IsoWorkerDoc {
+            url: url.clone(),
+            base: render_base.clone(),
+            width: w,
+            view_h,
+            now_ms,
+            dom: sh.ix.dom.clone(),
+            sh: Option.Some(sh),
+            resources: resources.clone(),
+            controls: rendered.controls.clone(),
+            hit_boxes: rendered.hit_boxes.clone(),
+            form: Option.None,
+        })
+    }
+    frames
+}
+
+
+pub fn iso_storage_export(mut sh: ScriptHost) -> str {
+    let dirty = match sh.ix.lookup("__cruor_storage_dirty") {
+        .Bool(true) => true,
+        _ => false,
+    }
+    if !dirty { return "".clone() }
+    let raw = sh.ix.eval_str_expr("__cruor_export_storage()")
+    if raw.len() == 0u64 || raw.len() > 65_536u64 { return "".clone() }
+    let _ = sh.ix.run_source("__cruor_storage_mark_saved();")
+    raw
+}
+
+/// In-child sandbox self-check: attempts to read /etc/passwd and to create a
+/// listening socket. Both must fail when Landlock+seccomp are installed.
+pub fn worker_sandbox_probe() -> str needs { std.sys.Fs, std.sys.Net } {
+    let fs_denied = try {
+        let _ = std.sys.Fs.read_text("/etc/passwd".clone())?
+        false
+    } catch {
+        _ => true
+    }
+    let net_denied = try {
+        let sock = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7F000001u32), 0u16),
+            std.sys.ListenOptions {},
+        )?
+        std.sys.Net.close_quiet(move sock)
+        false
+    } catch {
+        _ => true
+    }
+    "{\"fs_denied\":${fs_denied},\"net_denied\":${net_denied}}".clone()
+}
+
+
+/// Routes one decoded worker message to the isolation handler or the legacy
+/// dispatcher and returns every response frame the message produces.
+pub fn worker_iso_handle(id: u64, msg: WorkerIn, mut st: RendererWorkerState) -> Vec<SandboxFrame> needs { WorkerProcess, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    match msg {
+        WorkerIn.Load { html, url, base, width, height, now_ms, storage, csp } => {
+            iso_worker_load(id, html, url, base, width, height, now_ms, storage, csp, mut st)
+        }
+        WorkerIn.Event { kind, x, y, value, now_ms } => {
+            iso_worker_event(id, kind.clone(), x, y, value.clone(), now_ms, mut st)
+        }
+        WorkerIn.WsOpen { .. } | WorkerIn.WsMessage { .. } | WorkerIn.WsClose { .. } | WorkerIn.WsError { .. } => {
+            iso_worker_ws_in(id, msg, mut st)
+        }
+        WorkerIn.Resource { req_id: _, kind: _, status: _, url: _, local_path: _, bytes: _ } => {
+            let out: Vec<SandboxFrame> = []
+            out
+        }
+        WorkerIn.Open { url, width, headers } => [worker_dispatch_frame(id, WorkerIn.Open { url: url.clone(), width, headers: headers.clone() }, mut st)],
+        WorkerIn.Snapshot => [worker_dispatch_frame(id, WorkerIn.Snapshot, mut st)],
+        WorkerIn.Step { cmd, target, value } => {
+            if cmd == "sandbox-probe" {
+                let out: Vec<SandboxFrame> = []
+                out.push(SandboxFrame.Out { id, msg: WorkerOut.Result { value: worker_sandbox_probe() } })
+                out
+            } else if cmd == "capture-info" {
+                [SandboxFrame.Out { id, msg: WorkerOut.Result { value: capture_info_reply(st) } }]
+            } else {
+                [worker_dispatch_frame(id, WorkerIn.Step { cmd: cmd.clone(), target: target.clone(), value: value.clone() }, mut st)]
+            }
+        },
+        WorkerIn.Eval { source } => [worker_dispatch_frame(id, WorkerIn.Eval { source: source.clone() }, mut st)],
+        WorkerIn.Close => [worker_dispatch_frame(id, WorkerIn.Close, mut st)],
+        WorkerIn.Ping => [worker_dispatch_frame(id, WorkerIn.Ping, mut st)],
+        WorkerIn.SetPolicy { env } => [worker_dispatch_frame(id, WorkerIn.SetPolicy { env: env.clone() }, mut st)],
+    }
+}

@@ -1,7 +1,7 @@
 # Arquitectura de Cruor
 
-> **Estado**: motor **100 % Blood**. El árbol Rust histórico vive archivado en
-> `crates/_retired/` y no se compila ni se distribuye; el registro histórico está en
+> **Estado**: motor **100 % Blood**. El árbol Rust histórico ya no está en el
+> repositorio (queda en el historial de git); el registro histórico está en
 > [`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md). Este documento describe
 > el diseño vigente y el objetivo de empaquetado. Paridad medida:
 > [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md). Soporte honesto:
@@ -10,8 +10,7 @@
 ## 1. Diseño vigente (Blood)
 
 El código vive en un paquete Blood (`blood/package.blood`, entry `cruor.main`) con
-módulos por capa en `blood/src`, y los ports completos por crate histórico en
-`blood/lanes/*-port`. Las reglas de importación están en [`../AGENTS.md`](../AGENTS.md) §3
+módulos por capa en `blood/src`. Las reglas de importación están en [`../AGENTS.md`](../AGENTS.md) §3
 y en [`architecture-deps.toml`](architecture-deps.toml).
 
 - **Motor**: HTML (tokenizador + tree builder), CSS (syntax, selectores, cascada,
@@ -39,6 +38,19 @@ Prohibiciones clave (ver [`../AGENTS.md`](../AGENTS.md) §3):
 - `layout` nunca importa `paint`, `display` ni `render`.
 - `paint` nunca importa `render`, `webview` ni UI.
 - `ui` nunca importa `render`, `webview`, `js`, `net` ni `browser`.
+- `worker` (IPC/renderer) solo importa `core`, `js`, `render`, `sandbox` y `ui`.
+
+`tools/check_arch.py` lee [`architecture-deps.toml`](architecture-deps.toml): cada
+`blood/src/*.blood` de producción está clasificado en `[files]` y las referencias
+cualificadas a los namespaces de `[namespaces]` (`cruor_core.`, `cruor_css.`,
+`cruor_html.`, `cruor_display.`, `cruor_sandbox.`, `js.`) se comparan con
+`[edges]`. Límites de la detección: no resuelve llamadas no cualificadas ni
+referencias `cruor.*` del namespace compartido `cruor` (haría falta un resolvedor
+Blood completo); escanea también los bloques `test` inline de los archivos de
+producción; los archivos mapeados que aún no existen (p. ej.
+`worker_framing.blood`) se ignoran; las violaciones preexistentes están congeladas
+en [`architecture-baseline.toml`](architecture-baseline.toml) y solo fallan las
+nuevas o los archivos sin clasificar.
 
 ### 1.2 Contratos entre capas
 
@@ -51,9 +63,8 @@ Prohibiciones clave (ver [`../AGENTS.md`](../AGENTS.md) §3):
 ## 2. DAG y paquetes actuales
 
 El workspace es un DAG acíclico de paquetes Blood especializados. El código actual
-vive en `blood/src` (un solo paquete) y los ports por capa en `blood/lanes/*-port`.
-La migración a paquetes con frontera de capacidades es el objetivo de la ola W12
-(ver §4).
+vive en `blood/src` (un solo paquete). Su reorganización está diseñada en
+[`STRUCTURE-PLAN.md`](STRUCTURE-PLAN.md).
 
 Paquetes lógicos actuales (resumen):
 
@@ -74,18 +85,19 @@ Paquetes lógicos actuales (resumen):
 ### 3.1 Matriz autorizada (resumen)
 
 Solo se autorizan dependencias de bajo nivel (transporte/cripto/ventana/
-tipografía). La matriz completa y las decisiones ADR viven en
-[`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md) (registro histórico).
+tipografía). La matriz vigente de Blood está en `blood/package.blood`; la matriz
+histórica Rust y sus ADR viven en
+[`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md).
 
-| Subsistema | Dependencias autorizadas | Implementado en Cruor |
+| Subsistema | Dependencias autorizadas (Blood) | Implementado en Cruor |
 |---|---|---|
-| Core DOM/HTML/CSS | ninguna (`std`) | arena DOM, tokenizer, parser, selectores |
-| Red | `rustls`, `webpki-roots` (TLS); `brotli` (decodificación) | URL, HTTP/1.1, caché, cookies, MIME |
-| Ventana/raster 2D | `rune` (shell, excepción temporal) | display list, raster, PNG propio |
-| Tipografía | `ttf-parser`/`skrifa`, `rustybuzz`, `ab_glyph`, `woff2-patched` | shaping, fallback, métricas |
-| Imagen | `avif-rust` (AVIF) | PNG/GIF/JPEG/WebP propios |
-| JavaScript | motor propio | bindings DOM, eventos, timers |
-| Aislamiento | `landlock`, `rustix` (Linux) | política por rol, sandbox headless |
+| Core DOM/HTML/CSS | `std` (sin dependencias externas) | arena DOM, tokenizer, parser, selectores |
+| Red | `pkg/http` (`.Blood`, incluye `pkg/tls`), `brotli` (`.Blood`), `pkg/base` | URL, HTTP/1.1, caché, cookies, MIME, gzip |
+| Ventana/raster 2D | `pkg/ui` y `pkg/ui.app` (`blood/third_party/ui*`, `allow_ffi`, `libwgpu_native`) | display list, raster, PNG propio |
+| Tipografía | `std` y `pkg/ui` (ventana); atlas generado por `tools/gen_font.py` | atlas bitmap 16 px y carga de fuentes del sistema; sin shaping ni WOFF2 |
+| Imagen | ninguna (`std`) | PNG/GIF/JPEG/WebP/BMP/ICO/TGA/PPM/QOI/HDR propios (sin AVIF) |
+| JavaScript | ninguna (`std`) | intérprete ECMAScript, bindings DOM, eventos, timers |
+| Aislamiento | `blood/third_party/ui/linux/sandbox_linux.c` + `ui.Landlock` | Landlock headless enforced; `--ui` hijo por documento aislado por defecto (`--no-isolation` explícito) |
 
 Política PNG propia (decisión D3) y fuzzing como tooling separado: ver
 [`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md).
@@ -113,7 +125,7 @@ blood/
   third_party/ui/linux/sandbox_linux.c   (C mínimo, auditable)
 ```
 
-Reglas duras (gate `tools/check_caps_boundary.py`, pendiente):
+Reglas duras del objetivo (sin gate todavía):
 
 - `pkg/engine` y todo `pkg/*` puro declaran `caps: []` y `allow_ffi` ausente/false.
 - Solo `netio` y `app` tienen caps/FFI.
@@ -125,8 +137,10 @@ Reglas duras (gate `tools/check_caps_boundary.py`, pendiente):
   raíz de recursos y directorio de salida; seccomp-BPF + rlimits en el mismo
   proceso. Vía `blood/third_party/ui/linux/sandbox_linux.c`
   (`ui.Landlock`, `cruor_sandbox.apply_headless_sandbox`).
-- **Shell `--ui` de un solo proceso no aplica Landlock**: necesita
-  Wayland/GPU/fuentes del sistema. No se anuncia aislamiento donde no existe.
+- **Shell `--ui`**: por defecto cada documento se renderiza en un hijo con
+  Landlock deny-all + seccomp + rlimits; el padre conserva ventana/red/cookies
+  y le envía fuentes y recursos por IPC. `--no-isolation` ejecuta el legado de
+  un solo proceso con aviso explícito.
 - macOS Seatbelt y Windows Job Object: `Unsupported` hasta M5.
 - TLS pre-alpha sin auditar; no tratar Cruor como navegador seguro para
   producción.

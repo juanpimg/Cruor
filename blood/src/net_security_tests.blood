@@ -1,0 +1,323 @@
+namespace cruor
+
+// Phase 2 net security: cookies SameSite, fetch credentials, mixed content,
+// local symlink confinement, SRI and CSP. Local Stub/MemFs only, no real sites.
+
+fn netsec_req_cookie(req: http.ClientRequest) -> str {
+    match req.headers.get("Cookie") {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+}
+
+fn netsec_sha256_b64(s: str) -> str {
+    let d = std.crypto.sha256(std.bytes.of_str(s))
+    std.enc.base64_str(d, std.enc.Base64.Standard)
+}
+
+fn netsec_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for p in pairs {
+        h.append(p.0.clone(), p.1.clone()) ?? ()
+    }
+    h
+}
+
+test "netsec cookies: cross-site top-level navigation withholds SameSite Strict" {
+    provide { std.sys.Random.Live } {
+        let cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.text(http.Method.Get,
+                http.StubMatch.Url { url: "https://b.test/page".clone() }, 200, "<p>ok</p>"))
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+            let jar = apply_set_cookie_headers(CookieJar.new(),
+                ["s=1; Path=/; SameSite=Strict".clone(),
+                 "l=1; Path=/; SameSite=Lax".clone(),
+                 "n=1; Path=/; SameSite=None; Secure".clone()],
+                "https://b.test/", 0)
+            let s = State.empty()
+            s.url = "https://a.test/".clone()
+            s.page_url = "https://a.test/".clone()
+            s.jar = jar
+            let (_s2, loaded) = load_target_cached_policy(mut s, "https://b.test/page".clone(), false, [])
+            assert loaded.status.contains("200")
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 1u64
+            assert netsec_req_cookie(sent[0].clone()) == "l=1; n=1"
+        }
+    }
+}
+
+test "netsec cookies: cross-site form POST sends only SameSite None and stores Set-Cookie" {
+    let resp_headers = netsec_headers([
+        ("Set-Cookie", "sid=2; Path=/; SameSite=Lax".clone()),
+        ("Content-Type", "text/html".clone()),
+    ])
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Post,
+            http.StubMatch.Url { url: "https://b.test/login".clone() },
+            200, resp_headers, std.bytes.of_str("<p>ok</p>")))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg), std.sys.Env.Empty } {
+        let jar = apply_set_cookie_headers(CookieJar.new(),
+            ["s=1; Path=/; SameSite=Strict".clone(),
+             "l=1; Path=/; SameSite=Lax".clone(),
+             "n=1; Path=/; SameSite=None; Secure".clone()],
+            "https://b.test/", 0)
+        let s = State.empty()
+        s.url = "https://a.test/".clone()
+        s.page_url = "https://a.test/".clone()
+        s.jar = jar
+        s.pending_post = .Some(FormRequest { method: "POST".clone(),
+            url: "https://b.test/login".clone(),
+            content_type: "application/x-www-form-urlencoded".clone(),
+            body: "u=1".clone() })
+        assert flush_pending_post(mut s)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert netsec_req_cookie(sent[0].clone()) == "n=1"
+        let sid = false
+        for c in s.jar.cookies {
+            if c.name == "sid" && c.value == "2" { sid = true }
+        }
+        assert sid
+    }
+}
+
+test "netsec fetch: same-origin sends cookies, omit withholds, include cross-origin sends with CORS" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://app.test/api".clone() }, 200, "OK"))
+        .with_route(http.StubRoute.ok(http.Method.Get,
+            http.StubMatch.Url { url: "https://api.test/data".clone() }, 200,
+            netsec_headers([
+                ("Access-Control-Allow-Origin", "https://app.test".clone()),
+                ("Access-Control-Allow-Credentials", "true".clone()),
+            ]), std.bytes.of_str("DATA")))
+    provide { std.sys.MemFs, http.Client.Stub(move cfg) } {
+        // Default credentials=same-origin: cookie rides along.
+        let jar = apply_set_cookie_headers(CookieJar.new(),
+            ["a=1; Path=/; SameSite=Lax".clone()], "https://app.test/", 0)
+        let html = "<html><body><div id='out'></div><script>fetch('/api').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; });</script></body></html>"
+        let sh = ScriptHost.from_html(html, 0u64)
+        let s = State.empty()
+        s.page_url = "https://app.test/index.html".clone()
+        s.url = "https://app.test/index.html".clone()
+        s.jar = jar.clone()
+        s.script_host = .Some(sh)
+        tick_live_fetches(mut s, true)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1u64
+        assert netsec_req_cookie(sent[0].clone()) == "a=1"
+
+        // credentials=omit: never sends cookies.
+        let html2 = "<html><body><div id='out'></div><script>fetch('/api', { credentials: 'omit' }).then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; });</script></body></html>"
+        let sh2 = ScriptHost.from_html(html2, 0u64)
+        let s2 = State.empty()
+        s2.page_url = "https://app.test/index.html".clone()
+        s2.url = "https://app.test/index.html".clone()
+        s2.jar = jar.clone()
+        s2.script_host = .Some(sh2)
+        tick_live_fetches(mut s2, true)
+        let sent2 = http.ClientStubCtrl.requests()
+        assert sent2.len() == 2u64
+        assert netsec_req_cookie(sent2[1].clone()) == ""
+
+        // credentials=include cross-origin: SameSite=None cookie sent with CORS.
+        let jar_cross = apply_set_cookie_headers(CookieJar.new(),
+            ["n=1; Path=/; SameSite=None; Secure".clone()], "https://api.test/", 0)
+        let html3 = "<html><body><div id='out'></div><script>fetch('https://api.test/data', { credentials: 'include' }).then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; }, function (e) { document.getElementById('out').textContent = 'ERR:' + e.message; });</script></body></html>"
+        let sh3 = ScriptHost.from_html(html3, 0u64)
+        let s3 = State.empty()
+        s3.page_url = "https://app.test/index.html".clone()
+        s3.url = "https://app.test/index.html".clone()
+        s3.jar = jar_cross
+        s3.script_host = .Some(sh3)
+        tick_live_fetches(mut s3, true)
+        let sent3 = http.ClientStubCtrl.requests()
+        assert sent3.len() == 3u64
+        assert netsec_req_cookie(sent3[2].clone()) == "n=1"
+        match s3.script_host.clone() {
+            .Some(host) => assert w5_text_of_id(host.ix.dom, "out") == "DATA",
+            .None => assert false,
+        }
+    }
+}
+
+test "netsec mixed content: https page blocks http scripts, stylesheets and fetch" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://cdn.test/x.js".clone() }, 200, "window.PWNED=1;"))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://cdn.test/x.css".clone() }, 200, "p{color:red}"))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "http://api.test/x".clone() }, 200, "DATA"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        let d = parse("<html><head><script src='http://cdn.test/x.js'></script><link rel='stylesheet' href='http://cdn.test/x.css'></head><body></body></html>")
+        let scripts = fetch_external_scripts_budgeted(d.clone(), "https://site.test/page.html".clone(), true)
+        assert scripts.len() == 0u64
+        let saved = materialize_page_remote_budgeted_policy(d.clone(),
+            "https://site.test/page.html".clone(), "".clone(), ".cruor-nav-cache/mixed".clone(),
+            CookieJar.new(), 0, true)
+        assert saved == 0u64
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let html = "<html><body><div id='out'>wait</div><script>fetch('http://api.test/x').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('out').textContent = t; }, function (e) { document.getElementById('out').textContent = 'ERR:' + e.message; });</script></body></html>"
+        let sh = ScriptHost.from_html(html, 0u64)
+        let s = State.empty()
+        s.page_url = "https://site.test/page.html".clone()
+        s.url = "https://site.test/page.html".clone()
+        s.script_host = .Some(sh)
+        tick_live_fetches(mut s, true)
+        match s.script_host.clone() {
+            .Some(host) => assert w5_text_of_id(host.ix.dom, "out").contains("Mixed"),
+            .None => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "netsec SRI: mismatched script and stylesheet integrity are refused" {
+    let good = "window.GOOD=1;"
+    let good_hash = netsec_sha256_b64(good)
+    let bad_hash = netsec_sha256_b64("window.OTHER=1;")
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://cdn.test/good.js".clone() }, 200, good))
+        .with_route(http.StubRoute.text(http.Method.Get,
+            http.StubMatch.Url { url: "https://cdn.test/bad.js".clone() }, 200, "window.EVIL=1;"))
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(move cfg) } {
+        assert sri_verify("sha256-${good_hash}", std.bytes.of_str(good))
+        let d_bad = parse("<html><head><script src='https://cdn.test/bad.js' integrity='sha256-${good_hash}'></script></head></html>")
+        let bad = fetch_external_scripts_budgeted(d_bad, "https://site.test/page.html".clone(), true)
+        assert bad.len() == 0u64
+        let d_ok = parse("<html><head><script src='https://cdn.test/good.js' integrity='sha256-${good_hash}'></script></head></html>")
+        let ok = fetch_external_scripts_budgeted(d_ok, "https://site.test/page.html".clone(), true)
+        assert ok.len() == 1u64
+
+        let css = "p { color: red }"
+        std.sys.Fs.make_dir_all("site".clone())?
+        std.sys.Fs.write("site/a.css", std.bytes.of_str(css))?
+        let d_css = Dom.new()
+        let root = d_css.add(.Document, "", NO_PARENT)
+        let head = d_css.add(.Element, "head", root)
+        let link = d_css.add(.Element, "link", head)
+        d_css.set_attr(link, "rel", "stylesheet")
+        d_css.set_attr(link, "href", "a.css")
+        d_css.set_attr(link, "integrity", "sha256-${bad_hash}")
+        let sheet = load_sheet_with_imports(d_css, "site", Viewport.new(1024, 600))
+        assert !sheet.contains("color: red")
+        let d_css2 = Dom.new()
+        let root2 = d_css2.add(.Document, "", NO_PARENT)
+        let head2 = d_css2.add(.Element, "head", root2)
+        let link2 = d_css2.add(.Element, "link", head2)
+        d_css2.set_attr(link2, "rel", "stylesheet")
+        d_css2.set_attr(link2, "href", "a.css")
+        d_css2.set_attr(link2, "integrity", "sha256-${netsec_sha256_b64(css)}")
+        let sheet2 = load_sheet_with_imports(d_css2, "site", Viewport.new(1024, 600))
+        assert sheet2.contains("color: red")
+    }
+}
+
+
+test "netsec CSP: meta script-src none blocks inline, nonce and hash allow matching" {
+    let html_blocked = "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'none'\"></head><body><div id='x'>wait</div><script>document.getElementById('x').textContent='pwn';</script></body></html>"
+    let sh = ScriptHost.from_html(html_blocked, 0u64)
+    assert w5_text_of_id(sh.ix.dom, "x") == "wait"
+
+    let html_nonce = "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'nonce-abc'\"></head><body><div id='x'>wait</div><div id='y'>wait</div><script nonce='abc'>document.getElementById('x').textContent='ok';</script><script>document.getElementById('y').textContent='pwn';</script></body></html>"
+    let sh2 = ScriptHost.from_html(html_nonce, 0u64)
+    assert w5_text_of_id(sh2.ix.dom, "x") == "ok"
+    assert w5_text_of_id(sh2.ix.dom, "y") == "wait"
+
+    let code = "document.getElementById('x').textContent='hashed';"
+    let h = netsec_sha256_b64(code)
+    let html_hash = "<html><head><meta http-equiv='Content-Security-Policy' content=\"script-src 'sha256-${h}'\"></head><body><div id='x'>wait</div><script>${code}</script></body></html>"
+    let sh3 = ScriptHost.from_html(html_hash, 0u64)
+    assert w5_text_of_id(sh3.ix.dom, "x") == "hashed"
+}
+
+test "netsec CSP: style-src and img-src filter DOM; header policy parsed" {
+    let d = parse("<html><head><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'self'; img-src https://img.test\"><style>p{color:red}</style><link rel='stylesheet' href='https://site.test/a.css'></head><body><img id='i' src='https://evil.test/x.png'><img id='ok' src='https://img.test/x.png'><p style='color:blue'>x</p></body></html>")
+    let csp = csp_from_header_and_dom("script-src 'none'".clone(), d.clone())
+    assert !csp_allows(csp.clone(), "script".clone(), "".clone(), "https://site.test/".clone(), "".clone(), "x".clone(), true)
+    assert !csp_allows(csp.clone(), "img".clone(), "https://evil.test/x.png".clone(), "https://site.test/".clone(), "".clone(), "".clone(), false)
+    assert csp_allows(csp.clone(), "img".clone(), "https://img.test/x.png".clone(), "https://site.test/".clone(), "".clone(), "".clone(), false)
+    let filtered = csp_filter_dom(move d, csp, "https://site.test/".clone())
+    let link_href = ""
+    let evil_src = ""
+    let ok_src = ""
+    let inline_style = ""
+    for i in 0..filtered.len() {
+        if filtered.kind(i) != .Element { continue }
+        let tag = filtered.tag(i)
+        if tag == "link" { link_href = filtered.attr(i, "href") ?? "" }
+        if tag == "img" {
+            let id = filtered.attr(i, "id") ?? ""
+            if id == "i" { evil_src = filtered.attr(i, "src") ?? "" }
+            if id == "ok" { ok_src = filtered.attr(i, "src") ?? "" }
+        }
+        if tag == "p" { inline_style = filtered.attr(i, "style") ?? "" }
+    }
+    assert link_href.len() > 0
+    assert evil_src == ""
+    assert ok_src.len() > 0
+    assert inline_style == ""
+    provide { std.sys.MemFs } {
+        let css = load_sheet_with_imports(filtered, "site", Viewport.new(1024, 600))
+        assert !css.contains("color:red")
+    }
+}
+
+test "netsec local files: symlink cannot escape the document root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("site".clone())?
+        std.sys.Fs.write("site/ok.txt", std.bytes.of_str("OK"))?
+        std.sys.Fs.write("secret.txt", std.bytes.of_str("SECRET"))?
+        std.sys.Fs.symlink("../secret.txt".clone(), "site/link.txt".clone())?
+        assert load_text("site".clone(), "link.txt".clone()) == ""
+        assert load_text("site".clone(), "ok.txt".clone()) == "OK"
+
+        let src = Canvas.new(2, 2)
+        src.fill_rect(0, 0, 2, 2, Color.hex(0x112233))
+        let png = encode_png(2, 2, src.view())
+        std.sys.Fs.write("secret.png", png.clone())?
+        std.sys.Fs.write("site/ok.png", png.clone())?
+        std.sys.Fs.symlink("../secret.png".clone(), "site/evil.png".clone())?
+        let img = load_image("site".clone(), "evil.png".clone())
+        assert Image.width(img) == 0
+        let bg = load_bg_image("site".clone(), "evil.png".clone(), [])
+        assert Image.width(bg) == 0
+        let okimg = load_image("site".clone(), "ok.png".clone())
+        assert Image.width(okimg) == 2
+    }
+}
+
+test "netsec dns: CruorLookup validates resolved IPs and keeps metadata blocked" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("rebind.example.test".clone(), ["127.0.0.1".clone()])
+        provide { CruorLookup(false) } {
+            let refused = try { let _ = http.HostLookup.resolve("rebind.example.test".clone())?; false } catch { _ => true }
+            assert refused
+        }
+        provide { CruorLookup(true) } {
+            let got = http.HostLookup.resolve("rebind.example.test".clone())?
+            assert got == ["127.0.0.1"]
+        }
+        std.sys.DnsTable.set("meta.example.test".clone(), ["169.254.169.254".clone()])
+        provide { CruorLookup(true) } {
+            let refused = try { let _ = http.HostLookup.resolve("meta.example.test".clone())?; false } catch { _ => true }
+            assert refused
+        }
+    }
+    provide {
+        std.sys.Dns.Memory, CruorLookup(false),
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.TlsRoots.Empty, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: false }),
+    } {
+        std.sys.DnsTable.set("rebind.example.test".clone(), ["127.0.0.1".clone()])
+        let refused = try { let _ = http.Client.get("http://rebind.example.test/".clone())?; false } catch {
+            http.ClientError.Request { kind: http.RequestError.Connect { .. }, .. } => true,
+            _ => false,
+        }
+        assert refused
+    }
+}

@@ -23,18 +23,12 @@ _spec.loader.exec_module(runner)
 REAL_RUN_GATES = runner.run_gates
 
 ACTIVE_GATES = {
-    "check_docs_links", "check_sizes", "native_hashes", "doc_tool_refs",
+    "check_docs_links", "check_arch", "check_sizes", "native_hashes", "doc_tool_refs",
+    "fixture_hashes", "fixture_links", "real_site_md5", "wpt_manifest_files", "test262_pin",
+    "parity_docs",
     "workflow_scripts", "main_guard", "parity_schema", "parity_baseline",
-    "parity_docs", "parity_inventory", "parity_ledger", "real_site_snapshots",
-    "tool_test_coverage", "real_site_manifest", "status_json", "work_packages",
-    "depth_inventory", "python_syntax", "progress_consistency",
-    "wp_board", "wpt_artifacts", "real_site_report", "conformance_freshness",
-    "status_badges", "doc_images", "coverage_json", "real_site_html",
-    "workflow_metadata", "coverage_svg", "progress_svg",
-    "conformance_badges", "coverage_html_areas", "test262_artifacts",
-    "milestone_index", "wp_schema_docs", "wp_generators", "wpt_report_md",
-    "real_site_md5", "wp_generator_functions", "fixture_hashes",
-    "milestone", "production_allowlists", "python_tests", "caps_boundary",
+    "real_site_snapshots", "tool_test_coverage", "real_site_manifest", "python_syntax",
+    "workflow_metadata", "python_tests",
 }
 
 
@@ -49,21 +43,15 @@ class GateDefinitionTests(unittest.TestCase):
             self.assertNotIn("cargo", command, f"{name} must not compile")
 
     def test_active_gate_count_and_names(self) -> None:
-        self.assertEqual(len(runner.GATES), 44)
+        self.assertEqual(len(runner.GATES), 21)
         self.assertEqual({name for name, _ in runner.GATES}, ACTIVE_GATES)
-
-    def test_historical_gates_are_documented_and_disjoint(self) -> None:
-        self.assertEqual(len(runner.HISTORICAL_GATES), 17)
-        for name, reason in runner.HISTORICAL_GATES.items():
-            self.assertTrue(reason.strip(), f"{name} needs an exclusion reason")
-        self.assertTrue(set(runner.HISTORICAL_GATES).isdisjoint(ACTIVE_GATES))
 
     def test_ci_gates_drops_only_duplicate_python_tests(self) -> None:
         ci = dict(runner.ci_gates())
-        self.assertEqual(len(ci), 43)
+        self.assertEqual(len(ci), 20)
         self.assertNotIn("python_tests", ci)
         self.assertEqual(set(ci), ACTIVE_GATES - {"python_tests"})
-        for name in ("check_docs_links", "check_sizes", "native_hashes", "workflow_scripts"):
+        for name in ("check_docs_links", "check_arch", "check_sizes", "native_hashes", "workflow_scripts"):
             self.assertIn(name, ci)
         for name, command in ci.items():
             self.assertNotIn("cargo", command, f"{name} must not compile")
@@ -80,14 +68,13 @@ class GateDefinitionTests(unittest.TestCase):
                 "test_alpha.py",
                 "test_beta.py",
                 "test_check_no_compile_gates.py",
-                "test_inspector.py",
                 "test_check_arch.py",
                 "not_a_test.py",
             ):
                 (root / "tools" / name).write_text("# stub\n", encoding="utf-8")
             self.assertEqual(
                 runner.discover_test_modules(root),
-                ("tools.test_alpha", "tools.test_beta", "tools.test_check_no_compile_gates"),
+                ("tools.test_alpha", "tools.test_beta", "tools.test_check_arch", "tools.test_check_no_compile_gates"),
             )
 
     def test_every_check_tool_is_represented_in_a_gate(self) -> None:
@@ -110,8 +97,6 @@ class GateDefinitionTests(unittest.TestCase):
                 self.assertTrue(
                     name in script_args
                     or f"tools.test_{name}" in test_args
-                    or name in runner.HISTORICAL_GATES
-                    or name.removeprefix("check_") in runner.HISTORICAL_GATES
                     or name in runner.NON_GATE_TOOLS,
                     f"{name} has no compile-free gate and no documented exclusion",
                 )
@@ -154,9 +139,8 @@ class CliTests(unittest.TestCase):
         ):
             self.assertEqual(runner.main([]), 0)
         text = out.getvalue()
-        self.assertEqual(len(seen[0]), 44)
-        self.assertIn("44/44 active Blood-era compile-free gates passed", text)
-        self.assertIn("17 historical Rust-era gates excluded (HISTORICAL_GATES)", text)
+        self.assertEqual(len(seen[0]), 21)
+        self.assertIn("21/21 active Blood-era compile-free gates passed", text)
         self.assertNotIn("FAIL", text)
 
     def test_ci_mode_runs_subset_without_duplicate_tests(self) -> None:
@@ -172,9 +156,9 @@ class CliTests(unittest.TestCase):
             mock.patch("sys.stdout", new_callable=io.StringIO) as out,
         ):
             self.assertEqual(runner.main(["--ci"]), 0)
-        self.assertEqual(len(seen[0]), 43)
+        self.assertEqual(len(seen[0]), 20)
         self.assertNotIn("python_tests", dict(seen[0]))
-        self.assertIn("43/43 active Blood-era compile-free gates passed", out.getvalue())
+        self.assertIn("20/20 active Blood-era compile-free gates passed", out.getvalue())
 
     def test_failing_gate_returns_nonzero(self) -> None:
         def fail_first(root, gates, run=None):
@@ -190,7 +174,7 @@ class CliTests(unittest.TestCase):
         ):
             self.assertEqual(runner.main([]), 1)
         self.assertIn("FAIL check_docs_links (exit 1)", out.getvalue())
-        self.assertIn("43/44 active Blood-era compile-free gates passed", out.getvalue())
+        self.assertIn("20/21 active Blood-era compile-free gates passed", out.getvalue())
 
     def test_runner_has_no_cargo_in_its_own_source(self) -> None:
         source = MODULE_PATH.read_text(encoding="utf-8")

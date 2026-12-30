@@ -234,62 +234,6 @@ pub fn shell_key_reply(e: ui.InputEvent) -> ui.Reply<Msg> {
     }
 }
 
-/// Readable text lines of an already parsed `Dom` (ui_page.blood folds
-/// whitespace with `snap_collapse`; skips script/style/template subtrees).
-fn shell_dom_lines(d: Dom) -> Vec<str> {
-    let out: Vec<str> = []
-    shell_dom_lines_walk(d, 0, mut out, 0)
-    out
-}
-
-fn shell_dom_lines_walk(d: Dom, node: u64, mut out: Vec<str>, depth: u64) {
-    if node >= d.len() || out.len() >= SHELL_LINE_CAP || depth >= MAX_DOM_DEPTH { return }
-    if d.kind(node) == .Text {
-        let text = snap_collapse(d.text(node))
-        if text.len() > 0 { out.push(text) }
-        return
-    }
-    if d.kind(node) == .Element {
-        let tag = d.tag(node)
-        if tag == "script" || tag == "style" || tag == "template" { return }
-    }
-    for i in 0..d.child_count(node) {
-        shell_dom_lines_walk(d, d.child(node, i), mut out, depth + 1)
-    }
-}
-
-/// Recomputes find matches from the loaded document's DOM and refreshes the
-/// find bar status. Pure: reads `s.script_host`'s arena, no capabilities.
-pub fn shell_refresh_find(mut s: State) {
-    let sh = match s.shell.clone() { .Some(x) => x, .None => return }
-    let lines: Vec<str> = match s.script_host {
-        .Some(host) => shell_dom_lines(host.ix.dom.clone()),
-        .None => [],
-    }
-    let matches = shell_find_matches(lines.clone(), sh.find_query.clone())
-    let status = if sh.find_query.len() == 0 { "find".clone() }
-        else if matches.len() == 0 { "0/0".clone() }
-        else { "${sh.find_index + 1}/${matches.len()}".clone() }
-    s.shell = Option.Some(ShellState.set_find_data(move sh, lines, matches, status))
-}
-
-/// Runs a JS source string in the active document's interpreter, if any.
-fn shell_run_js(mut s: State, src: str) {
-    if src.len() == 0 { return }
-    let sh = match s.script_host.clone() {
-        .Some(x) => x,
-        .None => return,
-    }
-    let _ = sh.ix.run_source(src)
-    s.script_host = Option.Some(sh)
-}
-
-/// Dispatches a DOM KeyboardEvent-shaped event on `document` (WHATWG UI Events
-/// §5.1), reusing the `document.dispatchEvent` bridge of `agent_steps.blood`.
-pub fn shell_dispatch_dom_key(mut s: State, kind: str, key: ui.KeyIn, mods: ui.Mods) {
-    shell_run_js(mut s, shell_dom_key_event(kind, key, mods))
-}
-
 /// Keeps the active tab's URL, title and scroll in sync with the loaded page.
 pub fn shell_sync_tab(mut s: State) {
     let sh = match s.shell.clone() { .Some(x) => x, .None => return }
@@ -318,9 +262,16 @@ pub fn shell_run_command(mut s: State, cmd: ShellCommand) -> bool {
     let applied = shell_apply(move sh, cmd)
     let handled = applied.1
     let sh = applied.0
+    sh.context_menu = false
     let new_active = sh.active_index()
     s.shell = Option.Some(sh.clone())
     if !handled { return false }
+    if cmd is .CloseTab {
+        tab_park_iso(mut s, prev_active)
+        tab_drop_iso(mut s, prev_active)
+    } else if cmd is .NewTab || cmd is .ReopenTab || new_active != prev_active {
+        tab_park_iso(mut s, prev_active)
+    }
     if cmd is .NewTab || cmd is .ReopenTab { tab_insert_slot(mut s, new_active) }
     else if cmd is .CloseTab { tab_remove_slot(mut s, prev_active) }
     match cmd {
@@ -347,6 +298,21 @@ pub fn shell_run_command(mut s: State, cmd: ShellCommand) -> bool {
             } else { "find: no matches".clone() }
             return true
         }
+        .Reload => {
+            if s.url.len() > 0 && s.url != SHELL_BLANK_URL {
+                s.history_before_pending = s.history.clone()
+                s.pending = Option.Some(s.url.clone())
+                s.status = "reloading...".clone()
+            }
+            return true
+        }
+        .Copy => { sh.clipboard_copy = true; s.shell = Option.Some(sh.clone()); return true }
+        .Paste => { sh.clipboard_paste = true; s.shell = Option.Some(sh.clone()); return true }
+        .OpenSettings => {
+            show_panel(mut s, PANEL_SETTINGS)
+            s.status = "settings: Tab to move, Enter to activate, Escape to close".clone()
+            return true
+        }
         _ => {},
     }
     if cmd is .NewTab || cmd is .CloseTab || cmd is .ReopenTab || cmd is .NextTab || cmd is .PrevTab {
@@ -361,8 +327,10 @@ pub fn shell_select_tab(mut s: State, index: u64) {
     shell_sync_tab(mut s)
     tab_save_active(mut s)
     let sh = match s.shell.clone() { .Some(x) => x, .None => return }
+    let prev = sh.active_index()
     let applied = shell_apply(move sh, .ShellSelect(index))
     if applied.1 {
+        if applied.0.active_index() != prev { tab_park_iso(mut s, prev) }
         s.shell = Option.Some(applied.0)
         shell_activate_tab(mut s)
     }
@@ -381,6 +349,14 @@ pub fn shell_set_find(mut s: State, q: str) {
 /// otherwise dispatches DOM keydown/keyup (and keypress for single characters)
 /// to the active document's `ScriptHost`.
 pub fn shell_handle_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, up: bool) {
+    if !up && key is .Escape && match s.shell { .Some(sh) => sh.context_menu, .None => false } {
+        shell_close_context_menu(mut s)
+        return
+    }
+    if !up && key is .Escape && s.extras.panel != PANEL_NONE && s.extras.panel != PANEL_DIALOGS {
+        show_panel(mut s, PANEL_NONE)
+        return
+    }
     let find_open = State.shell_find_open(s)
     let cmd = shell_command(key_from_ui(key, mods), find_open)
     if !(cmd is .None) {
@@ -422,12 +398,14 @@ pub fn shell_ui_view(s: State, mut v: ui.View<Msg>) {
             v.button_styled("back", "<", btn_st, Msg.Back)
             v.button_styled("fwd", ">", btn_st, Msg.Forward)
             v.button_styled("reload", "R", btn_st, Msg.Reload)
-            v.field("url", "URL", s.url.clone(), ui.FieldSpec { w: ui.Sizing.Fill, style: fld_st }, |move u| Msg.SetUrl(u))
+            v.field("url", "URL", address_value(s), ui.FieldSpec { w: ui.Sizing.Fill, style: fld_st }, |move u| Msg.SetUrl(u))
             v.button_styled("go", "Go", btn_st, Msg.Go)
+            extras_bar_view(s, sh.dark, mut v)
             let theme_label = if sh.dark { "Light" } else { "Dark" }
             v.button_styled("theme", theme_label, btn_st, Msg.ShellCommand(.ToggleDark))
             v.button_styled("quit", "Quit", btn_st, Msg.Quit)
         }
+        extras_suggest_view(s, sh.dark, mut v)
         if sh.find_open {
             v.row("find", ui.Box { gap: 6.0, align: ui.Align.Center, style: bar_st }) { mut v =>
                 v.field("find", "Find", sh.find_query.clone(), ui.FieldSpec { w: ui.Sizing.Fill, style: fld_st }, |move q| Msg.ShellFind(q))
@@ -444,7 +422,12 @@ pub fn shell_ui_view(s: State, mut v: ui.View<Msg>) {
             v.button_styled("zoom-reset", "Reset", btn_st, Msg.ShellCommand(.ZoomReset))
         }
         v.label_styled(s.status_line(), lbl_st)
+        shell_context_menu_view(s, mut v)
+        extras_menu_view(s, sh.dark, mut v)
         let vh = if s.view_h > 0 { s.view_h } else { VIEW_H }
+        if s.extras.panel != PANEL_NONE {
+            extras_panel_view(s, sh.dark, mut v)
+        } else {
         v.stack("page-input", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: vh.to_f32() } }, |mut v| {
             v.scroll("page", ui.Box { h: ui.Sizing.Fixed { pt: vh.to_f32() } }) { mut v =>
                 if s.width > 0 && s.height > 0 && !s.page_image.is_none() {
@@ -458,10 +441,11 @@ pub fn shell_ui_view(s: State, mut v: ui.View<Msg>) {
             v.rect("page-hit", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: vh.to_f32() } })
             v.on_input(|move e| page_input(s, move e))
         })
+        }
         // Window-level shortcuts and wheel/keyboard scrolling.
         v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, Msg.Go)
         v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { cmd: true }, Msg.Go)
-        if s.focused_control is .None {
+        if s.focused_control is .None && s.extras.panel == PANEL_NONE {
             v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.Go)
             v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Wheel(vh.to_f32()))
         }

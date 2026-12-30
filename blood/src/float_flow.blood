@@ -244,25 +244,40 @@ pub fn FloatContext.extent(f: FloatContext) -> u64 {
 // ---------------------------------------------------------------------------
 // Float-aware inline flow.
 
-// Max-content width estimate for an auto-width float (CSS 2.2 §10.3.5
-// shrink-to-fit), approximated by the sum of descendant text run widths.
-fn float_text_sum(d: Dom, styles: Vec<Style>, node: u64, cb_width: u64, mut total: u64) {
+// Max-content width of an auto-width float (CSS 2.2 §10.3.5 shrink-to-fit):
+// tables by column, block children by the widest one, inline content as one
+// unbroken line.
+fn float_max_content(d: Dom, styles: Vec<Style>, node: u64, cb_width: u64, fonts: FontDb, depth: u64) -> u64 {
+    if depth >= MAX_DOM_DEPTH { return 0 }
     if d.kind(node) == .Text {
         let txt = d.text(node).trim()
-        if txt.len() == 0 { return }
-        let st = Style.resolve(styles[node], cb_width)
-        total = f_sat_add(total, run_width(txt, st))
-        return
+        if txt.len() == 0 { return 0 }
+        return run_width_fonts(fonts, txt, Style.resolve(styles[node], cb_width))
     }
+    if d.kind(node) == .Element && d.tag(node) == "table" {
+        return table_max_content(d, styles, node, cb_width, fonts)
+    }
+    let line: u64 = 0
+    let widest: u64 = 0
     for i in 0..d.child_count(node) {
-        float_text_sum(d, styles, d.child(node, i), cb_width, mut total)
+        let c = d.child(node, i)
+        let st = Style.resolve(styles[c], cb_width)
+        if st.display == .None { continue }
+        let w = float_max_content(d, styles, c, cb_width, fonts, depth + 1)
+        let chrome = if d.kind(c) == .Element { st.margin.horizontal() + st.padding.horizontal() + st.border.horizontal() } else { 0 }
+        let outer = f_sat_add(std.num.max(w, st.width), chrome)
+        if d.kind(c) == .Element && (is_block_node(d, styles, c) || d.tag(c) == "br") {
+            widest = std.num.max(std.num.max(widest, line), outer)
+            line = 0
+        } else {
+            line = f_sat_add(line, outer)
+        }
     }
+    std.num.max(widest, line)
 }
 
-pub fn float_auto_content_w(d: Dom, styles: Vec<Style>, node: u64, avail: u64, cb_width: u64) -> u64 {
-    let sum: u64 = 0
-    float_text_sum(d, styles, node, cb_width, mut sum)
-    if sum > avail { avail } else { sum }
+pub fn float_auto_content_w(d: Dom, styles: Vec<Style>, node: u64, avail: u64, cb_width: u64, fonts: FontDb) -> u64 {
+    std.num.min(float_max_content(d, styles, node, cb_width, fonts, 0), avail)
 }
 
 // Index of the first token that does not fit on one line inside [x, x+limit).
@@ -300,22 +315,22 @@ fn float_line_end(
         if atom != NO_BOX {
             if d.kind(atom) == .Element && d.tag(atom) == "img" {
                 let ist = Style.resolve(styles[atom], limit)
-                advance = image_atom_outer(l, d, atom, ist)
+                advance = image_atom_outer(l, d, atom, ist, l.fonts)
             } else if is_form_control_node(d, atom) {
                 let fst = Style.resolve(styles[atom], limit)
-                advance = form_atom_outer(d, atom, fst)
+                advance = form_atom_outer(d, atom, fst, l.fonts)
             } else {
                 let avail = if limit > 0 { limit } else { 1 }
-                advance = inline_block_width(d, styles, atom, avail, l.res)
+                advance = inline_block_width(d, styles, atom, avail, l.res, l.fonts, l.depth)
             }
         } else {
             let t_text = tokens[i].text.clone()
             let t_style = tokens[i].style
-            if t_style.white_space == .Normal && t_text == " " && pen == x {
+            if t_style.white_space.collapses() && t_text == " " && pen == x {
                 i += 1
                 continue
             }
-            advance = f_sat_add(run_width(t_text, t_style), tokens[i].extra)
+            advance = f_sat_add(run_width_fonts(l.fonts, t_text, t_style), tokens[i].extra)
         }
         if pen > x && f_sat_add(pen, advance) > end_limit { return i }
         pen = f_sat_add(pen, advance)

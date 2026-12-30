@@ -1,0 +1,472 @@
+namespace cruor
+
+// Basic Content Security Policy (W3C CSP3): default-src, script-src,
+// style-src, img-src and connect-src from response headers and <meta
+// http-equiv>, with 'self', scheme/host sources, 'none', 'unsafe-inline',
+// nonce-source and sha256/384/512 hash-source. Multiple policies intersect.
+
+pub struct Csp {
+    pub policies: Vec<str>,
+}
+
+pub fn csp_empty() -> Csp {
+    Csp { policies: [] }
+}
+
+fn csp_lower(s: str) -> str {
+    std.text.ascii_lower_str(s.trim().clone())
+}
+
+fn csp_split_policies(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let p = part.trim().clone()
+        if p.len() > 0 { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn csp_from_header_and_dom(header: str, d: Dom) -> Csp {
+    let out: Vec<str> = []
+    for p in csp_split_policies(header) { out.push(p.clone()) }
+    for i in 0..d.len() {
+        if d.kind(i) != .Element { continue }
+        if csp_lower(d.tag(i)) != "meta" { continue }
+        let equiv = match d.attr(i, "http-equiv") { .Some(v) => csp_lower(v), .None => "".clone() }
+        if equiv != "content-security-policy" { continue }
+        let content = match d.attr(i, "content") { .Some(v) => v, .None => "".clone() }
+        for p in csp_split_policies(content) { out.push(p.clone()) }
+    }
+    Csp { policies: out }
+}
+
+fn csp_trim(s: str) -> str { s.trim().clone() }
+
+fn csp_directive_value(policy: str, name: str) -> Option<str> {
+    for part in policy.split(";") {
+        let chunk = part.trim().clone()
+        if chunk.len() == 0 { continue }
+        let sp: u64 = chunk.find(" ") ?? chunk.len()
+        let tab: u64 = chunk.find("\t") ?? chunk.len()
+        let cut = if sp < tab { sp } else { tab }
+        let dname = csp_lower(chunk[0..cut].clone())
+        if dname == name {
+            if cut >= chunk.len() { return Option.Some("".clone()) }
+            return Option.Some(chunk[cut..chunk.len()].trim().clone())
+        }
+    }
+    Option.None
+}
+
+fn csp_tokens(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let tok = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if tok.len() > 0 { out.push(tok.clone()); tok = "".clone() }
+        } else {
+            tok.push_byte(b)
+        }
+        i += 1
+    }
+    if tok.len() > 0 { out.push(tok.clone()) }
+    out
+}
+
+fn csp_scheme_of(url: str) -> str {
+    let u = url.trim().clone()
+    let i: u64 = 0
+    while i < u.len() {
+        if u.byte(i) == 58 {
+            if i + 2 < u.len() && u.byte(i + 1) == 47 && u.byte(i + 2) == 47 {
+                return csp_lower(u[0..i].clone())
+            }
+            return "".clone()
+        }
+        if u.byte(i) == 47 || u.byte(i) == 63 || u.byte(i) == 35 { return "".clone() }
+        i += 1
+    }
+    "".clone()
+}
+
+fn csp_origin_of(url: str) -> str {
+    let u = url.trim().clone()
+    let scheme = csp_scheme_of(u.clone())
+    if scheme.len() == 0 { return "".clone() }
+    let start = scheme.len() + 3
+    let end = u.len()
+    let i = start
+    while i < u.len() {
+        let b = u.byte(i)
+        if b == 47 || b == 63 || b == 35 { end = i; break }
+        i += 1
+    }
+    csp_lower(u[0..end].clone())
+}
+
+fn csp_host_port(url: str) -> (str, str) {
+    let u = url.trim().clone()
+    let scheme = csp_scheme_of(u.clone())
+    let start = if scheme.len() > 0 { scheme.len() + 3 } else { 0 }
+    let end = u.len()
+    let i = start
+    while i < u.len() {
+        let b = u.byte(i)
+        if b == 47 || b == 63 || b == 35 { end = i; break }
+        i += 1
+    }
+    let auth = csp_lower(u[start..end].clone())
+    let at: u64 = auth.find("@") ?? auth.len()
+    let hostport = if at < auth.len() { auth[at + 1..auth.len()].clone() } else { auth.clone() }
+    if hostport.starts_with("[") {
+        let close: u64 = hostport.find("]") ?? hostport.len()
+        let host = if close < hostport.len() { hostport[0..close + 1].clone() } else { hostport.clone() }
+        let port = if close + 2 <= hostport.len() && hostport.byte(close + 1) == 58 {
+            hostport[close + 2..hostport.len()].clone()
+        } else { "".clone() }
+        return (host, port)
+    }
+    let colon: u64 = hostport.find(":") ?? hostport.len()
+    if colon < hostport.len() {
+        (hostport[0..colon].clone(), hostport[colon + 1..hostport.len()].clone())
+    } else {
+        (hostport.clone(), "".clone())
+    }
+}
+
+fn csp_default_port(scheme: str) -> str {
+    if scheme == "https" || scheme == "wss" { "443".clone() }
+    else if scheme == "http" || scheme == "ws" { "80".clone() }
+    else { "".clone() }
+}
+
+fn csp_host_matches(token: str, url: str) -> bool {
+    let raw = token.trim().clone()
+    if raw.len() == 0 { return false }
+    let tscheme = csp_scheme_of(raw.clone())
+    let rest = if tscheme.len() > 0 { raw[tscheme.len() + 3..raw.len()].clone() } else { raw.clone() }
+    let slash: u64 = rest.find("/") ?? rest.len()
+    let hostport = csp_lower(rest[0..slash].clone())
+    let url_scheme = csp_scheme_of(url.clone())
+    if tscheme.len() > 0 && tscheme != url_scheme { return false }
+    let (uhost, uport) = csp_host_port(url.clone())
+    let ueff = if uport.len() > 0 { uport.clone() } else { csp_default_port(url_scheme.clone()) }
+    let colon: u64 = hostport.find(":") ?? hostport.len()
+    let thost = if colon < hostport.len() { hostport[0..colon].clone() } else { hostport.clone() }
+    let tport = if colon < hostport.len() { hostport[colon + 1..hostport.len()].clone() } else { "".clone() }
+    if tport.len() > 0 {
+        let teff = if tport == "*" { ueff.clone() } else { tport.clone() }
+        if teff != ueff { return false }
+    }
+    if thost == "*" { return true }
+    if thost.starts_with("*.") {
+        let suffix = thost[1..thost.len()].clone()
+        return uhost.ends_with(suffix.clone()) && uhost.len() > suffix.len()
+    }
+    uhost == thost
+}
+
+fn csp_url_source_matches(token: str, source_url: str, page_url: str) -> bool {
+    let t = token.trim().clone()
+    if t.len() == 0 { return false }
+    if t == "'self'" {
+        let a = csp_origin_of(page_url)
+        let b = csp_origin_of(source_url)
+        return a.len() > 0 && a == b
+    }
+    if t == "*" { return true }
+    if t.ends_with(":") && !t.starts_with("'") {
+        let scheme = csp_lower(t[0..t.len() - 1].clone())
+        let src = csp_lower(source_url.clone())
+        return src.starts_with("${scheme}:")
+    }
+    if t.starts_with("'") { return false }
+    csp_host_matches(t, source_url)
+}
+
+fn csp_hash_b64(alg: str, content: str) -> Option<str> {
+    let bytes = std.bytes.of_str(content)
+    if alg == "sha256" {
+        let d: [u8; 32] = std.crypto.sha256(bytes)
+        return Option.Some(std.enc.base64_str(d, std.enc.Base64.Standard))
+    }
+    if alg == "sha384" {
+        let d: [u8; 48] = std.crypto.sha384(bytes)
+        return Option.Some(std.enc.base64_str(d, std.enc.Base64.Standard))
+    }
+    if alg == "sha512" {
+        let d: [u8; 64] = std.crypto.sha512(bytes)
+        return Option.Some(std.enc.base64_str(d, std.enc.Base64.Standard))
+    }
+    Option.None
+}
+
+fn csp_policy_allows(
+    policy: str, directive: str, source_url: str, page_url: str,
+    nonce: str, content: str, is_inline: bool,
+) -> bool {
+    let full = "${directive}-src".clone()
+    let value = match csp_directive_value(policy.clone(), full.clone()) {
+        Option.Some(v) => v,
+        Option.None => if directive != "default" {
+            match csp_directive_value(policy.clone(), "default-src".clone()) {
+                Option.Some(v) => v,
+                Option.None => return true,
+            }
+        } else { return true },
+    }
+    let tokens = csp_tokens(value)
+    if tokens.len() == 0 { return true }
+    let has_nonce_or_hash = false
+    for t in tokens.clone() {
+        let low = csp_lower(t.clone())
+        if low.starts_with("'nonce-") || low.starts_with("'sha256-") || low.starts_with("'sha384-") || low.starts_with("'sha512-") {
+            has_nonce_or_hash = true
+        }
+    }
+    for t in tokens.clone() {
+        let low = csp_lower(t.clone())
+        if low == "'none'" { continue }
+        if nonce.len() > 0 && t.trim() == "'nonce-${nonce}'" { return true }
+        if is_inline && (low.starts_with("'sha256-") || low.starts_with("'sha384-") || low.starts_with("'sha512-")) {
+            let orig = t.trim().clone()
+            let dash: u64 = orig.find("-") ?? orig.len()
+            if dash + 1 < orig.len() {
+                let alg = csp_lower(orig[1..dash].clone())
+                let end = orig.len() - 1
+                let expected = orig[dash + 1..end].clone()
+                match csp_hash_b64(alg, content.clone()) {
+                    Option.Some(actual) => {
+                        if std.crypto.ct_eq(std.bytes.of_str(actual), std.bytes.of_str(expected)) { return true }
+                    },
+                    Option.None => {},
+                }
+            }
+        }
+    }
+    if is_inline {
+        if !has_nonce_or_hash {
+            for t in tokens {
+                if csp_lower(t.clone()) == "'unsafe-inline'" { return true }
+            }
+        }
+        return false
+    }
+    for t in tokens {
+        let low = csp_lower(t.clone())
+        if low == "'unsafe-inline'" || low == "'unsafe-eval'" || low == "'strict-dynamic'" { continue }
+        if low.starts_with("'nonce-") || low.starts_with("'sha256-") || low.starts_with("'sha384-") || low.starts_with("'sha512-") { continue }
+        if csp_url_source_matches(t.clone(), source_url.clone(), page_url.clone()) { return true }
+    }
+    false
+}
+
+/// `directive` is one of "default", "script", "style", "img", "connect".
+pub fn csp_allows(
+    csp: Csp, directive: str, source_url: str, page_url: str,
+    nonce: str, content: str, is_inline: bool,
+) -> bool {
+    if csp.policies.len() == 0 { return true }
+    for p in csp.policies {
+        if !csp_policy_allows(p, directive.clone(), source_url.clone(), page_url.clone(), nonce.clone(), content.clone(), is_inline) {
+            return false
+        }
+    }
+    true
+}
+
+fn csp_resolve_src(raw: str, page_url: str) -> str {
+    let r = raw.trim().clone()
+    let low = csp_lower(r.clone())
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("data:") { return r }
+    if low.starts_with("//") {
+        let scheme = csp_scheme_of(page_url)
+        if scheme.len() > 0 { return "${scheme}:${r}" }
+    }
+    if r.len() > 0 && r.byte(0) == 47 {
+        let origin = csp_origin_of(page_url)
+        if origin.len() > 0 { return "${origin}${r}" }
+    }
+    page_url.clone()
+}
+
+pub fn csp_script_allowed(csp: Csp, page_url: str, src: str, nonce: str, inline_content: str, is_inline: bool) -> bool {
+    let url = if is_inline { page_url.clone() } else { csp_resolve_src(src, page_url) }
+    csp_allows(csp, "script".clone(), url, page_url, nonce, inline_content, is_inline)
+}
+
+pub fn csp_style_allowed(csp: Csp, page_url: str, src: str, nonce: str, inline_content: str, is_inline: bool) -> bool {
+    let url = if is_inline { page_url.clone() } else { csp_resolve_src(src, page_url) }
+    csp_allows(csp, "style".clone(), url, page_url, nonce, inline_content, is_inline)
+}
+
+pub fn csp_img_allowed(csp: Csp, page_url: str, src: str) -> bool {
+    csp_allows(csp, "img".clone(), csp_resolve_src(src, page_url), page_url, "".clone(), "".clone(), false)
+}
+
+pub fn csp_connect_allowed(csp: Csp, page_url: str, url: str) -> bool {
+    csp_allows(csp, "connect".clone(), url.clone(), page_url, "".clone(), "".clone(), false)
+}
+
+fn csp_node_text(d: Dom, node: u64) -> str {
+    let out = ""
+    for i in 0..d.child_count(node) {
+        let ch = d.child(node, i)
+        if d.kind(ch) == .Text { out.push(d.text(ch)) }
+    }
+    out
+}
+
+fn csp_replace_attr(mut d: Dom, node: u64, name: str, value: str) {
+    let kept: Vec<Attr> = []
+    let target = csp_lower(name.clone())
+    for a in d.nodes[node].attrs.clone() {
+        if csp_lower(a.name.clone()) != target { kept.push(a.clone()) }
+    }
+    kept.push(Attr { name: name.clone(), value: value.clone() })
+    d.nodes[node].attrs = kept
+}
+
+fn csp_remove_attr(mut d: Dom, node: u64, name: str) {
+    let kept: Vec<Attr> = []
+    let target = csp_lower(name.clone())
+    for a in d.nodes[node].attrs.clone() {
+        if csp_lower(a.name.clone()) != target { kept.push(a.clone()) }
+    }
+    d.nodes[node].attrs = kept
+}
+
+fn csp_attr(d: Dom, node: u64, name: str) -> str {
+    match d.attr(node, name) { .Some(v) => v.trim().clone(), .None => "".clone() }
+}
+
+pub fn csp_script_element_allowed(d: Dom, node: u64, csp: Csp, page_url: str) -> bool {
+    let nonce = csp_attr(d, node, "nonce")
+    let src = csp_attr(d, node, "src")
+    if src.len() > 0 {
+        csp_script_allowed(csp, page_url, src, nonce, "".clone(), false)
+    } else {
+        csp_script_allowed(csp, page_url, "".clone(), nonce, csp_node_text(d, node), true)
+    }
+}
+
+fn csp_rel_is_stylesheet(rel: str) -> bool {
+    for part in rel.split(" ") {
+        if csp_lower(part.clone()) == "stylesheet" { return true }
+    }
+    false
+}
+
+
+fn csp_policy_effective(policy: str, directive: str) -> Option<str> {
+    match csp_directive_value(policy.clone(), "${directive}-src".clone()) {
+        Option.Some(v) => Option.Some(v),
+        Option.None => if directive != "default" {
+            csp_directive_value(policy, "default-src".clone())
+        } else { Option.None },
+    }
+}
+
+/// Whether every policy allows eval/new Function (script-src/default-src has
+/// 'unsafe-eval'; absent directives allow).
+pub fn csp_allows_eval(csp: Csp) -> bool {
+    for p in csp.policies {
+        match csp_policy_effective(p, "script".clone()) {
+            Option.None => {},
+            Option.Some(v) => {
+                let found = false
+                for t in csp_tokens(v) {
+                    if csp_lower(t) == "'unsafe-eval'" { found = true }
+                }
+                if !found { return false }
+            },
+        }
+    }
+    true
+}
+
+fn csp_policy_allows_event_handler(policy: str) -> bool {
+    match csp_policy_effective(policy, "script".clone()) {
+        Option.None => true,
+        Option.Some(v) => {
+            let has_unsafe = false
+            let has_nonce_hash = false
+            for t in csp_tokens(v) {
+                let low = csp_lower(t)
+                if low == "'unsafe-inline'" { has_unsafe = true }
+                if low.starts_with("'nonce-") || low.starts_with("'sha256-") || low.starts_with("'sha384-") || low.starts_with("'sha512-") {
+                    has_nonce_hash = true
+                }
+            }
+            has_unsafe && !has_nonce_hash
+        },
+    }
+}
+
+/// Inline event handler attributes (`onclick`, `onload`, ...) need
+/// script-src 'unsafe-inline' in every policy (nonce/hash does not apply).
+pub fn csp_event_handler_allowed(csp: Csp, content: str) -> bool {
+    let _ = content
+    for p in csp.policies {
+        if !csp_policy_allows_event_handler(p) { return false }
+    }
+    true
+}
+
+/// Applies style-src/img-src/script-src to the DOM before script execution,
+/// style/layout and image loading. Blocked scripts get a non-JS type so the
+/// interpreter and external-script fetcher skip them.
+pub fn csp_filter_dom(move d: Dom, csp: Csp, page_url: str) -> Dom {
+    if csp.policies.len() == 0 { return d }
+    let n = d.len()
+    for i in 0..n {
+        if d.kind(i) != .Element { continue }
+        let tag = csp_lower(d.tag(i))
+        let nonce = csp_attr(d, i, "nonce")
+        if tag == "script" {
+            if !csp_script_element_allowed(d, i, csp.clone(), page_url.clone()) {
+                csp_replace_attr(mut d, i, "type", "text/x-csp-blocked")
+            }
+        } else if tag == "style" {
+            let content = csp_node_text(d, i)
+            if !csp_style_allowed(csp.clone(), page_url.clone(), "".clone(), nonce, content, true) {
+                for j in 0..d.child_count(i) {
+                    let ch = d.child(i, j)
+                    if d.kind(ch) == .Text { d.set_text(ch, "".clone()) }
+                }
+            }
+        } else if tag == "link" {
+            let rel = csp_attr(d, i, "rel")
+            let href = csp_attr(d, i, "href")
+            if href.len() > 0 && csp_rel_is_stylesheet(rel) {
+                if !csp_style_allowed(csp.clone(), page_url.clone(), href, nonce, "".clone(), false) {
+                    csp_remove_attr(mut d, i, "href")
+                }
+            }
+        } else if tag == "img" {
+            let src = csp_attr(d, i, "src")
+            if src.len() > 0 && !src.starts_with("data:") {
+                if !csp_img_allowed(csp.clone(), page_url.clone(), src) {
+                    csp_remove_attr(mut d, i, "src")
+                }
+            }
+        }
+        let style_attr = csp_attr(d, i, "style")
+        if style_attr.len() > 0 {
+            if !csp_style_allowed(csp.clone(), page_url.clone(), "".clone(), nonce, style_attr, true) {
+                csp_remove_attr(mut d, i, "style")
+            }
+        }
+        for a in d.nodes[i].attrs.clone() {
+            let name = csp_lower(a.name.clone())
+            if name.len() > 2 && name.byte(0) == 111 && name.byte(1) == 110 {
+                if !csp_event_handler_allowed(csp.clone(), a.value.clone()) {
+                    csp_remove_attr(mut d, i, a.name.clone())
+                }
+            }
+        }
+    }
+    d
+}

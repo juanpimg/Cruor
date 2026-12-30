@@ -26,16 +26,43 @@ fn paint_border_side(mut c: Canvas, x: u64, y: u64, len: u64, t: u64, s: BorderS
     }
     // Dashed and dotted: a dash and an equal gap for vertical sides; the
     // horizontal sides use the twice-as-long dash Chrome draws there.
-    let dash = if s == .Dotted { t } else if horizontal { t * 2 } else { t }
+    let dash = if s == .Dotted { t } else if horizontal { std.u64.saturating_mul(t, 2) } else { t }
     // Chrome's gaps run slightly longer than the stroke width at thick
     // borders (4 px border: 5 px gap, whether the dash is 8 or 4 px long).
-    let gap = t + t / 4
-    let pos: u64 = 0
-    while pos < len {
+    let gap = std.u64.saturating_add(t, t / 4)
+    // Clip the loop to the canvas clip bounds, keeping the phase anchored at
+    // the start of the side (fill_rect clips the perpendicular axis).
+    let (cx0, cy0, cx1, cy1) = c.clip_bounds()
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    let vx0 = cx0
+    let vy0 = cy0
+    let vx1 = if cx1 < cw { cx1 } else { cw }
+    let vy1 = if cy1 < ch { cy1 } else { ch }
+    if vx0 >= vx1 || vy0 >= vy1 { return }
+    let start = if horizontal { x } else { y }
+    let perp = if horizontal { y } else { x }
+    let vperp0 = if horizontal { vy0 } else { vx0 }
+    let vperp1 = if horizontal { vy1 } else { vx1 }
+    if perp >= vperp1 || std.u64.saturating_add(perp, t) <= vperp0 { return }
+    let vaxis0 = if horizontal { vx0 } else { vy0 }
+    let vaxis1 = if horizontal { vx1 } else { vy1 }
+    if start >= vaxis1 { return }
+    let rel_start = if vaxis0 > start { vaxis0 - start } else { 0 }
+    let end_abs = std.u64.saturating_add(start, len)
+    let vis_end = if vaxis1 < end_abs { vaxis1 } else { end_abs }
+    if vis_end <= start { return }
+    let rel_end = vis_end - start
+    let period = std.u64.saturating_add(dash, gap)
+    if period == 0 { return }
+    let pos = (rel_start / period) * period
+    while pos < rel_end {
         let seg = if len - pos < dash { len - pos } else { dash }
-        if horizontal { c.fill_rect(x + pos, y, seg, t, color) }
-        else { c.fill_rect(x, y + pos, t, seg, color) }
-        pos += dash + gap
+        if horizontal { c.fill_rect(std.u64.saturating_add(x, pos), y, seg, t, color) }
+        else { c.fill_rect(x, std.u64.saturating_add(y, pos), t, seg, color) }
+        let next = std.u64.saturating_add(pos, period)
+        if next <= pos { break }
+        pos = next
     }
 }
 
@@ -53,9 +80,9 @@ fn paint_borders(mut c: Canvas, b: LayoutBox) {
     paint_border_side(mut c, right_x, b.y, b.height, br, st.border_style.right, st.border_color, false)
 }
 
-// Draws one glyph run at `pen`, honouring the style's face, weight and
+// Draws one atlas glyph run at `pen`, honouring the style's face, weight and
 // italic. Returns the drawn advance.
-fn paint_glyph(mut c: Canvas, pen: u64, y: u64, ch: str, sz: u64, st: Style) -> u64 {
+fn paint_glyph_atlas(mut c: Canvas, pen: u64, y: u64, ch: str, sz: u64, st: Style) -> u64 {
     if st.font_style == FONT_STYLE_ITALIC {
         // Italic ink has its own advances; layout reserved the regular grid,
         // so the run is fitted back into it (never overprints the next run).
@@ -71,33 +98,62 @@ fn spacing_step(ch: str, st: Style) -> i64 {
     st.letter_spacing + (if ch == " " { st.word_spacing } else { 0 })
 }
 
-// Paints a run. font.blood draws whole runs at the face's fixed advances, so
-// when letter/word-spacing is set the run is drawn one character at a time
-// with the pen stepped by the extra spacing.
-fn paint_run(mut c: Canvas, x: u64, y: u64, text: str, sz: u64, st: Style) -> u64 {
-    if st.letter_spacing == 0 && st.word_spacing == 0 {
-        return paint_glyph(mut c, x, y, text, sz, st)
+// Paints a run. With a FontDb the real vector font draws with the shared
+// 1/1024 px advance grid (same metric layout used); otherwise the atlas path
+// draws whole runs at the face's fixed advances. When letter/word-spacing is
+// set the run is drawn one character at a time with the pen stepped by the
+// extra spacing.
+fn paint_run(mut c: Canvas, x: u64, sub_x: i64, y: u64, line_h: u64, text: str, sz: u64, st: Style, fonts: FontDb, mut cache: GlyphCache) -> u64 {
+    if fonts.is_loaded() {
+        let sfp = if st.font_size_fp > 0 { st.font_size_fp } else { sz * 100 }
+        let baseline = y.to_i64() + font_db_baseline_fp(fonts, line_h, sfp, st.font_family,
+            st.font_face_id, st.bold, st.font_style == FONT_STYLE_ITALIC).to_i64()
+        let italic = st.font_style == FONT_STYLE_ITALIC
+        if st.letter_spacing == 0 && st.word_spacing == 0 {
+            return font_db_draw_text_fp(fonts, mut cache, mut c, x.to_i64() * 1024 + sub_x, baseline, text, style_size_fp(st),
+                st.color, st.font_family, st.font_face_id, st.bold, italic)
+        }
+        let pen: i64 = x.to_i64()
+        let i: u64 = 0
+        while i < text.len() {
+            let (ch, n) = char_at(text, i)
+            let adv = font_db_draw_text_fp(fonts, mut cache, mut c, pen * 1024 + sub_x, baseline, ch, style_size_fp(st),
+                st.color, st.font_family, st.font_face_id, st.bold, italic)
+            pen += adv.to_i64() + spacing_step(ch, st)
+            i += n
+        }
+        if pen > 0 { pen.to_u64() } else { 0 }
+    } else if st.letter_spacing == 0 && st.word_spacing == 0 {
+        paint_glyph_atlas(mut c, x, y, text, sz, st)
+    } else {
+        let pen: i64 = x.to_i64()
+        let i: u64 = 0
+        while i < text.len() {
+            let (ch, n) = char_at(text, i)
+            let at = if pen > 0 { pen.to_u64() } else { 0 }
+            let adv = paint_glyph_atlas(mut c, at, y, ch, sz, st)
+            pen += adv.to_i64() + spacing_step(ch, st)
+            i += n
+        }
+        if pen > 0 { pen.to_u64() } else { 0 }
     }
-    let pen: i64 = x.to_i64()
-    let i: u64 = 0
-    while i < text.len() {
-        let (ch, n) = char_at(text, i)
-        let at = if pen > 0 { pen.to_u64() } else { 0 }
-        let adv = paint_glyph(mut c, at, y, ch, sz, st)
-        pen += adv.to_i64() + spacing_step(ch, st)
-        i += n
-    }
-    if pen > 0 { pen.to_u64() } else { 0 }
 }
 
-fn paint_text(mut c: Canvas, b: LayoutBox) {
+fn paint_text(mut c: Canvas, b: LayoutBox, fonts: FontDb, mut cache: GlyphCache) {
     let sz = if b.style.font_size < 1 { FONT_PX } else { b.style.font_size }
-    paint_run(mut c, b.x, b.y, b.text, sz, b.style)
+    paint_run(mut c, b.x, b.sub_x, b.y, b.height, b.text, sz, b.style, fonts, mut cache)
     if b.style.underline {
-        c.fill_rect(b.x, b.y + sz + 2, b.width, 1, b.style.color)
+        // Chrome: `size / 10` thick, `ceil(size / 20)` below the baseline.
+        let below = if fonts.is_loaded() {
+            font_db_baseline_fp(fonts, b.height, style_size_fp(b.style), b.style.font_family,
+                b.style.font_face_id, b.style.bold, b.style.font_style == FONT_STYLE_ITALIC) + (sz + 19) / 20
+        } else {
+            sz + 2
+        }
+        c.fill_rect(b.x, b.y + below, b.width, if sz >= 20 { sz / 10 } else { 1 }, b.style.color)
     }
     if b.style.line_through {
-        let ascent = text_ascent_face(sz, b.style.font_family)
+        let ascent = text_ascent_fonts(fonts, sz, b.style)
         let drop = sz * 5 / 16
         let strike = if ascent > drop { ascent - drop } else { ascent }
         c.fill_rect(b.x, b.y + strike, b.width, 1, b.style.color)
@@ -148,6 +204,10 @@ fn paint_background_layer(l: Layout, mut c: Canvas, b: LayoutBox) {
             let raw = l.res.bg_grad_raw(b.node)
             let tiles = bg_tile_rects_boxes(layer, border_box, padding_box, content_box, 1, 1)
             for t in tiles {
+                if layer.grad_kind != GRAD_LINEAR {
+                    grad_fill_shape(mut c, t.0, t.1, t.2, t.3, layer, raw.clone())
+                    continue
+                }
                 let px_stops = if raw.len() > 0 {
                     bg_grad_stops_raw(raw.clone(), bg_grad_extent_px(t.2, t.3, angle))
                 } else { stops.clone() }
@@ -192,6 +252,30 @@ fn apply_opacity(c: Color, opacity: u8) -> Color {
     Color.rgba(c.r, c.g, c.b, a)
 }
 
+// Largest `a` in [0, r] with a*a + dy*dy <= r*r, so the corner inset is
+// `r - a`. Avoids r*r overflow for hostile CSS radii.
+fn paint_rounded_inset(r: u64, dy: u64) -> u64 {
+    if dy >= r { return r }
+    if r <= 2_000_000_000u64 {
+        let lo: u64 = 0
+        let hi = r
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2
+            let lhs = mid * mid + dy * dy
+            let rhs = r * r
+            if lhs <= rhs { lo = mid } else { hi = mid - 1 }
+        }
+        return r - lo
+    }
+    let rf = r.to_f64()
+    let dyf = dy.to_f64()
+    let val = rf * rf - dyf * dyf
+    if val <= 0.0 { return r }
+    let a = std.f64.sqrt(val).to_u64()
+    let capped = if a > r { r } else { a }
+    r - capped
+}
+
 /// Paints a filled rounded rectangle using exact integer corner clipping.
 pub fn paint_rounded_rect(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, r_in: u64, color: Color) {
     if w == 0 || h == 0 || color.a == 0u8 { return }
@@ -201,28 +285,42 @@ pub fn paint_rounded_rect(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, r_in: u
         c.fill_rect(x, y, w, h, color)
         return
     }
-    let r2 = r * r
-    let row: u64 = 0
-    while row < h {
+    let (cx0, cy0, cx1, cy1) = c.clip_bounds()
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    let vx0 = cx0
+    let vy0 = cy0
+    let vx1 = if cx1 < cw { cx1 } else { cw }
+    let vy1 = if cy1 < ch { cy1 } else { ch }
+    if vx0 >= vx1 || vy0 >= vy1 { return }
+    let rect_x_end = std.u64.saturating_add(x, w)
+    if x >= vx1 || rect_x_end <= vx0 { return }
+    let rect_y_end = std.u64.saturating_add(y, h)
+    if y >= vy1 || rect_y_end <= vy0 { return }
+    let row_start = if vy0 > y { vy0 - y } else { 0 }
+    let vis_y_end = if vy1 < rect_y_end { vy1 } else { rect_y_end }
+    if vis_y_end <= y { return }
+    let row_end = vis_y_end - y
+    if row_start >= row_end { return }
+    let row = row_start
+    while row < row_end {
         let inset: u64 = 0
         if row < r {
             let dy = r - row
-            while inset < r && (r - inset) * (r - inset) + dy * dy > r2 {
-                inset += 1
-            }
+            inset = paint_rounded_inset(r, dy)
         } else if row >= h - r {
             let dy = row - (h - r - 1)
-            while inset < r && (r - inset) * (r - inset) + dy * dy > r2 {
-                inset += 1
-            }
+            inset = paint_rounded_inset(r, dy)
         }
         let span = if w > inset * 2 { w - inset * 2 } else { 0 }
-        if span > 0 { c.fill_rect(x + inset, y + row, span, 1, color) }
+        if span > 0 {
+            c.fill_rect(std.u64.saturating_add(x, inset), std.u64.saturating_add(y, row), span, 1, color)
+        }
         row += 1
     }
 }
 
-fn paint_box(l: Layout, mut c: Canvas, idx: u64, depth: u64) {
+fn paint_box(l: Layout, mut c: Canvas, idx: u64, depth: u64, mut cache: GlyphCache, skip_tf: bool) {
     if depth >= MAX_DOM_DEPTH { return }
     let b = l.boxes[idx]
     if b.style.opacity == 0u8 || b.style.clipped_empty { return }
@@ -232,7 +330,11 @@ fn paint_box(l: Layout, mut c: Canvas, idx: u64, depth: u64) {
             b_eff.style.color = apply_opacity(b_eff.style.color, b_eff.style.opacity)
             b_eff.style.border_color = apply_opacity(b_eff.style.border_color, b_eff.style.opacity)
         }
+        if !skip_tf && b_eff.style.tf_set {
+            if paint_transformed(mut c, l, idx, depth, mut cache, b_eff) { return }
+        }
         if b_eff.block || b_eff.inline_box {
+            paint_outer_shadows(mut c, b_eff)
             if b_eff.style.background.a > 0 && !b_eff.style.has_mask_image {
                 // CSS Backgrounds 3 §2.7: background-color is clipped to the
                 // background-clip box (text falls back to the border box).
@@ -240,38 +342,35 @@ fn paint_box(l: Layout, mut c: Canvas, idx: u64, depth: u64) {
                 let clip = bg_clip_box(layer, bg_boxes_of(b_eff))
                 let bg = apply_opacity(b_eff.style.background, b_eff.style.opacity)
                 if clip.2 > 0 && clip.3 > 0 {
-                    if b_eff.style.border_radius > 0 {
-                        paint_rounded_rect(mut c, clip.0, clip.1, clip.2, clip.3, b_eff.style.border_radius, bg)
-                    } else {
-                        c.fill_rect(clip.0, clip.1, clip.2, clip.3, bg)
-                    }
+                    paint_box_background(mut c, b_eff, clip, bg)
                 }
             }
             paint_background_layer(l, mut c, b_eff)
+            paint_inset_shadows(mut c, b_eff)
             paint_borders(mut c, b_eff)
         }
         if !b_eff.block && !b_eff.inline_box {
             if b_eff.image {
-                l.res.paint_image(mut c, b_eff.node, b_eff.x, b_eff.y, b_eff.width, b_eff.height)
+                l.res.paint_image_fit(mut c, b_eff.node, b_eff.x, b_eff.y, b_eff.width, b_eff.height, b_eff.style)
             } else {
-                paint_text(mut c, b_eff)
+                paint_text(mut c, b_eff, l.fonts, mut cache)
             }
         }
     }
     let children = paint_sorted_children(l, b.children.clone())
-    if (b.block || b.inline_box) && (b.style.overflow == 1 || b.style.overflow == 4) {
+    if (b.block || b.inline_box) && (b.style.overflow == 1 || b.style.overflow == 2 || b.style.overflow == 3 || b.style.overflow == 4) {
         // CSS Overflow 3 §3.1: zero-copy clip rectangle intersection.
         let (ox0, oy0, ox1, oy1) = c.clip_bounds()
         c.intersect_clip(b.x, b.y, std.u64.saturating_add(b.x, b.width), std.u64.saturating_add(b.y, b.height))
         if c.clip_nonempty() {
             for ch in children {
-                paint_box(l, mut c, ch, depth + 1)
+                paint_box(l, mut c, ch, depth + 1, mut cache, false)
             }
         }
         c.set_clip(ox0, oy0, ox1, oy1)
     } else {
         for ch in children {
-            paint_box(l, mut c, ch, depth + 1)
+            paint_box(l, mut c, ch, depth + 1, mut cache, false)
         }
     }
 }
@@ -334,9 +433,11 @@ pub fn paint_summary_markers(d: Dom, l: Layout, mut c: Canvas) {
 }
 
 pub fn paint(l: Layout, mut c: Canvas) {
-    paint_box(l, mut c, l.root(), 0)
+    let cache = GlyphCache.new(FONT_GLYPH_CACHE_BYTES)
+    paint_box(l, mut c, l.root(), 0, mut cache, false)
 }
 
 pub fn paint_into(l: Layout, mut c: Canvas) {
-    paint_box(l, mut c, l.root(), 0)
+    let cache = GlyphCache.new(FONT_GLYPH_CACHE_BYTES)
+    paint_box(l, mut c, l.root(), 0, mut cache, false)
 }

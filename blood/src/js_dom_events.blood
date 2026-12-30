@@ -155,6 +155,14 @@ pub fn Interp.dom_dispatch(mut ix: Interp, this_v: Value, args: Vec<Value>) -> b
             match this_v {
                 .Obj(h) => {
                     ix.set_event_prop(eh, "currentTarget", this_v.clone())
+                    let handler_key = "on${kind}"
+                    if ix.own_prop(h, handler_key) is .Some(hv) {
+                        if ix.is_callable(hv.clone()) {
+                            let cargs: Vec<Value> = []
+                            cargs.push(ev.clone())
+                            let _ = ix.call(hv, this_v.clone(), cargs)?
+                        }
+                    }
                     match ix.listener_array(h, kind, false) {
                         .Some(a) => {
                             let fns = ix.heap[a].items.clone()
@@ -180,6 +188,14 @@ pub fn Interp.dom_dispatch(mut ix: Interp, this_v: Value, args: Vec<Value>) -> b
             _ => break,
         }
         ix.set_event_prop(eh, "currentTarget", Value.Obj(wh))
+        let handler_key = "on${kind}"
+        if ix.own_prop(wh, handler_key) is .Some(hv) {
+            if ix.is_callable(hv.clone()) {
+                let cargs: Vec<Value> = []
+                cargs.push(ev.clone())
+                let _ = ix.call(hv, Value.Obj(wh), cargs)?
+            }
+        }
         match ix.listener_array(wh, kind.clone(), false) {
             .Some(a) => {
                 let fns = ix.heap[a].items.clone()
@@ -209,6 +225,15 @@ fn Interp.new_event(mut ix: Interp, kind: str, target: Value) -> Value {
     ix.push_prop(h, "type", Value.Str(kind.clone()))
     ix.push_prop(h, "target", target.clone())
     ix.push_prop(h, "currentTarget", target)
+    ix.push_prop(h, "bubbles", Value.Bool(true))
+    ix.push_prop(h, "cancelable", Value.Bool(true))
+    ix.push_prop(h, "isTrusted", Value.Bool(true))
+    ix.push_prop(h, "timeStamp", Value.Number(ix.now))
+    ix.push_prop(h, "eventPhase", Value.Number(2.0))
+    ix.push_prop(h, "clientX", Value.Number(0.0))
+    ix.push_prop(h, "clientY", Value.Number(0.0))
+    ix.push_prop(h, "button", Value.Number(0.0))
+    ix.push_prop(h, "buttons", Value.Number(0.0))
     ix.push_prop(h, "__stop", Value.Bool(false))
     ix.push_prop(h, "__canceled", Value.Bool(false))
     ix.push_prop(h, "defaultPrevented", Value.Bool(false))
@@ -279,7 +304,10 @@ pub fn Interp.dom_click(mut ix: Interp, this_v: Value) -> Value fails { JsError 
 
 pub fn Interp.event_stop(mut ix: Interp, this_v: Value) -> Value {
     match this_v {
-        .Obj(h) => ix.set_event_prop(h, "__stop", Value.Bool(true)),
+        .Obj(h) => {
+            ix.set_event_prop(h, "__stop", Value.Bool(true))
+            ix.set_event_prop(h, "cancelBubble", Value.Bool(true))
+        },
         _ => {},
     }
     Value.Undefined
@@ -302,6 +330,7 @@ pub fn Interp.event_prevent(mut ix: Interp, this_v: Value) -> Value {
 /// Returns `(ran_any, default_prevented)`.
 pub fn Interp.dispatch_node_click(mut ix: Interp, node_id: u64) -> (bool, bool) {
     let ran_any = false
+    let handler_cancelled = false
     let cur = node_id
     let guard: u64 = 0
     while cur != cruor.NO_PARENT && cur < cruor.Dom.len(ix.dom) && guard < 4096 {
@@ -310,8 +339,11 @@ pub fn Interp.dispatch_node_click(mut ix: Interp, node_id: u64) -> (bool, bool) 
                 .Some(code) => {
                     let trimmed = code.trim().clone()
                     if trimmed.len() > 0 {
-                        let _ = ix.run_source(trimmed)
-                        ran_any = true
+                        let csp = cruor.Csp { policies: ix.csp_policies.clone() }
+                        if cruor.csp_event_handler_allowed(csp, trimmed.clone()) {
+                            if ix.run_inline_handler(trimmed) { handler_cancelled = true }
+                            ran_any = true
+                        }
                     }
                 },
                 .None => {},
@@ -321,19 +353,19 @@ pub fn Interp.dispatch_node_click(mut ix: Interp, node_id: u64) -> (bool, bool) 
         guard += 1
     }
     if node_id >= cruor.Dom.len(ix.dom) {
-        return (ran_any, false)
+        return (ran_any, handler_cancelled)
     }
     let target = ix.dom_wrap(node_id)
     let target_cnt = ix.target_listener_count(target.clone(), "click")
     let doc_val = ix.lookup("document")
     let doc_cnt = ix.target_listener_count(doc_val.clone(), "click")
     if target_cnt == 0 && doc_cnt == 0 {
-        return (ran_any, false)
+        return (ran_any, handler_cancelled)
     }
     let ev = ix.new_event("click", target.clone())
     let eh = match ev.clone() {
         .Obj(h) => h,
-        _ => return (ran_any, false),
+        _ => return (ran_any, handler_cancelled),
     }
     if target_cnt > 0 {
         let cargs: Vec<Value> = []
@@ -355,6 +387,6 @@ pub fn Interp.dispatch_node_click(mut ix: Interp, node_id: u64) -> (bool, bool) 
         }
         ran_any = true
     }
-    let prevented = ix.event_flag(eh, "__canceled")
+    let prevented = handler_cancelled || ix.event_flag(eh, "__canceled")
     (ran_any, prevented)
 }

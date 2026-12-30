@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Validate docs/status/real_sites.toml without rendering or compiling.
+"""Validate tests/fixtures/real-sites/real_sites.toml without rendering or compiling.
 
 Checks unique site ids, well-formed http(s) URLs, safe snapshot file names and
 positive ``min_items``. ``snapshot`` is optional: a site without one is live-only
 and is measured only by ``tools/real_site_check.py --live``. Python only.
 
 Usage:
-    python3 tools/check_real_site_manifest.py [--manifest docs/status/real_sites.toml]
+    python3 tools/check_real_site_manifest.py [--manifest tests/fixtures/real-sites/real_sites.toml]
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
 
-DEFAULT_MANIFEST = Path("docs/status/real_sites.toml")
+DEFAULT_MANIFEST = Path("tests/fixtures/real-sites/real_sites.toml")
 
 
 def validate(manifest: dict) -> list[str]:

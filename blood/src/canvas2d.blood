@@ -1,21 +1,110 @@
 namespace cruor
 
 // Pure Blood HTML Canvas 2D drawing context (`CanvasRenderingContext2D` core).
-// Clean-room from WHATWG HTML §4.12.5.1. Backs directly onto `Canvas`.
+// Clean-room from WHATWG HTML §4.12.5.1. Backs directly onto `Canvas`,
+// compositing JS RGBA buffers and painting text with real vector `FontDb` faces.
+
+@derive(Copy, Eq)
+pub struct Canvas2DMatrix {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+pub fn Canvas2DMatrix.identity() -> Canvas2DMatrix {
+    Canvas2DMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+pub fn Canvas2DMatrix.apply(m: Canvas2DMatrix, x: f64, y: f64) -> (i64, i64) {
+    ((m.a * x + m.c * y + m.e).to_i64(), (m.b * x + m.d * y + m.f).to_i64())
+}
 
 pub struct Canvas2D {
     pub canvas: Canvas,
     pub fill_style: Color,
     pub stroke_style: Color,
+    pub matrix: Canvas2DMatrix = Canvas2DMatrix.identity(),
+    pub font_size: u64 = 10u64,
+    pub bold: bool = false,
 }
 
 pub fn Canvas2D.new(width: u64, height: u64) -> Canvas2D {
-    let c = Canvas.new(width, height)
+    let c = Canvas.new_transparent(width, height)
     Canvas2D {
         canvas: c,
         fill_style: Color.rgba(0u8, 0u8, 0u8, 255u8),
         stroke_style: Color.rgba(0u8, 0u8, 0u8, 255u8),
+        matrix: Canvas2DMatrix.identity(),
+        font_size: 10u64,
+        bold: false,
     }
+}
+
+/// Composites an RGBA buffer from the JS context onto this canvas at `(x, y)`.
+/// Alpha blends source pixels over the destination (WHATWG HTML §4.12.5.1.14).
+pub fn canvas_blit_rgba(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, src: [u8]) {
+    let (cx0, cy0, cx1, cy1) = c.clip_bounds()
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    let vx0 = if cx0 < cw { cx0 } else { cw }
+    let vy0 = if cy0 < ch { cy0 } else { ch }
+    let vx1 = if cx1 < cw { cx1 } else { cw }
+    let vy1 = if cy1 < ch { cy1 } else { ch }
+    if vx0 >= vx1 || vy0 >= vy1 || w == 0u64 || h == 0u64 { return }
+    let yy: u64 = 0u64
+    while yy < h {
+        let dy = y + yy
+        if dy >= vy0 && dy < vy1 {
+            let xx: u64 = 0u64
+            while xx < w {
+                let dx = x + xx
+                if dx >= vx0 && dx < vx1 {
+                    let si = (yy * w + xx) * 4u64
+                    if si + 3u64 < src.len() {
+                        let di = (dy * cw + dx) * 4u64
+                        let sa = src[si + 3u64].to_f64() / 255.0
+                        let da = c.pixels[di + 3u64].to_f64() / 255.0
+                        let oa = sa + da * (1.0 - sa)
+                        if oa > 0.0 {
+                            let k = 1.0 - sa
+                            let i0 = src[si].to_f64() * sa + c.pixels[di].to_f64() * da * k
+                            let i1 = src[si + 1u64].to_f64() * sa + c.pixels[di + 1u64].to_f64() * da * k
+                            let i2 = src[si + 2u64].to_f64() * sa + c.pixels[di + 2u64].to_f64() * da * k
+                            c.pixels[di] = (i0 / oa).to_u8()
+                            c.pixels[di + 1u64] = (i1 / oa).to_u8()
+                            c.pixels[di + 2u64] = (i2 / oa).to_u8()
+                            c.pixels[di + 3u64] = (oa * 255.0).to_u8()
+                        }
+                    }
+                }
+                xx += 1u64
+            }
+        }
+        yy += 1u64
+    }
+}
+
+
+pub fn Canvas2D.blit_rgba(mut ctx: Canvas2D, x: u64, y: u64, w: u64, h: u64, src: [u8]) {
+    canvas_blit_rgba(mut ctx.canvas, x, y, w, h, src)
+}
+
+/// Draws canvas text with the real vector font database (WHATWG HTML §4.12.5.1.11).
+pub fn Canvas2D.fill_text(
+    mut ctx: Canvas2D,
+    x: i64,
+    y: i64,
+    text: str,
+    color: Color,
+    fonts: FontDb,
+    mut cache: GlyphCache,
+) -> u64 {
+    if !fonts.is_loaded() || text.len() == 0u64 || ctx.font_size == 0u64 { return 0u64 }
+    let (tx, ty) = Canvas2DMatrix.apply(ctx.matrix, x.to_f64(), y.to_f64())
+    font_db_draw_text(fonts, mut cache, mut ctx.canvas, tx, ty, text, ctx.font_size, color, 0u64, 0u64, ctx.bold, false)
 }
 
 pub fn Canvas2D.clear_rect(mut ctx: Canvas2D, x: u64, y: u64, w: u64, h: u64) {
@@ -66,18 +155,48 @@ pub fn Canvas2D.draw_line(mut ctx: Canvas2D, x0_in: i64, y0_in: i64, x1: i64, y1
 /// Draws a filled disk centered at `(cx, cy)` with radius `r`.
 pub fn Canvas2D.fill_circle(mut ctx: Canvas2D, cx: i64, cy: i64, r: i64) {
     if r <= 0 { return }
-    let r2 = r * r
-    let y = cy - r
-    while y <= cy + r {
-        let dy = y - cy
-        let x = cx - r
-        while x <= cx + r {
-            let dx = x - cx
-            if dx * dx + dy * dy <= r2 && x >= 0 && y >= 0 {
+    let (clip_x0, clip_y0, clip_x1, clip_y1) = ctx.canvas.clip_bounds()
+    let cw = Canvas.width(ctx.canvas)
+    let ch = Canvas.height(ctx.canvas)
+    let vx0 = clip_x0
+    let vy0 = clip_y0
+    let vx1 = if clip_x1 < cw { clip_x1 } else { cw }
+    let vy1 = if clip_y1 < ch { clip_y1 } else { ch }
+    if vx0 >= vx1 || vy0 >= vy1 { return }
+    let bx0 = std.i64.saturating_sub(cx, r)
+    let bx1 = std.i64.saturating_add(cx, r)
+    let by0 = std.i64.saturating_sub(cy, r)
+    let by1 = std.i64.saturating_add(cy, r)
+    let vxi0 = vx0.to_i64()
+    let vxi1 = vx1.to_i64() - 1i64
+    let vyi0 = vy0.to_i64()
+    let vyi1 = vy1.to_i64() - 1i64
+    let xmin = if bx0 > vxi0 { bx0 } else { vxi0 }
+    let xmax = if bx1 < vxi1 { bx1 } else { vxi1 }
+    let ymin = if by0 > vyi0 { by0 } else { vyi0 }
+    let ymax = if by1 < vyi1 { by1 } else { vyi1 }
+    if xmin > xmax || ymin > ymax { return }
+    let y = ymin
+    while y <= ymax {
+        let dy = std.i64.saturating_sub(y, cy)
+        let x = xmin
+        while x <= xmax {
+            let dx = std.i64.saturating_sub(x, cx)
+            let inside = if dx > r || dx < 0 - r || dy > r || dy < 0 - r {
+                false
+            } else if r <= 2_000_000_000i64 {
+                dx * dx + dy * dy <= r * r
+            } else {
+                let dxf = dx.to_f64()
+                let dyf = dy.to_f64()
+                let rf = r.to_f64()
+                dxf * dxf + dyf * dyf <= rf * rf
+            }
+            if inside {
                 ctx.canvas.set(x.to_u64(), y.to_u64(), ctx.fill_style)
             }
-            x += 1
+            x += 1i64
         }
-        y += 1
+        y += 1i64
     }
 }

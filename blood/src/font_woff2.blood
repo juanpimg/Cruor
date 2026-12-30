@@ -1,0 +1,239 @@
+namespace cruor
+
+// WOFF2 container decoder (W3C WOFF2 §5) over first-party pkg/brotli.
+// Reconstructs a plain sfnt (TTF/OTF) byte buffer, including the default
+// glyf/loca transform (font_woff2_glyf.blood). Transformed hmtx and font
+// collections are rejected safely.
+
+const WOFF2_MAX_SFNT_BYTES: u64 = 67108864
+
+// Known-table tag table from WOFF2 §5.1 (Table 1), indices 0..62.
+const WOFF2_TAGS: [u32; 63] = [
+    0x636D6170, 0x68656164, 0x68686561, 0x686D7478, 0x6D617870,
+    0x6E616D65, 0x4F532F32, 0x706F7374, 0x63767420, 0x6670676D,
+    0x676C7966, 0x6C6F6361, 0x70726570, 0x43464620, 0x564F5247,
+    0x45424454, 0x45424C43, 0x67617370, 0x68646D78, 0x6B65726E,
+    0x4C545348, 0x50434C54, 0x56444D58, 0x76686561, 0x766D7478,
+    0x42415345, 0x47444546, 0x47504F53, 0x47535542, 0x45425343,
+    0x4A535446, 0x4D415448, 0x43424454, 0x43424C43, 0x434F4C52,
+    0x4350414C, 0x53564720, 0x73626978, 0x61636E74, 0x61766172,
+    0x62646174, 0x626C6F63, 0x62736C6E, 0x63766172, 0x66647363,
+    0x66656174, 0x666D7478, 0x66766172, 0x67766172, 0x68737479,
+    0x6A757374, 0x6C636172, 0x6D6F7274, 0x6D6F7278, 0x6F706264,
+    0x70726F70, 0x7472616B, 0x5A617066, 0x53696C66, 0x476C6174,
+    0x476C6F63, 0x46656174, 0x53696C6C,
+]
+
+fn woff2_u128(bytes: [u8], pos_in: u64) -> Option<(u64, u64)> {
+    let pos = pos_in
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 5 {
+        if pos >= bytes.len() { return .None }
+        let b = bytes[pos]
+        pos += 1
+        if i == 0 && b == 0x80 { return .None }
+        v = (v << 7) | (b & 0x7F).to_u64()
+        if (b & 0x80) == 0 { return .Some((v, pos)) }
+        i += 1
+    }
+    .None
+}
+
+struct Woff2Entry {
+    tag: u32 = 0
+    offset: u64 = 0
+    length: u64 = 0
+    transformed: bool = false
+}
+
+fn woff2_checksum(bytes: [u8], off: u64, len: u64) -> u32 {
+    let sum: u32 = 0
+    let words = (len + 3) / 4
+    let w: u64 = 0
+    while w < words {
+        let i = off + w * 4
+        let b0 = if w * 4 < len && i < bytes.len() { bytes[i] } else { 0 }
+        let b1 = if w * 4 + 1 < len && i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+        let b2 = if w * 4 + 2 < len && i + 2 < bytes.len() { bytes[i + 2] } else { 0 }
+        let b3 = if w * 4 + 3 < len && i + 3 < bytes.len() { bytes[i + 3] } else { 0 }
+        let word = (b0.to_u32() << 24) | (b1.to_u32() << 16) | (b2.to_u32() << 8) | b3.to_u32()
+        sum = std.u32.wrapping_add(sum, word)
+        w += 1
+    }
+    sum
+}
+
+fn woff2_push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v >> 8).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+fn woff2_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push((v & 0xFF).to_u8())
+}
+
+/// Converts a WOFF2 buffer into a plain sfnt buffer, or returns None for
+/// truncated/hostile input and for transformed tables.
+pub fn woff2_to_sfnt(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 48 || bytes.len() > WOFF2_MAX_SFNT_BYTES { return .None }
+    if bytes[0] != 0x77 || bytes[1] != 0x4F || bytes[2] != 0x46 || bytes[3] != 0x32 { return .None }
+    let flavor = match sfnt_read_u32(bytes, 4) { .Some(v) => v, .None => return .None }
+    if flavor == 0x74746366 { return .None }
+    let length = match sfnt_read_u32(bytes, 8) { .Some(v) => v.to_u64(), .None => return .None }
+    if length > bytes.len() { return .None }
+    let num_tables = match sfnt_read_u16(bytes, 12) { .Some(v) => v.to_u64(), .None => return .None }
+    if num_tables == 0 || num_tables > 64 { return .None }
+    let reserved = match sfnt_read_u16(bytes, 14) { .Some(v) => v, .None => return .None }
+    if reserved != 0 { return .None }
+    let total_sfnt = match sfnt_read_u32(bytes, 16) { .Some(v) => v.to_u64(), .None => return .None }
+    if total_sfnt < 12 + num_tables * 16 || total_sfnt > WOFF2_MAX_SFNT_BYTES { return .None }
+    let comp_len = match sfnt_read_u32(bytes, 20) { .Some(v) => v.to_u64(), .None => return .None }
+
+    let entries: Vec<Woff2Entry> = []
+    let pos: u64 = 48
+    let data_len: u64 = 0
+    let t: u64 = 0
+    while t < num_tables {
+        if pos >= bytes.len() { return .None }
+        let flags = bytes[pos]
+        pos += 1
+        let tag_index = (flags & 0x3F).to_u64()
+        let xver = flags >> 6
+        let tag = if tag_index == 63 {
+            let v = match sfnt_read_u32(bytes, pos) { .Some(x) => x, .None => return .None }
+            pos += 4
+            v
+        } else {
+            WOFF2_TAGS[tag_index]
+        }
+        let (orig_len, p1) = match woff2_u128(bytes, pos) { .Some(x) => x, .None => return .None }
+        pos = p1
+        // glyf/loca: version 0 is the transform, 3 is null. Others: 0 is null.
+        let is_glyf = tag == 0x676C7966 || tag == 0x6C6F6361
+        let transformed = if is_glyf { xver == 0 } else { xver != 0 }
+        if is_glyf && xver != 0 && xver != 3 { return .None }
+        if !is_glyf && transformed { return .None }
+        if orig_len > WOFF2_MAX_SFNT_BYTES { return .None }
+        let stored = orig_len
+        if transformed {
+            let (n, p2) = match woff2_u128(bytes, pos) { .Some(x) => x, .None => return .None }
+            pos = p2
+            if tag == 0x6C6F6361 && n != 0 { return .None }
+            stored = n
+        }
+        if stored > WOFF2_MAX_SFNT_BYTES { return .None }
+        if std.u64.saturating_add(data_len, stored) > WOFF2_MAX_SFNT_BYTES { return .None }
+        entries.push(Woff2Entry { tag: tag, offset: data_len, length: stored, transformed: transformed })
+        data_len += stored
+        t += 1
+    }
+    if comp_len == 0 || pos + comp_len > bytes.len() { return .None }
+    let out: Vec<u8> = []
+    let dec_ok = true
+    try {
+        let _ = brotli.decompress_into(bytes[pos..pos + comp_len], std.num.max(total_sfnt, data_len), mut out)?
+    } catch {
+        _ => { dec_ok = false }
+    }
+    if !dec_ok { return .None }
+    if out.len() != data_len { return .None }
+    if !woff2_untransform(mut entries, mut out) { return .None }
+
+    // Sort directory records by tag (sfnt requires ascending tags).
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        order.push(i)
+        i += 1
+    }
+    let a: u64 = 1
+    while a < order.len() {
+        let key = order[a]
+        let b = a
+        while b > 0 && entries[order[b - 1]].tag > entries[key].tag {
+            order[b] = order[b - 1]
+            b -= 1
+        }
+        order[b] = key
+        a += 1
+    }
+    let entry_selector: u64 = if num_tables <= 1 { 0 } else if num_tables <= 3 { 1 } else if num_tables <= 7 { 2 } else if num_tables <= 15 { 3 } else if num_tables <= 31 { 4 } else if num_tables <= 63 { 5 } else { 6 }
+    let search_range: u16 = (1u64 << entry_selector).to_u16() * 16u16
+    let range_shift: u16 = num_tables.to_u16() * 16u16 - search_range
+
+    let sfnt: Vec<u8> = []
+    woff2_push_u32(mut sfnt, flavor)
+    woff2_push_u16(mut sfnt, num_tables.to_u16())
+    woff2_push_u16(mut sfnt, search_range)
+    woff2_push_u16(mut sfnt, entry_selector.to_u16())
+    woff2_push_u16(mut sfnt, range_shift)
+    let data_start = 12 + num_tables * 16
+    // Reserve records; offsets are assigned with 4-byte alignment after.
+    let offsets: Vec<u64> = []
+    let cur: u64 = data_start
+    let k: u64 = 0
+    while k < num_tables {
+        offsets.push(cur)
+        let padded = (entries[order[k]].length + 3) / 4 * 4
+        cur += padded
+        k += 1
+    }
+    let k2: u64 = 0
+    while k2 < num_tables {
+        let e = entries[order[k2]]
+        let sum = woff2_checksum(out.view_of(), e.offset, e.length)
+        woff2_push_u32(mut sfnt, e.tag)
+        woff2_push_u32(mut sfnt, sum)
+        woff2_push_u32(mut sfnt, offsets[k2].to_u32())
+        woff2_push_u32(mut sfnt, e.length.to_u32())
+        k2 += 1
+    }
+    let k3: u64 = 0
+    while k3 < num_tables {
+        let e = entries[order[k3]]
+        let j: u64 = 0
+        while j < e.length {
+            sfnt.push(out[e.offset + j])
+            j += 1
+        }
+        let pad = (4 - (e.length % 4)) % 4
+        let q: u64 = 0
+        while q < pad { sfnt.push(0u8); q += 1 }
+        k3 += 1
+    }
+    if sfnt.len() != cur || sfnt.len() > WOFF2_MAX_SFNT_BYTES { return .None }
+    .Some(sfnt)
+}
+
+// Replaces the transformed glyf/loca payloads with reconstructed tables,
+// appended to `data`, and switches head.indexToLocFormat to long.
+fn woff2_untransform(mut entries: Vec<Woff2Entry>, mut data: Vec<u8>) -> bool {
+    let glyf: u64 = 64
+    let loca: u64 = 64
+    let head: u64 = 64
+    for i in 0..entries.len() {
+        if entries[i].tag == 0x676C7966 { glyf = i }
+        if entries[i].tag == 0x6C6F6361 { loca = i }
+        if entries[i].tag == 0x68656164 { head = i }
+    }
+    let gt = glyf < 64 && entries[glyf].transformed
+    let lt = loca < 64 && entries[loca].transformed
+    if !gt && !lt { return true }
+    if !gt || !lt || head >= 64 || entries[head].length < 54 { return false }
+    let start = entries[glyf].offset
+    let rebuilt = woff2_reconstruct_glyf(data[start..start + entries[glyf].length])
+    let (g, l, _) = match rebuilt { .Some(x) => x, .None => return false }
+    entries[glyf].offset = data.len()
+    entries[glyf].length = g.len()
+    for b in g { data.push(b) }
+    entries[loca].offset = data.len()
+    entries[loca].length = l.len()
+    for b in l { data.push(b) }
+    data[entries[head].offset + 50] = 0
+    data[entries[head].offset + 51] = 1
+    true
+}

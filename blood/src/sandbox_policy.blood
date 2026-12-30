@@ -21,6 +21,8 @@ pub const ENV_CAPABILITIES: str = "CRUOR_SANDBOX_CAPABILITIES"
 pub const ENV_READ_COUNT: str = "CRUOR_SANDBOX_READ_COUNT"
 // Environment key with the number of writable paths that follow.
 pub const ENV_WRITE_COUNT: str = "CRUOR_SANDBOX_WRITE_COUNT"
+// Environment key marking an explicit deny-all-filesystem policy ("1" only).
+pub const ENV_DENY_ALL_FILESYSTEM: str = "CRUOR_SANDBOX_DENY_ALL_FILESYSTEM"
 priv const ENV_READ_PREFIX: str = "CRUOR_SANDBOX_READ_"
 priv const ENV_WRITE_PREFIX: str = "CRUOR_SANDBOX_WRITE_"
 
@@ -36,6 +38,7 @@ pub struct SandboxPolicy {
     write_paths: Vec<str>,
     allow_network: bool,
     capabilities: SandboxCapabilities,
+    deny_all_filesystem: bool,
 }
 
 // Rust implements `Default`; Blood spells it as an inherent constructor.
@@ -52,6 +55,7 @@ pub fn SandboxPolicy.for_role(role: SandboxRole) -> SandboxPolicy {
         write_paths: [],
         allow_network,
         capabilities,
+        deny_all_filesystem: false,
     }
 }
 
@@ -79,6 +83,7 @@ pub fn SandboxPolicy.read_only(p: SandboxPolicy, path: str) -> SandboxPolicy {
         write_paths: p.write_paths.clone(),
         allow_network: p.allow_network,
         capabilities: p.capabilities,
+        deny_all_filesystem: false,
     }
 }
 
@@ -94,6 +99,7 @@ pub fn SandboxPolicy.read_write(p: SandboxPolicy, path: str) -> SandboxPolicy {
         write_paths,
         allow_network: p.allow_network,
         capabilities: p.capabilities,
+        deny_all_filesystem: false,
     }
 }
 
@@ -105,7 +111,26 @@ pub fn SandboxPolicy.allow_network(p: SandboxPolicy, allow: bool) -> SandboxPoli
         write_paths: p.write_paths.clone(),
         allow_network: allow,
         capabilities: p.capabilities,
+        deny_all_filesystem: p.deny_all_filesystem,
     }
+}
+
+// Marks an explicit deny-all-filesystem policy: it installs a Landlock domain
+// with zero path rules instead of being rejected as an accidentally empty one.
+pub fn SandboxPolicy.deny_all_filesystem(p: SandboxPolicy) -> SandboxPolicy {
+    SandboxPolicy {
+        role: p.role,
+        read_paths: [],
+        write_paths: [],
+        allow_network: p.allow_network,
+        capabilities: p.capabilities,
+        deny_all_filesystem: true,
+    }
+}
+
+// Whether this policy explicitly denies every filesystem path.
+pub fn SandboxPolicy.denies_all_filesystem(p: SandboxPolicy) -> bool {
+    p.deny_all_filesystem
 }
 
 // Adds one extra capability to the role defaults.
@@ -119,6 +144,7 @@ pub fn SandboxPolicy.with_capability(
         write_paths: p.write_paths.clone(),
         allow_network: p.allow_network,
         capabilities: SandboxCapabilities.union(p.capabilities, capability),
+        deny_all_filesystem: p.deny_all_filesystem,
     }
 }
 
@@ -140,10 +166,11 @@ pub fn SandboxPolicy.capabilities(p: SandboxPolicy) -> SandboxCapabilities { p.c
 
 // Environment entries that carry this exact policy to the helper.
 pub fn SandboxPolicy.launch_env(p: SandboxPolicy) -> Vec<(str, str)> {
-    let env: Vec<(str, str)> = Vec.with_capacity(5 + p.read_paths.len() + p.write_paths.len())
+    let env: Vec<(str, str)> = Vec.with_capacity(6 + p.read_paths.len() + p.write_paths.len())
     env.push((ENV_ROLE, p.role.as_str()))
     env.push((ENV_ALLOW_NETWORK, if p.allow_network { "1" } else { "0" }))
     env.push((ENV_CAPABILITIES, p.capabilities.encode()))
+    env.push((ENV_DENY_ALL_FILESYSTEM, if p.deny_all_filesystem { "1" } else { "0" }))
     let read_count = p.read_paths.len()
     env.push((ENV_READ_COUNT, "$read_count"))
     for index in 0..read_count {
@@ -186,7 +213,23 @@ pub fn SandboxPolicy.from_launch_env(
     }
     let read_paths = indexed_paths(env, ENV_READ_COUNT, ENV_READ_PREFIX)?
     let write_paths = indexed_paths(env, ENV_WRITE_COUNT, ENV_WRITE_PREFIX)?
-    .Ok(SandboxPolicy { role, read_paths, write_paths, allow_network, capabilities })
+    let deny_all_filesystem = match lookup(env, ENV_DENY_ALL_FILESYSTEM)? {
+        .Some(value) => value == "1",
+        .None => false,
+    }
+    if deny_all_filesystem && (read_paths.len() > 0u64 || write_paths.len() > 0u64) {
+        return .Err(SandboxError.new(
+            "deny-all filesystem policy must not carry paths",
+        ))
+    }
+    .Ok(SandboxPolicy {
+        role,
+        read_paths,
+        write_paths,
+        allow_network,
+        capabilities,
+        deny_all_filesystem,
+    })
 }
 
 // Reads the policy from this process's environment, as the helper does early

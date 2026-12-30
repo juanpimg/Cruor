@@ -112,7 +112,7 @@ class CliTests(unittest.TestCase):
                 "--baseline",
                 str(root / "tests/fixtures/visual-parity/baseline.json"),
                 "--manifest",
-                str(root / "docs/status/real_sites.toml"),
+                str(root / "tests/fixtures/real-sites/real_sites.toml"),
             ],
             capture_output=True,
             text=True,

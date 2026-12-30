@@ -1,0 +1,399 @@
+namespace js
+
+// ES module parser metadata and loader records.
+
+pub struct ImportDecl {
+    pub spec: str,
+    pub default_local: str,
+    pub namespace_local: str,
+    pub named: Vec<(str, str)>,
+}
+
+pub struct ExportDecl {
+    pub local: str,
+    pub exported: str,
+}
+
+pub struct ReexportDecl {
+    pub spec: str,
+    pub imported: str,
+    pub exported: str,
+}
+
+pub struct ModuleAst {
+    pub stmts: Vec<Stmt>,
+    pub imports: Vec<ImportDecl>,
+    pub exports: Vec<ExportDecl>,
+    pub reexports: Vec<ReexportDecl>,
+    pub stars: Vec<str>,
+}
+
+pub struct ModuleEntry {
+    pub key: str,
+    pub base_key: str,
+    pub frame: u64,
+    // 0 instantiated/linking, 1 evaluating, 2 evaluated (or errored).
+    pub status: u64,
+    pub stmts: Vec<Stmt>,
+    // (exported name, local binding or reexported name, reexport key or "")
+    pub export_map: Vec<(str, str, str)>,
+    pub stars: Vec<str>,
+    pub deps: Vec<str>,
+    pub namespace_obj: Option<u64>,
+    pub eval_promise: u64,
+}
+
+// --- module cache helpers ---------------------------------------------------
+
+fn Interp.module_find(ix: Interp, key: str) -> Option<u64> {
+    for i in 0..ix.module_cache.len() {
+        if ix.module_cache[i].key == key { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn module_frame_binding(ix: Interp, frame: u64, name: str) -> Option<u64> {
+    if frame < ix.frames.len() {
+        for i in 0..ix.frames[frame].vars.len() {
+            if ix.frames[frame].vars[i].name == name {
+                return Option.Some(i)
+            }
+        }
+    }
+    Option.None
+}
+
+fn Interp.module_bind_alias(mut ix: Interp, frame: u64, local: str, target_frame: Option<u64>, target_name: str) {
+    let b = match target_frame {
+        .Some(tf) => Binding {
+            name: local.clone(),
+            value: Value.Undefined,
+            is_const: true,
+            alias_frame: Option.Some(tf),
+            alias_name: target_name.clone(),
+        },
+        .None => Binding {
+            name: local.clone(),
+            value: Value.Undefined,
+            is_const: true,
+        },
+    }
+    ix.frames[frame].vars.push(b)
+}
+
+fn Interp.module_namespace_obj(mut ix: Interp, key: str) -> Option<u64> {
+    let idx = match ix.module_find(key) {
+        .Some(i) => i,
+        .None => return Option.None,
+    }
+    match ix.module_cache[idx].namespace_obj {
+        .Some(h) => Option.Some(h),
+        .None => {
+            let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+            ix.module_cache[idx].namespace_obj = Option.Some(h)
+            Option.Some(h)
+        },
+    }
+}
+
+fn Interp.module_resolve_export(ix: Interp, key: str, name: str, depth: u64) -> Option<(u64, str)> {
+    if depth >= 64 { return Option.None }
+    let idx = match ix.module_find(key) {
+        .Some(i) => i,
+        .None => return Option.None,
+    }
+    let entry = ix.module_cache[idx].clone()
+    for triple in entry.export_map.clone() {
+        if triple.0 == name {
+            if triple.2 == "" {
+                return Option.Some((entry.frame, triple.1.clone()))
+            }
+            if triple.1 == "*" {
+                return Option.None
+            }
+            return ix.module_resolve_export(triple.2, triple.1, depth + 1)
+        }
+    }
+    for star in entry.stars.clone() {
+        match ix.module_resolve_export(star.clone(), name.clone(), depth + 1) {
+            .Some(found) => return Option.Some(found),
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+fn Interp.module_export_names(ix: Interp, key: str, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if depth >= 64 { return out }
+    let idx = match ix.module_find(key) {
+        .Some(i) => i,
+        .None => return out,
+    }
+    let entry = ix.module_cache[idx].clone()
+    for triple in entry.export_map.clone() {
+        let seen = false
+        for old in out.clone() { if old == triple.0 { seen = true } }
+        if !seen { out.push(triple.0.clone()) }
+    }
+    for star in entry.stars.clone() {
+        for n in ix.module_export_names(star, depth + 1) {
+            let seen = false
+            for old in out.clone() { if old == n { seen = true } }
+            if !seen { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+fn Interp.module_refresh_namespaces(mut ix: Interp) {
+    let count = ix.module_cache.len()
+    let i: u64 = 0
+    while i < count {
+        let entry = ix.module_cache[i].clone()
+        match entry.namespace_obj {
+            .Some(h) => {
+                let names = ix.module_export_names(entry.key.clone(), 0)
+                ix.heap[h].props = []
+                for name in names {
+                    match ix.module_resolve_export(entry.key.clone(), name.clone(), 0) {
+                        .Some(pair) => {
+                            let val = match module_frame_binding(ix, pair.0, pair.1.clone()) {
+                                .Some(bi) => ix.binding_value(pair.0, bi),
+                                .None => Value.Undefined,
+                            }
+                            ix.push_prop(h, name.clone(), val)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        i += 1
+    }
+}
+
+fn Interp.module_instantiate(mut ix: Interp, key: str, source: str, base_key: str) -> () fails { JsError } {
+    if ix.module_find(key.clone()) is .Some(_) { return }
+    let tokens = tokenize(source)
+    let (ast, perr) = parse_module_checked(tokens)
+    match perr {
+        .Some(msg) => {
+            let err = ix.make_error("SyntaxError", msg)
+            fail JsError.Thrown { value: err }
+        },
+        .None => {},
+    }
+    let caller = ix.current
+    let frame = ix.push_frame(0, true)
+    ix.current = frame
+    ix.define("this", Value.Undefined)
+    ix.hoist(ast.stmts.clone())
+    ix.hoist_lexical_tdz(ast.stmts.clone())
+    ix.current = caller
+
+    let initial_exports: Vec<(str, str, str)> = []
+    for e in ast.exports.clone() {
+        initial_exports.push((e.exported.clone(), e.local.clone(), "".clone()))
+    }
+    let idx = ix.module_cache.len()
+    ix.module_cache.push(ModuleEntry {
+        key: key.clone(),
+        base_key: base_key.clone(),
+        frame,
+        status: 0,
+        stmts: ast.stmts.clone(),
+        export_map: initial_exports.clone(),
+        stars: [],
+        deps: [],
+        namespace_obj: Option.None,
+        eval_promise: 0,
+    })
+
+    let deps: Vec<str> = []
+    // Imports: instantiate dependencies first, then bind aliases.
+    for imp in ast.imports.clone() {
+        let mapped = ix.import_map_resolve(imp.spec.clone(), base_key.clone())
+        let resolved = match mapped {
+            .Some(url) => url,
+            .None => module_resolve_spec(base_key.clone(), imp.spec.clone()),
+        }
+        let target_key = resolved.clone()
+        let found = module_find_source(ix.module_sources.clone(), resolved.clone(), imp.spec.clone())
+        match found {
+            .Some(pair) => {
+                target_key = pair.0.clone()
+                ix.module_instantiate(pair.0.clone(), pair.1.clone(), pair.0.clone())?
+            },
+            .None => {
+                let err = ix.make_error("TypeError", "Failed to resolve module '${imp.spec}'")
+                fail JsError.Thrown { value: err }
+            },
+        }
+        deps.push(target_key.clone())
+        if imp.default_local != "" {
+            let target = ix.module_resolve_export(target_key.clone(), "default".clone(), 0)
+            match target {
+                .Some(pair) => ix.module_bind_alias(frame, imp.default_local.clone(), Option.Some(pair.0), pair.1),
+                .None => ix.module_bind_alias(frame, imp.default_local.clone(), Option.None, ""),
+            }
+        }
+        if imp.namespace_local != "" {
+            match ix.module_namespace_obj(target_key.clone()) {
+                .Some(ns) => ix.frames[frame].vars.push(Binding {
+                    name: imp.namespace_local.clone(),
+                    value: Value.Obj(ns),
+                    is_const: true,
+                }),
+                .None => ix.module_bind_alias(frame, imp.namespace_local.clone(), Option.None, ""),
+            }
+        }
+        for pair in imp.named.clone() {
+            let target = ix.module_resolve_export(target_key.clone(), pair.0.clone(), 0)
+            match target {
+                .Some(found) => ix.module_bind_alias(frame, pair.1.clone(), Option.Some(found.0), found.1),
+                .None => ix.module_bind_alias(frame, pair.1.clone(), Option.None, ""),
+            }
+        }
+    }
+    // Re-exports and star exports.
+    let export_map = initial_exports
+    let stars: Vec<str> = []
+    for re in ast.reexports.clone() {
+        let resolved = module_resolve_spec(base_key.clone(), re.spec.clone())
+        let target_key = resolved.clone()
+        let found = module_find_source(ix.module_sources.clone(), resolved.clone(), re.spec.clone())
+        match found {
+            .Some(pair) => {
+                target_key = pair.0.clone()
+                ix.module_instantiate(pair.0.clone(), pair.1.clone(), pair.0.clone())?
+            },
+            .None => {
+                let err = ix.make_error("TypeError", "Failed to resolve module '${re.spec}'")
+                fail JsError.Thrown { value: err }
+            },
+        }
+        deps.push(target_key.clone())
+        if re.imported == "*" {
+            let local_name = "\u{0}ns:${re.exported}".clone()
+            match ix.module_namespace_obj(target_key.clone()) {
+                .Some(ns) => {
+                    ix.frames[frame].vars.push(Binding { name: local_name.clone(), value: Value.Obj(ns), is_const: true })
+                    export_map.push((re.exported.clone(), local_name, "".clone()))
+                },
+                .None => {},
+            }
+        } else {
+            export_map.push((re.exported.clone(), re.imported.clone(), target_key.clone()))
+        }
+    }
+    for spec in ast.stars.clone() {
+        let resolved = module_resolve_spec(base_key.clone(), spec.clone())
+        let target_key = resolved.clone()
+        let found = module_find_source(ix.module_sources.clone(), resolved.clone(), spec.clone())
+        match found {
+            .Some(pair) => {
+                target_key = pair.0.clone()
+                ix.module_instantiate(pair.0.clone(), pair.1.clone(), pair.0.clone())?
+            },
+            .None => {
+                let err = ix.make_error("TypeError", "Failed to resolve module '${spec}'")
+                fail JsError.Thrown { value: err }
+            },
+        }
+        deps.push(target_key.clone())
+        stars.push(target_key)
+    }
+    ix.module_cache[idx].export_map = export_map
+    ix.module_cache[idx].stars = stars
+    ix.module_cache[idx].deps = deps
+    ix.module_refresh_namespaces()
+}
+
+fn Interp.module_evaluate(mut ix: Interp, key: str) -> Option<Value> {
+    let idx = match ix.module_find(key.clone()) {
+        .Some(i) => i,
+        .None => return Option.None,
+    }
+    let status = ix.module_cache[idx].status
+    if status == 2 || status == 1 { return Option.None }
+    let entry = ix.module_cache[idx].clone()
+    let result = ix.alloc_promise()
+    ix.module_cache[idx].status = 1
+    ix.module_cache[idx].eval_promise = result
+    ix.module_eval_stack.push(key.clone())
+    let wait_deps: Vec<str> = []
+    for dep in entry.deps.clone() {
+        let ancestor = false
+        for k in ix.module_eval_stack.clone() {
+            if k == dep { ancestor = true }
+        }
+        if !ancestor { wait_deps.push(dep.clone()) }
+    }
+    for dep in wait_deps.clone() {
+        match ix.module_find(dep.clone()) {
+            .Some(di) => {
+                if ix.module_cache[di].status == 0 {
+                    match ix.module_evaluate(dep) {
+                        .Some(err) => {
+                            let _ = ix.module_eval_stack.pop() ?? "".clone()
+                            ix.module_cache[idx].status = 2
+                            ix.module_refresh_namespaces()
+                            ix.promise_settle(result, PROMISE_REJECTED, err.clone())
+                            return Option.Some(err)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let _ = ix.module_eval_stack.pop() ?? "".clone()
+    let task = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    ix.heap[task].async_task = true
+    ix.heap[task].async_result = result
+    ix.heap[task].async_module_key = key.clone()
+    ix.heap[task].cont_frame = Option.Some(entry.frame)
+    ix.heap[task].cont = []
+    ix.heap[task].cont.push(new_cont(AsyncContKind.Block(entry.stmts.clone(), false)))
+    ix.heap[task].cont.push(new_cont(AsyncContKind.ModuleWait(wait_deps)))
+    ix.push_root(Value.Obj(task))
+    let outcome = ix.async_engine_run(task, 0, false, signal_normal(Value.Undefined))
+    ix.pop_roots(1)
+    match outcome {
+        .Done(sig) => {
+            ix.heap[task].cont = []
+            ix.heap[task].cont_frame = Option.None
+            ix.module_cache[idx].status = 2
+            ix.module_refresh_namespaces()
+            match sig.kind {
+                .Throw => {
+                    ix.promise_settle(result, PROMISE_REJECTED, sig.value.clone())
+                    return Option.Some(sig.value)
+                },
+                .Return => ix.promise_resolve(result, sig.value.clone()),
+                _ => ix.promise_resolve(result, Value.Undefined),
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+/// Load, link and evaluate one module script in the live interpreter.
+/// `key` identifies the module; `base_key` is used to resolve its imports.
+pub fn Interp.run_module_source(mut ix: Interp, source: str, key: str, base_key: str) -> Option<Value> {
+    let loaded: Result<(), Value> = try {
+        ix.module_instantiate(key.clone(), source, base_key)?
+        Result.Ok(())
+    } catch {
+        JsError.Thrown { value } => Result.Err(value),
+    }
+    match loaded {
+        .Err(e) => return Option.Some(e),
+        .Ok(_) => {},
+    }
+    ix.module_evaluate(key)
+}

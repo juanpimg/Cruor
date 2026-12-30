@@ -1,0 +1,276 @@
+namespace cruor
+
+// Parent-side validation and policy enforcement for resource requests coming
+// from the (hostile) isolated child.
+
+pub fn iso_text_field_ok(s: str, max: u64) -> bool {
+    if s.len() == 0u64 || s.len() > max { return false }
+    for b in std.bytes.of_str(s.clone()) {
+        if b == 0u8 || b == 10u8 || b == 13u8 { return false }
+    }
+    true
+}
+
+pub fn iso_local_path_ok(path: str) -> bool {
+    if path.len() == 0u64 || path.len() > ISO_MAX_REPLY_PATH { return false }
+    if path.contains("\0") { return false }
+    true
+}
+
+pub fn iso_mem_unalias(path: str) -> str {
+    let rest = path.clone()
+    let prefix = ""
+    while rest.starts_with("_up/") {
+        prefix.push("../")
+        rest = rest[4..rest.len()].clone()
+    }
+    if prefix.len() == 0u64 { return path.clone() }
+    "${prefix}${rest}".clone()
+}
+
+pub fn iso_kind_valid(kind: u32) -> bool {
+    kind <= ISO_KIND_FETCH
+}
+
+pub fn iso_request_count_ok(count: u64) -> bool {
+    count <= ISO_MAX_REQUESTS
+}
+
+pub fn iso_request_bytes_ok(used: u64, add: u64) -> bool {
+    used <= ISO_MAX_TOTAL_BYTES && add <= ISO_MAX_TOTAL_BYTES - used
+}
+
+/// A context is valid only if the parent knows it: the document itself or a
+/// stylesheet it served to this child.
+pub fn iso_context_known(contexts: Vec<str>, context: str, page_url: str, base_dir: str) -> bool {
+    if context.len() == 0u64 || context == page_url || context == base_dir { return true }
+    for known in contexts {
+        if known == context { return true }
+    }
+    false
+}
+
+pub fn iso_path_confined(base_dir: str, path: str) -> bool {
+    if !iso_local_path_ok(path.clone()) { return false }
+    if normalize_path(path.clone()) != path { return false }
+    if base_dir.len() == 0u64 || base_dir == "." {
+        return path != ".." && !path.starts_with("../") && !path.starts_with("/")
+    }
+    path_within(base_dir, path)
+}
+
+pub fn iso_max_resource_bytes(kind: u32) -> u64 {
+    if kind == ISO_KIND_SCRIPT { ISO_MAX_RESOURCE_BYTES }
+    else if kind == ISO_KIND_CSS || kind == ISO_KIND_IMPORT { 2u64 * 1024u64 * 1024u64 }
+    else { ISO_MAX_RESOURCE_BYTES }
+}
+
+/// Transfer deadline for one resource, never past the load's own deadline.
+pub fn iso_fetch_deadline(kind: u32, left_ms: i64) -> u64 {
+    let most = if kind == ISO_KIND_SCRIPT { REMOTE_SCRIPT_TIMEOUT_MS } else { REMOTE_TIMEOUT_MS }
+    if left_ms <= 0i64 { return 1u64 }
+    if left_ms.to_u64() < most { left_ms.to_u64() } else { most }
+}
+
+pub fn iso_send_resource(
+    h: WorkerHandle,
+    req_id: u64,
+    kind: u32,
+    status: u32,
+    url: str,
+    local_path: str,
+    bytes: Vec<u8>,
+) -> bool needs { WorkerProcess, std.sys.Clock } {
+    iso_send_bounded(h, req_id, WorkerIn.Resource {
+        req_id,
+        kind,
+        status,
+        url: url.clone(),
+        local_path: local_path.clone(),
+        bytes: bytes.clone(),
+    }, ISO_TOTAL_TIMEOUT_MS)
+}
+
+pub fn iso_handle_request(
+    mut session: IsolationSession,
+    req_id: u64,
+    kind: u32,
+    context: str,
+    reference: str,
+    page_url: str,
+    base_dir: str,
+    now_secs: u64,
+    left_ms: i64 = ISO_TOTAL_TIMEOUT_MS,
+) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let h = session.handle
+    session.req_count += 1u64
+    if req_id == 0u64 || !iso_kind_valid(kind) || !iso_text_field_ok(reference.clone(), ISO_MAX_REQUEST_URL)
+        || context.len() > ISO_MAX_CONTEXT_BYTES {
+        return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
+    }
+    // Global fetch deadline: later requests are refused so the child still
+    // renders what it has before the exchange times out.
+    if !iso_request_count_ok(session.req_count)
+        || (session.fetch_deadline_ns > 0u64 && std.sys.Clock.now() > session.fetch_deadline_ns) {
+        return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
+    }
+    if kind != ISO_KIND_FONT && kind != ISO_KIND_FETCH
+        && !iso_context_known(session.contexts.clone(), context.clone(), page_url.clone(), base_dir.clone()) {
+        return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
+    }
+    let maxb = iso_max_resource_bytes(kind)
+    let status = 1u32
+    let resp_url = "".clone()
+    let local_path = "".clone()
+    let bytes: Vec<u8> = []
+    let csp = csp_from_header_and_dom(session.csp_header.clone(), parse(""))
+    if kind == ISO_KIND_FONT {
+        let slot = std.num.parse_u64(reference.clone()) ?? 999u64
+        if slot < ISO_FONT_SLOTS {
+            let paths = if slot == 12u64 {
+                font_system_fallback_paths()
+            } else {
+                let face = slot / 4u64
+                let v = slot % 4u64
+                font_system_variant_paths(face, v == 1u64 || v == 3u64, v == 2u64 || v == 3u64)
+            }
+            for path in paths {
+                let ok_size = match (try std.sys.Fs.stat(path.clone())) {
+                    .Ok(st) => st.len > 0u64 && st.len <= maxb,
+                    .Err(_) => false,
+                }
+                if ok_size {
+                    let body: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { _ => [] }
+                    if body.len() > 0u64 && body.len() <= maxb {
+                        local_path = path.clone()
+                        resp_url = reference.clone()
+                        status = 0u32
+                        bytes = body
+                        break
+                    }
+                }
+            }
+        }
+    } else if kind == ISO_KIND_FETCH {
+        if context.len() > 0u64 && context.len() <= 65_536u64 {
+            let meta = match json_parse(context.clone()) {
+                .Some(v) => v,
+                .None => JsonVal.Null,
+            }
+            let method = match json_get(meta.clone(), "method") { .Some(JsonVal.Str(v)) => v.clone(), _ => "GET".clone() }
+            let body_s = match json_get(meta.clone(), "body") { .Some(JsonVal.Str(v)) => v.clone(), _ => "".clone() }
+            let creds = match json_get(meta.clone(), "credentials") { .Some(JsonVal.Str(v)) => v.clone(), _ => "same-origin".clone() }
+            let hdrs: Vec<(str, str)> = []
+            match json_get(meta.clone(), "headers") {
+                .Some(JsonVal.Arr(items)) => {
+                    if items.len() <= 64u64 {
+                        for it in items {
+                            match it {
+                                .Arr(pair) => {
+                                    if pair.len() == 2u64 {
+                                        match pair[0].clone() {
+                                            .Str(k) => match pair[1].clone() {
+                                                .Str(v) => hdrs.push((k.clone(), v.clone())),
+                                                _ => {},
+                                            },
+                                            _ => {},
+                                        }
+                                    }
+                                }
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+                _ => {},
+            }
+            let target = iso_resolve_fetch_url(session.doc_base_url.clone(), reference.clone())
+            if is_navigable_url(target.clone()) && body_s.len() <= 65_536u64 && hdrs.len() <= 64u64 {
+                let body_bytes = std.bytes.of_str(body_s.clone())
+                let (res, next_jar) = iso_parent_fetch(
+                    session.page_url.clone(), session.jar.clone(), now_secs, session.allow_private,
+                    session.allowed_origins.clone(), target, method, hdrs, body_bytes, creds, csp.clone(),
+                )
+                session.jar = next_jar
+                if !iso_request_bytes_ok(session.req_bytes, res.body.len()) {
+                    return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
+                }
+                session.req_bytes += res.body.len()
+                let ok_s = if res.ok { "true" } else { "false" }
+                let meta_out = "{\"ok\":${ok_s},\"status\":${res.status},\"status_text\":${iso_json_quote(res.status_text.clone())},\"url\":${iso_json_quote(res.url.clone())},\"headers\":${iso_json_quote(res.headers_json.clone())},\"error\":${iso_json_quote(res.error.clone())}}"
+                return iso_send_resource(h, req_id, kind, 0u32, meta_out, "".clone(), res.body)
+            }
+        }
+        return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
+    } else if is_navigable_url(page_url.clone()) {
+        let ctx = if context.len() > 0u64 && context != page_url { context.clone() } else if session.doc_base_url.len() > 0u64 { session.doc_base_url.clone() } else { page_url.clone() }
+        match resolve_nav_strict(ctx, reference.clone()) {
+            .Some(resolved) => {
+                if is_navigable_url(resolved.clone()) && !blocklist_matches(session.blocked_hosts.clone(), resolved.clone())
+                    && agent_origin_allowed(agent_host_from_url(resolved.clone()), session.allowed_origins.clone())
+                    && iso_request_declared(kind, session.resource_meta.clone(), resolved.clone()) {
+                    let (integrity, nonce) = iso_lookup_meta(session.resource_meta.clone(), resolved.clone())
+                    if iso_resource_allowed(kind, resolved.clone(), page_url.clone(), csp.clone(), nonce, session.allow_private) {
+                        let lp = if kind == ISO_KIND_IMPORT {
+                            resolve_ref_in(base_dir.clone(), base_dir.clone(), reference.clone())
+                        } else {
+                            nav_subres_cache_path(base_dir.clone(), reference.clone())
+                        }
+                        if iso_local_path_ok(lp.clone()) {
+                            let cookie = iso_resource_cookie_header(session.jar.clone(), resolved.clone(), page_url.clone(), now_secs)
+                            let directive = iso_kind_directive(kind)
+                            let module = kind == ISO_KIND_SCRIPT && iso_is_module_url(session.resource_meta.clone(), resolved.clone())
+                            let cors = if module { origin_from_url(page_url.clone()) } else { "".clone() }
+                            let body = fetch_remote_bytes_with_jar_csp(
+                                resolved.clone(), maxb, cookie, session.jar.clone(), now_secs, session.allow_private,
+                                csp.clone(), page_url.clone(), directive, cors, iso_fetch_deadline(kind, left_ms),
+                            )
+                            if body.len() > 0u64 && body.len() <= maxb && iso_sri_allows(integrity, body.clone()) {
+                                if kind == ISO_KIND_SCRIPT { iso_declare_imports(mut session.resource_meta, resolved.clone(), body.clone()) }
+                                local_path = lp
+                                resp_url = resolved
+                                status = 0u32
+                                bytes = body
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {},
+        }
+    } else {
+        let ctx = iso_mem_unalias(if context.len() > 0u64 { context.clone() } else { base_dir.clone() })
+        let ctx_dir = dir_name(ctx.clone())
+        let path = if kind == ISO_KIND_IMPORT {
+            resolve_ref_in(base_dir.clone(), ctx_dir.clone(), reference.clone())
+        } else if ctx_dir == base_dir {
+            resolve_ref(base_dir.clone(), reference.clone())
+        } else {
+            resolve_ref_in(base_dir.clone(), ctx_dir.clone(), reference.clone())
+        }
+        let (integrity, nonce) = iso_lookup_meta(session.resource_meta.clone(), reference.clone())
+        if iso_path_confined(base_dir.clone(), path.clone())
+            && iso_request_declared(kind, session.resource_meta.clone(), reference.clone())
+            && iso_csp_allows_resource(kind, reference.clone(), page_url.clone(), csp.clone(), nonce) {
+            let body = iso_local_read(base_dir.clone(), path.clone(), maxb)
+            if body.len() > 0u64 && body.len() <= maxb && iso_sri_allows(integrity, body.clone()) {
+                local_path = path.clone()
+                resp_url = reference.clone()
+                status = 0u32
+                bytes = body
+            }
+        }
+    }
+    if status == 0u32 {
+        if !iso_request_bytes_ok(session.req_bytes, bytes.len()) {
+            return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
+        }
+        session.req_bytes += bytes.len()
+        if kind == ISO_KIND_CSS || kind == ISO_KIND_IMPORT {
+            // The child resolves nested references against the response URL
+            // (web documents) or its in-memory copy (local documents).
+            session.contexts.push(if is_navigable_url(page_url.clone()) { resp_url.clone() } else { iso_mem_alias(local_path.clone()) })
+        }
+    }
+    iso_send_resource(h, req_id, kind, status, resp_url, local_path, bytes)
+}

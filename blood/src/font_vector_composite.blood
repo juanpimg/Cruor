@@ -1,0 +1,105 @@
+namespace cruor
+
+// Composite glyph resolution (OpenType glyf spec: composite glyphs reference
+// component glyphs with an affine transform). Bounds-checked, depth-limited,
+// and hostile-input safe: cycles and runaway component counts yield None.
+
+pub const COMPOSITE_MAX_DEPTH: u64 = 8
+pub const COMPOSITE_MAX_COMPONENTS: u64 = 64
+pub const COMPOSITE_MAX_POINTS: u64 = 65535
+
+fn composite_merge(outline: GlyphOutline, child: GlyphOutline, comp: GlyphComponent) -> GlyphOutline {
+    let mut_out = outline.clone()
+    if mut_out.points.len() + child.points.len() > COMPOSITE_MAX_POINTS { return mut_out }
+    let base_index = mut_out.points.len().to_u16()
+    let ox = comp.dx.to_f64()
+    let oy = comp.dy.to_f64()
+    let xx = comp.xx.to_f64()
+    let xy = comp.xy.to_f64()
+    let yx = comp.yx.to_f64()
+    let yy = comp.yy.to_f64()
+    for p in child.points.clone() {
+        let px = p.x.to_f64()
+        let py = p.y.to_f64()
+        let tx = xx * px + xy * py + ox
+        let ty = yx * px + yy * py + oy
+        let nx = if tx > 32767.0 { 32767 } else if tx < -32768.0 { -32768 } else { tx.round().to_i16() }
+        let ny = if ty > 32767.0 { 32767 } else if ty < -32768.0 { -32768 } else { ty.round().to_i16() }
+        mut_out.points.push(GlyphPoint { x: nx, y: ny, on_curve: p.on_curve })
+    }
+    for e in child.contour_ends.clone() {
+        mut_out.contour_ends.push(base_index + e)
+    }
+    if mut_out.contour_ends.len() > 0 {
+        // Recompute the bbox from the merged points.
+        let first = true
+        let xmin: i16 = 0
+        let ymin: i16 = 0
+        let xmax: i16 = 0
+        let ymax: i16 = 0
+        for p in mut_out.points.clone() {
+            if first {
+                xmin = p.x; xmax = p.x; ymin = p.y; ymax = p.y
+                first = false
+            } else {
+                if p.x < xmin { xmin = p.x }
+                if p.x > xmax { xmax = p.x }
+                if p.y < ymin { ymin = p.y }
+                if p.y > ymax { ymax = p.y }
+            }
+        }
+        mut_out.x_min = xmin
+        mut_out.y_min = ymin
+        mut_out.x_max = xmax
+        mut_out.y_max = ymax
+    }
+    mut_out
+}
+
+fn composite_resolve_rec(bytes: [u8], tables: SfntTables, loca: SfntLoca, num_glyphs: u64, glyph_id: u64, depth: u64) -> Option<GlyphOutline> {
+    if depth > COMPOSITE_MAX_DEPTH { return .None }
+    if glyph_id >= num_glyphs || glyph_id > 65535 { return .None }
+    let ol = match sfnt_parse_glyph_outline_loca(bytes, tables, loca, glyph_id.to_u16()) {
+        .Some(o) => o,
+        .None => return .None,
+    }
+    if !ol.is_composite { return .Some(ol) }
+    if ol.components.len() > COMPOSITE_MAX_COMPONENTS { return .None }
+    let merged = GlyphOutline {
+        num_contours: 0,
+        x_min: ol.x_min,
+        y_min: ol.y_min,
+        x_max: ol.x_max,
+        y_max: ol.y_max,
+        points: [],
+        contour_ends: [],
+        components: [],
+        is_composite: false,
+    }
+    let acc = merged
+    let count: u64 = 0
+    for comp in ol.components {
+        if count >= COMPOSITE_MAX_COMPONENTS { return .None }
+        count += 1
+        if comp.glyph_id.to_u64() >= num_glyphs { continue }
+        // Point-matching args (ARGS_ARE_XY_VALUES clear) are not supported:
+        // skip translation, keep the component shape so text still has ink.
+        let child = match composite_resolve_rec(bytes, tables, loca, num_glyphs, comp.glyph_id.to_u64(), depth + 1) {
+            .Some(o) => o,
+            .None => continue,
+        }
+        if child.is_composite || child.points.len() == 0 { continue }
+        acc = composite_merge(acc, child, comp)
+    }
+    acc.is_composite = false
+    if acc.contour_ends.len() > 0 { acc.num_contours = acc.contour_ends.len().to_i16() }
+    .Some(acc)
+}
+
+/// Resolves a glyph outline, flattening composite glyphs into simple contours.
+pub fn vector_glyph_outline_resolved(bytes: [u8], tables: SfntTables, loca: SfntLoca, num_glyphs: u64, glyph_id: u64) -> Option<GlyphOutline> {
+    if tables.cff.length > 0 {
+        return cff_glyph_outline(bytes, tables, glyph_id)
+    }
+    composite_resolve_rec(bytes, tables, loca, num_glyphs, glyph_id, 0)
+}

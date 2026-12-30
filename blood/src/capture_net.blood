@@ -1,0 +1,75 @@
+namespace cruor
+
+// Recording `http.Client` wrapper for `--capture`: every request that reaches
+// the transport is logged with its status, failure reason and duration.
+// Policy blocks happen before the transport and are listed by capture_skipped.
+//
+// shortcut: body read failures after the response head are not recorded and
+// batch items share the batch duration, subir when the report needs bytes.
+
+@derive(Copy, Eq)
+pub enum NetOutcome { Sent, Failed }
+
+pub struct NetRecord {
+    pub url: str,
+    pub outcome: NetOutcome,
+    pub status: u64,
+    pub failure: str,
+    pub ms: u64,
+}
+
+/// Record for a response head; HTTP >= 400 is a failure (RFC 9110 §15).
+pub fn capture_response_record(url: str, status: u64, ms: u64) -> NetRecord {
+    if status >= 400 {
+        NetRecord { url: url.clone(), outcome: .Failed, status, failure: "http ${status}".clone(), ms }
+    } else {
+        NetRecord { url: url.clone(), outcome: .Sent, status, failure: "".clone(), ms }
+    }
+}
+
+pub fn capture_error_record(url: str, failure: str, ms: u64) -> NetRecord {
+    NetRecord { url: url.clone(), outcome: .Failed, status: 0, failure: failure.clone(), ms }
+}
+
+fn capture_note(log: std.sync.Mutex<Vec<NetRecord>>, move r: NetRecord) {
+    std.sync.Mutex.with<Vec<NetRecord>, ()>(log, |mut rows: Vec<NetRecord>| {
+        rows.push(r.clone())
+    })
+}
+
+fn capture_elapsed_ms(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_sub(std.sys.Clock.now(), start_ns) / 1_000_000
+}
+
+pub layer CaptureNet(log: std.sync.Mutex<Vec<NetRecord>>): http.Client needs { http.Client, std.sys.Clock } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let start = std.sys.Clock.now()
+        let res: Result<http.OpenedResponse, http.ClientError> = try http.Client.open(req)
+        match move res {
+            .Ok(r) => {
+                capture_note(log, capture_response_record(req.url.clone(), r.status.to_u64(), capture_elapsed_ms(start)))
+                move r
+            }
+            .Err(e) => {
+                capture_note(log, capture_error_record(req.url.clone(), nav_client_error_text(e.clone()), capture_elapsed_ms(start)))
+                fail move e
+            }
+        }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let start = std.sys.Clock.now()
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs, max_in_flight)
+        let ms = capture_elapsed_ms(start)
+        for i in 0..out.len() {
+            if i >= reqs.len() { break }
+            match out[i].clone() {
+                .Ok(r) => capture_note(log, capture_response_record(reqs[i].url.clone(), r.status.to_u64(), ms)),
+                .Err(e) => capture_note(log, capture_error_record(reqs[i].url.clone(), nav_client_error_text(e), ms)),
+            }
+        }
+        out
+    }
+
+    ..
+}

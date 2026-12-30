@@ -1,12 +1,8 @@
 namespace cruor
 
-// Navigation: fetch a document by URL, follow redirects, decode its charset and
-// expose the bytes the engine parses. The engine stays pure; this module is the
-// only place that touches the network for the main document.
 
 pub const NAV_MAX_HTML_BYTES: u64 = 16_000_000
 pub const NAV_MAX_REDIRECTS: u32 = 10
-/// A fetched document: the final URL (after redirects) and its UTF-8 bytes.
 pub struct FetchedPage {
     pub url: str,
     pub html: str,
@@ -24,16 +20,20 @@ pub struct FetchedPage {
     pub from_cache: bool,
     /// `Vary: *` or Vary on credentials: response must never be cached (RFC 9111 §4.1).
     pub vary_star: bool = false,
+    /// `Content-Security-Policy` header ("" when absent).
+    pub csp: str = "",
+    /// `Content-Type` and `Content-Disposition` headers ("" when absent).
+    pub content_type: str = "",
+    pub content_disposition: str = "",
+    /// Decoded response bytes before charset conversion (for downloads).
+    pub raw_body: Vec<u8> = [],
 }
-/// Whether `flag` appears in CLI `args` (e.g. `--allow-private-ips`).
-/// Opt-in only: absent means the SSRF guard stays enabled.
 pub fn nav_has_arg(args: Vec<str>, flag: str) -> bool {
     for a in args {
         if a == flag { return true }
     }
     false
 }
-/// Positional CLI arguments with `flag` removed, preserving order.
 pub fn nav_args_without(args: Vec<str>, flag: str) -> Vec<str> {
     let out: Vec<str> = []
     for a in args {
@@ -112,7 +112,7 @@ pub fn fetch_error_text(kind: str, detail: str) -> str {
 fn nav_timeout() -> http.ClientTimeout {
     http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 30_000, idle_ms: 10_000 }
 }
-pub const NAV_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Cruor/0.1 Safari/537.36"
+pub const NAV_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) Cruor/0.1.0"
 /// Whether `input` is an absolute http(s) URL (the only scheme fetched here;
 /// `file:` and bare paths stay on the filesystem loader).
 pub fn is_navigable_url(input: str) -> bool {
@@ -154,14 +154,10 @@ fn nav_fetch_error(hops: Vec<CookieHop>, jar: CookieJar, error: str) -> NavFetch
 /// Executes `req` one hop at a time via single-hop `http.Client.execute`,
 /// applying each hop's `Set-Cookie` with that hop's URL and SameSite context
 /// before following `Location` (RFC 6265bis §5.4/§5.5/§5.7/§5.8.3,
-/// RFC 9110 §15.4). Mirrors `http.execute_with_redirects`: 301/302/303/307/308,
-/// NAV_MAX_REDIRECTS, no https->http downgrade, cross-origin header stripping.
-///
-/// shortcut: SameSite context is top-level safe GET using site-for-cookies from
-/// the bounded PSL; raise when nav carries a full navigation context.
-pub fn nav_execute_hops_impl(req: http.ClientRequest, jar: CookieJar, now: u64, allow_private: bool) -> NavFetch needs { http.Client } {
-    let site = cookie_site_for_url(req.url.clone())
-    let (first, _) = CookieJar.headers_for_request(jar.clone(), req.clone(), now, false)
+/// RFC 9110 §15.4): 301/302/303/307/308, NAV_MAX_REDIRECTS, no https->http
+/// downgrade, cross-origin header stripping and method rewrite on redirect.
+pub fn nav_execute_hops_impl(req: http.ClientRequest, jar: CookieJar, now: u64, allow_private: bool, initiator_url: str, top_level: bool) -> NavFetch needs { http.Client } {
+    let (first, _) = cookie_request_with_context(jar.clone(), req.clone(), now, initiator_url.clone(), top_level)
     loop (
         cur: http.ClientRequest = first,
         state: CookieJar = jar.clone(),
@@ -172,11 +168,6 @@ pub fn nav_execute_hops_impl(req: http.ClientRequest, jar: CookieJar, now: u64, 
         let resp = match outcome {
             .Ok(r) => r,
             .Err(err) => {
-                if hops == 0u32 && err is .Request { kind: .Tls { .. }, .. } {
-                    if nav_www_fallback_url(cur.url.clone()) is .Some(www_url) {
-                        continue(http.ClientRequest { method: cur.method, url: www_url, headers: cur.headers.clone(), body: cur.body.clone(), timeout: cur.timeout, max_response_bytes: cur.max_response_bytes }, state, seen, hops + 1u32)
-                    }
-                }
                 break nav_fetch_error(seen.clone(), state.clone(), nav_client_error_text(err))
             }
         }
@@ -201,16 +192,25 @@ pub fn nav_execute_hops_impl(req: http.ClientRequest, jar: CookieJar, now: u64, 
         if cookie_secure_from_url(cur.url.clone()) && !cookie_secure_from_url(next_text.clone()) {
             break nav_fetch_error(next_seen.clone(), next_state.clone(), "https downgrade")
         }
-        let cross = site.len() > 0 && cookie_site_for_url(next_text.clone()) != site
-        let target_req = http.ClientRequest { method: cur.method, url: next_text,
-            headers: cur.headers.clone(), body: cur.body.clone(), timeout: cur.timeout,
+        let to_get = http.redirects_to_get(resp.status, cur.method)
+        let next_method = if to_get { http.Method.Get } else { cur.method }
+        let nh = cur.headers.clone()
+        if to_get {
+            nh.remove("Content-Length"); nh.remove("Content-Type"); nh.remove("Content-Encoding")
+            nh.remove("Content-Language"); nh.remove("Content-Location"); nh.remove("Expect")
+            nh.remove("Trailer"); nh.remove("Transfer-Encoding")
+        }
+        let next_body = if to_get { http.ClientBody.Empty } else { cur.body.clone() }
+        let target_req = http.ClientRequest { method: next_method, url: next_text,
+            headers: nh, body: next_body, timeout: cur.timeout,
             max_response_bytes: cur.max_response_bytes }
-        let (next_req, _) = CookieJar.headers_for_request(next_state.clone(), target_req, now, cross)
+        let (next_req, _) = cookie_request_with_context(next_state.clone(), target_req, now, initiator_url.clone(), top_level)
         continue(next_req, next_state, next_seen, hops + 1u32)
     }
 }
-pub fn nav_execute_hops(req: http.ClientRequest, jar: CookieJar, now: u64) -> NavFetch needs { http.Client } { nav_execute_hops_impl(req, jar, now, false) }
-pub fn nav_execute_hops_policy(req: http.ClientRequest, jar: CookieJar, now: u64, allow_private: bool) -> NavFetch needs { http.Client } { nav_execute_hops_impl(req, jar, now, allow_private) }
+pub fn nav_execute_hops(req: http.ClientRequest, jar: CookieJar, now: u64) -> NavFetch needs { http.Client } { nav_execute_hops_impl(req.clone(), jar, now, false, req.url.clone(), true) }
+pub fn nav_execute_hops_policy(req: http.ClientRequest, jar: CookieJar, now: u64, allow_private: bool) -> NavFetch needs { http.Client } { nav_execute_hops_impl(req.clone(), jar, now, allow_private, req.url.clone(), true) }
+pub fn nav_execute_hops_nav(req: http.ClientRequest, jar: CookieJar, now: u64, allow_private: bool, initiator_url: str, top_level: bool) -> NavFetch needs { http.Client } { nav_execute_hops_impl(req, jar, now, allow_private, initiator_url, top_level) }
 /// Extracts the `charset` parameter of a `Content-Type` header ("" when absent),
 /// so the transport declaration wins over an HTML `<meta>` charset.
 pub fn nav_charset_from_content_type(content_type: str) -> str {
@@ -272,49 +272,11 @@ fn nav_decode_body(resp: http.ClientResponse) -> Vec<u8> fails { Bad } {
     let ce = header_or_empty(resp.headers.clone(), "Content-Encoding")
     http_decode_body(raw, ce)?
 }
-fn nav_response_headers(h: http.ClientHeaders) -> (str, str, str, Vec<str>, bool) {
-    let etag = header_or_empty(h.clone(), "ETag")
-    let cc = header_or_empty(h.clone(), "Cache-Control")
-    let lm = header_or_empty(h.clone(), "Last-Modified")
-    let vary = nav_vary_uncacheable(header_or_empty(h.clone(), "Vary"))
-    // RFC 6265 §3: keep every Set-Cookie header, not just the first one.
-    let sc: Vec<str> = []
-    for value in h.get_all("Set-Cookie") {
-        for cookie in nav_split_set_cookie(value.trim()) {
-            if sc.len() >= 32 { break }
-            sc.push(cookie.clone())
-        }
-    }
-    (etag, cc, lm, sc, vary)
-}
-fn nav_finish_page(resp: http.ClientResponse, final_url: str, etag_fb: str, cc_fb: str, lm_fb: str, from_cache: bool) -> FetchedPage {
-    let body = try { nav_decode_body(resp.clone())? } catch {
-        Bad { .. } => return fetched_error(final_url, 200, "content decode failed"),
-    }
-    let content_type = header_or_empty(resp.headers.clone(), "Content-Type")
-    let utf8 = charset_convert(body, nav_charset_from_content_type(content_type))
-    let html = try { std.text.from_utf8(utf8)? } catch { std.Malformed { .. } => "" }
-    if html.len() == 0 { return fetched_error(final_url, 200, "undecodable body") }
-    let (etag, cc, lm, sc, vary) = nav_response_headers(resp.headers.clone())
-    FetchedPage { url: final_url.clone(), html, status: 200, error: "",
-        etag: if etag.len() > 0 { etag } else { etag_fb.clone() },
-        cache_control: if cc.len() > 0 { cc } else { cc_fb.clone() },
-        last_modified: if lm.len() > 0 { lm } else { lm_fb.clone() },
-        set_cookie: sc, from_cache, vary_star: vary }
-}
-/// Fetches `url` with redirects, sending `Cookie` when `cookie` is non-empty
-/// and `Accept-Encoding: gzip`, then decoding `Content-Encoding` and the
-/// response's `Content-Type` charset. Every hop's `Set-Cookie` is applied with
-/// that hop's URL before following `Location` (RFC 6265bis §5.4/§5.5/§5.7/§5.8.3).
 ///
-/// `error` is "" on success; otherwise it names the failure (dns, tls, status,
-/// too-large, content decode) and `html` is empty. Never traps.
 pub fn fetch_page_with_cookie(url: str, cookie: str) -> FetchedPage needs { http.Client } {
     let (page, _, _) = fetch_page_with_cookie_and_jar(url, cookie, CookieJar.new(), 0)
     page
 }
-/// Same as `fetch_page_with_cookie`, but also returns the jar updated with
-/// per-hop cookies and every hop's `Set-Cookie` headers for callers that own a jar.
 pub fn fetch_page_with_cookie_and_jar_impl(url: str, cookie: str, jar: CookieJar, now: u64, allow_private: bool)
     -> (FetchedPage, CookieJar, Vec<CookieHop>) needs { http.Client } {
     let target = url.trim().clone()
@@ -323,10 +285,9 @@ pub fn fetch_page_with_cookie_and_jar_impl(url: str, cookie: str, jar: CookieJar
     let base_req = http.ClientRequest.get(target.clone())
         .with_timeout(nav_timeout())
         .with_max_response_bytes(NAV_MAX_HTML_BYTES)
-    let req = nav_with_header(base_req, "Accept-Encoding", http_accept_encoding())
-    let req = nav_with_header(req, "User-Agent", NAV_USER_AGENT)
+    let req = nav_standard_headers(base_req, NAV_ACCEPT_DOCUMENT)
     let seeded = nav_seed_cookie_header(jar.clone(), cookie.clone(), target.clone())
-    let fetched = nav_execute_hops_impl(req, seeded, now, allow_private)
+    let fetched = nav_execute_hops_impl(req, seeded, now, allow_private, target.clone(), true)
     if fetched.error.len() > 0 {
         return (fetched_error(target, 0, fetched.error.clone()), fetched.jar.clone(), fetched.hops.clone())
     }
@@ -398,13 +359,9 @@ fn header_or_empty(h: http.ClientHeaders, name: str) -> str {
 /// Fetches `url` revalidating `cached`, returning the page, the jar updated
 /// with per-hop `Set-Cookie`, and every hop (RFC 6265bis §5.4/§5.5/§5.7).
 ///
-/// Sends `Cookie`, `Accept-Encoding: gzip`, `If-None-Match`/`If-Modified-Since`;
-/// `304` answers from cache with 200 (RFC 9111 §4.3.4). A fresh
-/// `http_cache.entry_fresh` hit does no network (jar unchanged, no hops).
-/// No reuse when `e.url != target`, `no_store`, `vary_star`, non-empty `cookie`
-/// (audit R2 #11), or a `304` at a different final URL.
 pub fn fetch_page_cached_with_cookie_and_jar_impl(
     url: str, cached: Option<CacheEntry>, now: u64, cookie: str, jar: CookieJar, allow_private: bool,
+    initiator_url: str, seed_explicit: bool,
 ) -> (FetchedPage, CookieJar, Vec<CookieHop>) needs { http.Client } {
     let target = url.trim().clone()
     if !is_navigable_url(target) { return (fetched_error(target, 0, "not an http(s) url"), jar.clone(), []) }
@@ -419,7 +376,7 @@ pub fn fetch_page_cached_with_cookie_and_jar_impl(
                 let html = try { std.text.from_utf8(e.body.clone())? } catch { std.Malformed { .. } => "" }
                 let page = FetchedPage { url: target, html, status: 200, error: "", etag: e.etag.clone(),
                     cache_control: "max-age=${e.max_age}".clone(), last_modified: e.last_modified.clone(),
-                    set_cookie: [], from_cache: true }
+                    set_cookie: [], from_cache: true, csp: e.csp.clone() }
                 return (page, jar.clone(), [])
             }
         }
@@ -439,10 +396,9 @@ pub fn fetch_page_cached_with_cookie_and_jar_impl(
         }
         .None => req.clone(),
     }
-    let req = nav_with_header(req, "Accept-Encoding", http_accept_encoding())
-    let req = nav_with_header(req, "User-Agent", NAV_USER_AGENT)
-    let seeded = nav_seed_cookie_header(jar.clone(), cookie.clone(), target.clone())
-    let fetched = nav_execute_hops_impl(req, seeded, now, allow_private)
+    let req = nav_standard_headers(req, NAV_ACCEPT_DOCUMENT)
+    let seeded = if seed_explicit { nav_seed_cookie_header(jar.clone(), cookie.clone(), target.clone()) } else { jar.clone() }
+    let fetched = nav_execute_hops_impl(req, seeded, now, allow_private, initiator_url.clone(), true)
     let out_hops = fetched.hops.clone()
     // Commit only real Set-Cookie headers onto the caller's jar, so seeded
     // explicit-Cookie entries never pollute it.
@@ -465,9 +421,11 @@ pub fn fetch_page_cached_with_cookie_and_jar_impl(
                     let use_etag = if etag.len() > 0 { etag } else { e.etag.clone() }
                     let use_cc = if cc.len() > 0 { cc } else { "max-age=${e.max_age}".clone() }
                     let use_lm = if lm.len() > 0 { lm } else { e.last_modified.clone() }
+                    let resp_csp = header_or_empty(resp.headers.clone(), "Content-Security-Policy")
                     let page = FetchedPage { url: final_url, html, status: 200, error: "", etag: use_etag,
                         cache_control: use_cc, last_modified: use_lm, set_cookie: sc,
-                        from_cache: true, vary_star: vary }
+                        from_cache: true, vary_star: vary,
+                        csp: if resp_csp.len() > 0 { resp_csp } else { e.csp.clone() } }
                     return (page, out_jar, out_hops)
                 }
                 .None => {}
@@ -483,8 +441,9 @@ pub fn fetch_page_cached_with_cookie_and_jar_impl(
     let page = nav_finish_page(resp.clone(), final_url.clone(), "", "", "", false)
     (page, out_jar, out_hops)
 }
-pub fn fetch_page_cached_with_cookie_and_jar(url: str, cached: Option<CacheEntry>, now: u64, cookie: str, jar: CookieJar) -> (FetchedPage, CookieJar, Vec<CookieHop>) needs { http.Client } { fetch_page_cached_with_cookie_and_jar_impl(url, cached, now, cookie, jar, false) }
-pub fn fetch_page_cached_with_cookie_and_jar_policy(url: str, cached: Option<CacheEntry>, now: u64, cookie: str, jar: CookieJar, allow_private: bool) -> (FetchedPage, CookieJar, Vec<CookieHop>) needs { http.Client } { fetch_page_cached_with_cookie_and_jar_impl(url, cached, now, cookie, jar, allow_private) }
+pub fn fetch_page_cached_with_cookie_and_jar(url: str, cached: Option<CacheEntry>, now: u64, cookie: str, jar: CookieJar) -> (FetchedPage, CookieJar, Vec<CookieHop>) needs { http.Client } { fetch_page_cached_with_cookie_and_jar_impl(url.clone(), cached, now, cookie, jar, false, url, true) }
+pub fn fetch_page_cached_with_cookie_and_jar_policy(url: str, cached: Option<CacheEntry>, now: u64, cookie: str, jar: CookieJar, allow_private: bool) -> (FetchedPage, CookieJar, Vec<CookieHop>) needs { http.Client } { fetch_page_cached_with_cookie_and_jar_impl(url.clone(), cached, now, cookie, jar, allow_private, url, true) }
+pub fn fetch_page_cached_with_jar_context_policy(url: str, cached: Option<CacheEntry>, now: u64, cookie: str, jar: CookieJar, initiator_url: str, allow_private: bool) -> (FetchedPage, CookieJar, Vec<CookieHop>) needs { http.Client } { fetch_page_cached_with_cookie_and_jar_impl(url, cached, now, cookie, jar, allow_private, initiator_url, false) }
 /// Fetches `url` revalidating the cached entry `cached` (if any).
 /// Thin wrapper over `fetch_page_cached_with_cookie_and_jar` for callers
 /// without a jar to commit per-hop cookies into.

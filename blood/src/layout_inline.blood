@@ -44,6 +44,27 @@ fn tokenize_text_impl(text: str, style: Style, group: u64, dy: i64, mut tokens: 
         tokenize_pre(text, style, group, dy, mut tokens)
         return
     }
+    if style.white_space == .PreWrap {
+        tokenize_pre_wrap(text, style, group, dy, mut tokens)
+        return
+    }
+    if style.white_space == .PreLine {
+        let norm = text.replace("\r\n", "\n").replace("\r", "\n")
+        let k: u64 = 0
+        for line in norm.split("\n") {
+            if k > 0 {
+                tokens.push(Token { text: "\n", style, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
+            }
+            tokenize_words(line.clone(), style, group, dy, mut tokens)
+            k += 1
+        }
+        return
+    }
+    tokenize_words(text, style, group, dy, mut tokens)
+}
+
+// Collapsible white space: words separated by single space tokens.
+fn tokenize_words(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
     let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     // text-transform is applied before measurement, so wrapping, run widths
     // and painting all see the same transformed text.
@@ -65,6 +86,34 @@ fn tokenize_text_impl(text: str, style: Style, group: u64, dy: i64, mut tokens: 
     }
     if pending && shown.ends_with(" ") {
         push_space(mut tokens, style, group)
+    }
+}
+
+// white-space: pre-wrap. Space runs are kept verbatim as their own tokens
+// (they hang at a line end); newlines are hard breaks.
+fn tokenize_pre_wrap(text: str, style: Style, group: u64, dy: i64, mut tokens: Vec<Token>) {
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    let shown = transform_text(norm, style.text_transform)
+    let run = ""
+    let spaces = false
+    let i: u64 = 0
+    while i < shown.len() {
+        let (ch, n) = char_at(shown, i)
+        let is_space = ch == " "
+        if run.len() > 0 && (ch == "\n" || is_space != spaces) {
+            tokens.push(Token { text: run.clone(), style, group, dy, extra: 0, atom: NO_BOX, node: NO_BOX })
+            run = ""
+        }
+        if ch == "\n" {
+            tokens.push(Token { text: "\n", style, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
+        } else {
+            spaces = is_space
+            run.push(ch)
+        }
+        i += n
+    }
+    if run.len() > 0 {
+        tokens.push(Token { text: run, style, group, dy, extra: 0, atom: NO_BOX, node: NO_BOX })
     }
 }
 
@@ -134,9 +183,10 @@ fn collect_tokens_at(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64,
     }
     // CSS 2.2 §9.3.1: out-of-flow absolute elements inside inline runs are
     // removed from inline flow and positioned against their containing block.
-    if d.kind(node) == .Element && st.position == .Absolute {
-        if pos_cb != NO_BOX {
-            pending_abs.push(AbsoluteItem { node, cb: pos_cb, sx, sy })
+    if d.kind(node) == .Element && (st.position == .Absolute || st.position == .Fixed) {
+        let acb = if st.position == .Fixed { 0 } else { pos_cb }
+        if acb != NO_BOX {
+            pending_abs.push(AbsoluteItem { node, cb: acb, sx, sy })
         }
         return
     }
@@ -144,7 +194,8 @@ fn collect_tokens_at(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64,
         let ts = st
         if shrink {
             ts.font_size = st.font_size * 13 / 16
-            if ts.font_size < 1 { ts.font_size = 1 }
+            ts.font_size_fp = st.font_size_fp * 13 / 16
+            if ts.font_size < 1 { ts.font_size = 1; ts.font_size_fp = 100 }
         }
         tokenize_text_at(d.text(node), ts, group, dy, node, mut tokens)
         return
@@ -153,8 +204,8 @@ fn collect_tokens_at(d: Dom, styles: Vec<Style>, node: u64, group: u64, dy: i64,
         tokens.push(Token { text: "\n", style: st, group, dy: 0, extra: 0, atom: NO_BOX, node: NO_BOX })
         return
     }
-    // <img> is an atomic inline: one token, laid out by layout_image_atom.
-    if d.kind(node) == .Element && d.tag(node) == "img" {
+    // <img> and <svg> are atomic inline replaced elements.
+    if d.kind(node) == .Element && (d.tag(node) == "img" || d.tag(node) == "svg") {
         tokens.push(Token { text: "", style: st, group, dy: 0, extra: 0, atom: node, node })
         return
     }

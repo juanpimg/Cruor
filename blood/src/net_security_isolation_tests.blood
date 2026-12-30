@@ -1,0 +1,70 @@
+namespace cruor
+
+// Isolated renderer mode must enforce the same parent-served resource
+// policies: SameSite, mixed content, SRI, CSP, IP validation and symlinks.
+
+fn isot_sha256(s: str) -> str {
+    let d = std.crypto.sha256(std.bytes.of_str(s))
+    std.enc.base64_str(d, std.enc.Base64.Standard)
+}
+
+test "isolation policy: SameSite applies to parent-served child resources" {
+    let jar = apply_set_cookie_headers(CookieJar.new(),
+        ["s=1; Path=/; SameSite=Strict".clone(),
+         "l=1; Path=/; SameSite=Lax".clone(),
+         "n=1; Path=/; SameSite=None; Secure".clone()],
+        "https://b.test/", 0)
+    assert iso_resource_cookie_header(jar.clone(), "https://b.test/x.css".clone(), "https://a.test/p".clone(), 0) == "n=1"
+    assert iso_resource_cookie_header(jar.clone(), "https://b.test/x.css".clone(), "https://b.test/p".clone(), 0) == "s=1; l=1; n=1"
+}
+
+test "isolation policy: mixed content, CSP, SRI and IP validation block parent resources" {
+    let csp_none = csp_from_header_and_dom("script-src 'none'; style-src 'none'; img-src 'none'".clone(), parse(""))
+    let csp_empty = csp_from_header_and_dom("".clone(), parse(""))
+    // Mixed content: active content over http from an https page is blocked.
+    assert !iso_resource_allowed(ISO_KIND_SCRIPT, "http://cdn.test/a.js".clone(), "https://site.test/p".clone(), csp_empty.clone(), "".clone(), true)
+    assert !iso_resource_allowed(ISO_KIND_CSS, "http://cdn.test/a.css".clone(), "https://site.test/p".clone(), csp_empty.clone(), "".clone(), true)
+    assert !iso_resource_allowed(ISO_KIND_IMPORT, "http://cdn.test/a.css".clone(), "https://site.test/p".clone(), csp_empty.clone(), "".clone(), true)
+    assert iso_resource_allowed(ISO_KIND_SCRIPT, "https://cdn.test/a.js".clone(), "https://site.test/p".clone(), csp_empty.clone(), "".clone(), true)
+    // CSP source and nonce checks apply to child resource kinds.
+    assert !iso_resource_allowed(ISO_KIND_SCRIPT, "https://cdn.test/a.js".clone(), "https://site.test/p".clone(), csp_none.clone(), "".clone(), true)
+    assert !iso_resource_allowed(ISO_KIND_CSS, "https://cdn.test/a.css".clone(), "https://site.test/p".clone(), csp_none.clone(), "".clone(), true)
+    assert !iso_resource_allowed(ISO_KIND_IMAGE, "https://cdn.test/a.png".clone(), "https://site.test/p".clone(), csp_none.clone(), "".clone(), true)
+    let csp_nonce = csp_from_header_and_dom("script-src 'nonce-abc'".clone(), parse(""))
+    assert iso_resource_allowed(ISO_KIND_SCRIPT, "https://cdn.test/a.js".clone(), "https://site.test/p".clone(), csp_nonce.clone(), "abc".clone(), true)
+    assert !iso_resource_allowed(ISO_KIND_SCRIPT, "https://cdn.test/a.js".clone(), "https://site.test/p".clone(), csp_nonce, "wrong".clone(), true)
+    // Multiple policies intersect.
+    let csp_multi = csp_from_header_and_dom("script-src https://cdn.test, script-src 'none'".clone(), parse(""))
+    assert !iso_resource_allowed(ISO_KIND_SCRIPT, "https://cdn.test/a.js".clone(), "https://site.test/p".clone(), csp_multi, "".clone(), true)
+    // SRI matches normal browser policy.
+    let body = std.bytes.of_str("window.X=1;")
+    assert iso_sri_allows("sha256-${isot_sha256("window.X=1;")}".clone(), body.clone())
+    assert !iso_sri_allows("sha256-${isot_sha256("other")}".clone(), body)
+    // IP validation: loopback denied by default, metadata always denied.
+    assert !iso_ip_policy_ok("http://127.0.0.1/x".clone(), false)
+    assert iso_ip_policy_ok("http://127.0.0.1/x".clone(), true)
+    assert !iso_ip_policy_ok("http://169.254.169.254/x".clone(), true)
+    assert iso_ip_policy_ok("https://example.com/x".clone(), false)
+    assert !iso_resource_allowed(ISO_KIND_SCRIPT, "http://127.0.0.1/a.js".clone(), "http://site.test/p".clone(), csp_empty.clone(), "".clone(), false)
+    assert iso_resource_allowed(ISO_KIND_SCRIPT, "http://127.0.0.1/a.js".clone(), "http://site.test/p".clone(), csp_empty, "".clone(), true)
+}
+
+test "isolation policy: symlinks cannot escape parent base and CSP policies combine" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("site".clone())?
+        std.sys.Fs.make_dir_all("outside".clone())?
+        std.sys.Fs.write("site/ok.css".clone(), std.bytes.of_str("p{}"))?
+        std.sys.Fs.write("outside/secret.css".clone(), std.bytes.of_str("p{color:red}"))?
+        std.sys.Fs.symlink("../outside/secret.css".clone(), "site/file.css".clone())?
+        std.sys.Fs.symlink("../outside".clone(), "site/dir".clone())?
+        assert iso_local_read("site".clone(), "site/file.css".clone(), 1024u64).len() == 0u64
+        assert iso_local_read("site".clone(), "site/dir/secret.css".clone(), 1024u64).len() == 0u64
+        assert iso_local_read("site".clone(), "site/ok.css".clone(), 1024u64).len() == 3u64
+    }
+    let html = "<html><head><script src='https://cdn.test/a.js' integrity='sha256-abc' nonce='n1'></script></head><body></body></html>"
+    let meta = iso_resource_meta_from_dom(parse(html.clone()), "https://site.test/p".clone())
+    let (integ, nonce) = iso_lookup_meta(meta, "https://cdn.test/a.js".clone())
+    assert integ == "sha256-abc" && nonce == "n1"
+    let combined = iso_combined_csp("img-src https://img.test".clone(), html.clone())
+    assert combined.contains("img-src https://img.test")
+}

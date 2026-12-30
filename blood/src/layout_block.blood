@@ -149,9 +149,12 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
             i += 1
             continue
         }
-        if cst.position == .Absolute {
+        if cst.position == .Absolute || cst.position == .Fixed {
             // Out of flow: keep the box for after the normal flow is sized.
-            pending_abs.push(AbsoluteItem { node: child, cb: pos_cb, sx: x, sy: y })
+            // position: fixed resolves against the initial containing block
+            // (the layout root, arena id 0), CSS 2.2 §10.1.
+            let acb = if cst.position == .Fixed { l.root } else { pos_cb }
+            pending_abs.push(AbsoluteItem { node: child, cb: acb, sx: x, sy: y })
             i += 1
             continue
         }
@@ -164,17 +167,27 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
             let n_floats = fc.floats.len()
             let before = l.boxes.len()
             let is_img = d.kind(child) == .Element && d.tag(child) == "img"
+            let is_svg = d.kind(child) == .Element && d.tag(child) == "svg"
             let ist = cst
             let f_cb_w = w
             let margin_w: u64 = 0
             let img_avail: u64 = 0
-            let est_h = cst.line_h() + cst.margin.vertical()
-            if is_img {
-                if ist.width_pct > 0 {
+            let est_h = line_h_fonts(l.fonts, cst) + cst.margin.vertical()
+            if is_img || is_svg {
+                // Chrome 159: a broken image with empty alt ignores percentage
+                // widths and collapses, so only resolve width_pct for loaded
+                // images (CSS Values 3 §5 percentage against containing block).
+                if is_img {
+                    let (iw0, _) = image_target(l, child, ist)
+                    if ist.width_pct > 0 && iw0 > 0 {
+                        ist.width = std.u64.saturating_mul(w, ist.width_pct) / 100
+                        ist.width_pct = 0
+                    }
+                } else if ist.width_pct > 0 {
                     ist.width = std.u64.saturating_mul(w, ist.width_pct) / 100
                     ist.width_pct = 0
                 }
-                let (iw, ih) = image_target(l, child, ist)
+                let (iw, ih) = if is_svg { svg_atom_size(d, child, ist, w) } else { image_target(l, child, ist) }
                 let raw_w = if ist.width > 0 { ist.width } else { iw }
                 let content_w = if ist.max_width > 0 && raw_w > ist.max_width { ist.max_width } else { raw_w }
                 let chrome = ist.margin.horizontal() + ist.padding.horizontal() + ist.border.horizontal()
@@ -182,14 +195,15 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
                 img_avail = if margin_w > chrome { margin_w - chrome } else { 1 }
                 f_cb_w = content_w + chrome
                 if ih > 0 && iw > 0 {
-                    est_h = std.u64.saturating_mul(ih, content_w) / iw + ist.margin.vertical()
+                    est_h = if is_svg { ih + ist.margin.vertical() }
+                        else { std.u64.saturating_mul(ih, content_w) / iw + ist.margin.vertical() }
                 }
             } else {
                 let chrome = cst.margin.horizontal() + cst.padding.horizontal() + cst.border.horizontal()
                 let avail = if chrome < w { w - chrome } else { 0 }
                 let cw = if cst.width > 0 { cst.width }
                     else if cst.width_pct > 0 { std.u64.saturating_mul(w, cst.width_pct) / 100 }
-                    else { float_auto_content_w(d, styles, child, avail, w) }
+                    else { float_auto_content_w(d, styles, child, avail, w, l.fonts) }
                 let content_w = if cst.max_width > 0 && cw > cst.max_width { cst.max_width } else { cw }
                 f_cb_w = content_w + chrome
                 margin_w = content_w + cst.padding.horizontal() + cst.border.horizontal() + cst.margin.horizontal()
@@ -200,11 +214,15 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
             let (fx, fy) = FloatContext.place(mut fc, side, margin_w, est_h, flow_offset, clear)
             let by = fy + cst.margin.top
             let end_y: u64 = 0
-            if is_img {
-                // layout_image_atom returns its own margin-inclusive height;
+            if is_img || is_svg {
+                // The atom helper returns its own margin-inclusive height;
                 // measure the created boxes instead so the bottom margin is
                 // added exactly once, and pass content width (not margin_w).
-                let (_, _) = layout_image_atom(mut l, d, child, parent_box, fx, by, img_avail, ist)
+                if is_svg {
+                    let (_, _) = layout_svg_atom(mut l, d, child, parent_box, fx, by, img_avail, ist)
+                } else {
+                    let (_, _) = layout_image_atom(mut l, d, child, parent_box, fx, by, img_avail, ist)
+                }
                 end_y = boxes_bottom(l, before) + cst.margin.bottom
             } else {
                 end_y = layout_node(mut l, d, styles, child, parent_box, fx, by, f_cb_w, mut pending_abs, pos_cb, cb_height) + cst.margin.bottom
@@ -246,7 +264,8 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
             // margin boxes overlap the block's vertical extent (CSS 2.2 §9.5).
             let own_block_h = resolved_height(cst, cb_height)
                 + cst.padding.vertical() + cst.border.vertical()
-            let block_h = if own_block_h > cst.line_h() { own_block_h } else { cst.line_h() }
+            let cst_lh = line_h_fonts(l.fonts, cst)
+            let block_h = if own_block_h > cst_lh { own_block_h } else { cst_lh }
             let (left_ex, right_ex) = float_exclusions_in_height(
                 fc.floats, fc.cb, child_y, block_h, fc.bottom, cst.margin.left, cst.margin.right)
             let child_cb_x = x + left_ex
@@ -258,14 +277,23 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
                 child_cb_w = w
             }
             let before = l.boxes.len()
+            let flow_y = y
             y = layout_node(mut l, d, styles, child, parent_box, child_cb_x, placed_y, child_cb_w, mut pending_abs, pos_cb, cb_height)
             if cst.position == .Relative {
                 let (dx, dy) = relative_delta(cst)
                 shift_boxes(mut l, before, dx, dy)
             }
-            pending = effective_margin_bottom(d, styles, child, 0, w)
-            first = false
-            had_content = true
+            let mb = effective_margin_bottom(d, styles, child, 0, w)
+            if y == placed_y && cst.clear == .None {
+                // An empty box: its margins join the pending one.
+                y = flow_y
+                pending = max_u64(pending, max_u64(mt, mb))
+                if !collapse_first { first = false }
+            } else {
+                pending = mb
+                first = false
+                had_content = true
+            }
             i += 1
         } else {
             let tokens: Vec<Token> = []
@@ -278,8 +306,9 @@ fn layout_children_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, pare
                     j += 1
                     continue
                 }
-                if s.position == .Absolute {
-                    pending_abs.push(AbsoluteItem { node: c, cb: pos_cb, sx: x, sy: y })
+                if s.position == .Absolute || s.position == .Fixed {
+                    let acb = if s.position == .Fixed { l.root } else { pos_cb }
+                    pending_abs.push(AbsoluteItem { node: c, cb: acb, sx: x, sy: y })
                     j += 1
                     continue
                 }
@@ -344,43 +373,6 @@ fn layout_pre(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: 
     layout_lines(mut l, d, styles, parent_box, tokens, groups, x, mut py, w, .Left, true)
 }
 
-fn marker_text(d: Dom, node: u64) -> str {
-    let parent = d.parent(node)
-    if parent == NO_PARENT {
-        return "\u{2022}"
-    }
-    let tag = d.tag(parent)
-    if tag == "ol" {
-        // 1-based index among the preceding <li> siblings.
-        let index: u64 = 1
-        for i in 0..d.child_count(parent) {
-            let c = d.child(parent, i)
-            if c == node { break }
-            if d.kind(c) == .Element && d.tag(c) == "li" { index += 1 }
-        }
-        // Count the list nesting depth for the lower-alpha style.
-        let depth: u64 = 0
-        let p = parent
-        while p != NO_PARENT {
-            let t = d.tag(p)
-            if t == "ol" { depth += 1 }
-            p = d.parent(p)
-        }
-        let s = ""
-        if depth >= 2 {
-            let letters = "abcdefghijklmnopqrstuvwxyz"
-            let k = if index <= 26 { index - 1 } else { 0 }
-            s.push(letters[k..k + 1])
-        } else {
-            s.push_u64(index)
-        }
-        s.push(".")
-        s
-    } else {
-        "\u{2022}"
-    }
-}
-
 // Height coming from `height` or a percentage of a definite containing block;
 // 0 means auto.
 fn resolved_height(st: Style, cb_height: u64) -> u64 {
@@ -402,11 +394,15 @@ fn layout_node(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box:
 
 fn layout_node_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box: u64, x: u64, y: u64, cb_width: u64, mut pending_abs: Vec<AbsoluteItem>, pos_cb: u64, cb_height: u64, depth: u64) -> u64 {
     let st = Style.resolve(styles[node], cb_width)
-    // A block-level <img> (e.g. `.tile { display: block }`) is an image box,
-    // not an empty block: lay it out with the same atomic image path.
+    // A block-level <img> or <svg> is a replaced box, not an empty block.
     if d.kind(node) == .Element && d.tag(node) == "img" {
         let avail = if cb_width > st.margin.horizontal() { cb_width - st.margin.horizontal() } else { 1 }
         let (_, h) = layout_image_atom(mut l, d, node, parent_box, x, y + st.margin.top, avail, st)
+        return y + h
+    }
+    if d.kind(node) == .Element && d.tag(node) == "svg" {
+        let avail = if cb_width > st.margin.horizontal() { cb_width - st.margin.horizontal() } else { 1 }
+        let (_, h) = layout_svg_atom(mut l, d, node, parent_box, x, y, avail, st)
         return y + h
     }
     if is_hidden_input(d, node) { return y }
@@ -431,17 +427,32 @@ fn layout_node_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_b
     let content_top = by + st.border.top + st.padding.top
     let border_w = content_w + st.padding.horizontal() + st.border.horizontal()
     let own_h = resolved_height(st, cb_height)
+    // CSS Sizing 4 §5.1: an explicit aspect-ratio supplies the automatic block
+    // height from the content width (height wins when both are specified).
+    if own_h == 0 && st.aspect_ratio_w > 0 && st.aspect_ratio_h > 0 {
+        let pv = st.padding.vertical() + st.border.vertical()
+        let inner_w = if border_w > st.padding.horizontal() + st.border.horizontal() {
+            border_w - st.padding.horizontal() - st.border.horizontal()
+        } else { 0 }
+        if inner_w > 0 {
+            own_h = std.u64.saturating_mul(inner_w, st.aspect_ratio_h) / st.aspect_ratio_w + pv
+        }
+    }
 
     let idx = add_box(mut l, node, true, bx, by, border_w, 0, st, "")
     add_child(mut l, parent_box, idx)
 
     // Absolute descendants use this box when it is positioned.
     let child_cb = if st.position != .Static { idx } else { pos_cb }
+    let multicol = st.column_count > 0 || st.column_width > 0
+    let (n_cols, col_w, col_gap) = if multicol { column_metrics(st, content_w) } else { (1u64, content_w, 0u64) }
+    let col_before = l.boxes.len()
     let content_y = if d.kind(node) == .Element && d.tag(node) == "pre" {
         layout_pre(mut l, d, styles, node, idx, content_x, content_top, content_w)
     } else {
         let inner_y = content_top
-        layout_children_at(mut l, d, styles, node, idx, content_x, mut inner_y, content_w, mut pending_abs, child_cb, own_h, depth)
+        let end_y = layout_children_at(mut l, d, styles, node, idx, content_x, mut inner_y, col_w, mut pending_abs, child_cb, own_h, depth)
+        if multicol { columns_fragment(mut l, col_before, content_top, end_y, n_cols, col_w + col_gap) } else { end_y }
     }
     let content_h = if content_y > content_top { content_y - content_top } else { 0 }
     let pv = st.padding.vertical() + st.border.vertical()
@@ -471,11 +482,11 @@ fn layout_node_at(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_b
             l.boxes[mid].image = true
             add_child(mut l, idx, mid)
         } else {
-            let marker = marker_text(d, node)
-            let mw = run_width(marker, st)
+            let marker = marker_text(d, node, st)
+            let mw = run_width_fonts(l.fonts, marker, st)
             let mx = if content_x > mw + 11 { content_x - mw - 11 } else { 0 }
             let my = content_top + 2
-            let mid = add_box(mut l, 0, false, mx, my, mw, st.line_h(), st, marker)
+            let mid = add_box(mut l, 0, false, mx, my, mw, line_h_fonts(l.fonts, st), st, marker)
             add_child(mut l, idx, mid)
         }
     }

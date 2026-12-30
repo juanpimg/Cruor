@@ -157,24 +157,7 @@ pub fn form_submit_for_control(d: Dom, ctrl: PageControl, base_url: str) -> Opti
     let is_submit = (ctrl.tag == "button" && ctrl.kind != "button" && ctrl.kind != "reset")
         || (ctrl.tag == "input" && ctrl.kind == "submit")
     if !is_submit { return .None }
-    let raw_action = match d.attr(ctrl.form_id, "action") { .Some(a) => a.trim().clone(), .None => "".clone() }
-    let action_url: str = if raw_action.len() == 0 {
-        base_url.trim().clone()
-    } else if raw_action.starts_with("http://") || raw_action.starts_with("https://") {
-        raw_action
-    } else if base_url.trim().len() > 0 {
-        let resolved: Option<str> = try {
-            let base = http.parse_url(base_url.trim().clone())?
-            let next = http.resolve_location(base, raw_action.clone())?
-            Option.Some(http.url_text(next))
-        } catch { _ => Option.None }
-        match resolved { .Some(u) => u, .None => raw_action }
-    } else {
-        raw_action
-    }
-    let method = match d.attr(ctrl.form_id, "method") { .Some(m) => m, .None => "GET".clone() }
-    let fields = form_collect_fields(d, ctrl.form_id)
-    .Some(form_build_request(action_url, method, fields))
+    form_submit_request(d, ctrl.form_id, base_url)
 }
 
 /// Handles a click in viewport coordinates against interactive form controls.
@@ -218,7 +201,8 @@ pub fn handle_form_click(mut s: State, x: f32, y: f32) -> bool {
                 }
                 return true
             }
-            match form_submit_for_control(sh.ix.dom.clone(), ctrl.clone(), s.url.clone()) {
+            let page_url = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
+            match form_submit_for_control(sh.ix.dom.clone(), ctrl.clone(), page_url) {
                 .Some(req) => {
                     s.focused_control = .None
                     if req.method == "GET" {
@@ -297,21 +281,25 @@ pub fn handle_form_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, up: bool) -> 
         .Enter => {
             let sh = match s.script_host.clone() { .Some(x) => x, .None => return false }
             if ctrl.form_id == NO_PARENT || ctrl.form_id >= sh.ix.dom.len() { return false }
-            let raw_action = match sh.ix.dom.attr(ctrl.form_id, "action") { .Some(a) => a.trim().clone(), .None => "".clone() }
-            let action_url = if raw_action.len() == 0 { s.url.trim().clone() } else { raw_action }
-            let method = match sh.ix.dom.attr(ctrl.form_id, "method") { .Some(m) => m, .None => "GET".clone() }
-            let fields = form_collect_fields(sh.ix.dom.clone(), ctrl.form_id)
-            let req = form_build_request(action_url, method, fields)
-            s.focused_control = .None
-            if req.method == "POST" {
-                s.pending_post = .Some(req)
-                s.status = "submitting POST...".clone()
-            } else {
-                s.history_before_pending = s.history.clone()
-                s.pending = .Some(req.url.clone())
-                s.status = "submitting form...".clone()
+            let page_url = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
+            match form_submit_request(sh.ix.dom.clone(), ctrl.form_id, page_url) {
+                .Some(req) => {
+                    s.focused_control = .None
+                    if req.method == "POST" {
+                        s.pending_post = .Some(req)
+                        s.status = "submitting POST...".clone()
+                    } else {
+                        s.history_before_pending = s.history.clone()
+                        s.pending = .Some(req.url.clone())
+                        s.status = "submitting form...".clone()
+                    }
+                    true
+                }
+                .None => {
+                    s.status = "blocked form action".clone()
+                    true
+                }
             }
-            true
         }
         .Backspace => {
             let sh = match s.script_host.clone() { .Some(x) => x, .None => return false }
@@ -362,9 +350,14 @@ pub fn flush_pending_post(mut s: State) -> bool needs { std.sys.Fs, std.sys.Cloc
         .None => return false,
     }
     s.pending_post = .None
+    save_origin_storage_if_changed(mut s)
     let allow_private = agent_args_allow_private(std.os.args())
     s.status = "posting ${req.url}...".clone()
-    match form_submit_execute(req.clone(), allow_private) {
+    let page_url = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
+    let now = wall_secs()
+    let (post_res, next_jar) = form_submit_execute_with_jar(req.clone(), allow_private, s.jar.clone(), page_url, now)
+    s.jar = next_jar
+    match post_res {
         .Some(resp) => {
             let html_opt: Option<str> = try {
                 Option.Some(std.text.from_utf8_slice(resp.body.view_of())?)
@@ -372,8 +365,9 @@ pub fn flush_pending_post(mut s: State) -> bool needs { std.sys.Fs, std.sys.Cloc
             let html = match html_opt { .Some(t) => t, .None => "".clone() }
             let width: u64 = if s.width > 0 { s.width } else { 1000 }
             let now = wall_secs()
-            let (rendered, sh) = render_document_hosted(html, width, resp.url.clone(), now * 1000)
+            let (rendered, sh) = render_document_hosted(html, width, resp.url.clone(), now * 1000, s.view_h)
             s.url = resp.url.clone()
+            s.page_url = resp.url.clone()
             s.doc_url = resp.url.clone()
             s.title = rendered.title
             s.width = rendered.width

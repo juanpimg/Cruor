@@ -1,0 +1,299 @@
+namespace cruor
+
+fn modern_script(body: str) -> js.InterpRun needs { std.sys.Random } {
+    let html = "<html><body><div id='out'></div><script>"
+    html.push(body)
+    html.push("</script></body></html>")
+    let d = parse(html)
+    js.run_scripts_interp(move d, 16u64, 65536u64, 0u64, host_entropy())
+}
+
+test "modern_history: pushState, replaceState and popstate on back/forward" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("var seen = '';")
+        body.push("window.addEventListener('popstate', function (e) { seen = seen + '|' + String(e.state && e.state.n); });")
+        body.push("history.pushState({ n: 1 }, '', '/one');")
+        body.push("history.pushState({ n: 2 }, '', '/two?q=1#h');")
+        body.push("out.setAttribute('len', String(history.length));")
+        body.push("out.setAttribute('path', location.pathname);")
+        body.push("out.setAttribute('search', location.search);")
+        body.push("out.setAttribute('state', String(history.state.n));")
+        body.push("history.back();")
+        body.push("out.setAttribute('backstate', String(history.state.n));")
+        body.push("out.setAttribute('backpath', location.pathname);")
+        body.push("history.forward();")
+        body.push("history.replaceState({ n: 9 }, '', '/three');")
+        body.push("out.setAttribute('rpath', location.pathname);")
+        body.push("out.setAttribute('rlen', String(history.length));")
+        body.push("out.setAttribute('seen', seen);")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "len") == "3"
+        assert w5_attr_by_id(r.ix.dom, "out", "path") == "/two"
+        assert w5_attr_by_id(r.ix.dom, "out", "search") == "?q=1"
+        assert w5_attr_by_id(r.ix.dom, "out", "state") == "2"
+        assert w5_attr_by_id(r.ix.dom, "out", "backstate") == "1"
+        assert w5_attr_by_id(r.ix.dom, "out", "backpath") == "/one"
+        assert w5_attr_by_id(r.ix.dom, "out", "rpath") == "/three"
+        assert w5_attr_by_id(r.ix.dom, "out", "rlen") == "3"
+        assert w5_attr_by_id(r.ix.dom, "out", "seen") == "|1|2"
+    }
+}
+
+test "history.pushState rejects cross-origin URLs (WHATWG HTML §7.2.3)" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("var threw = false;")
+        body.push("try { history.pushState(null, '', 'https://evil.test/'); } catch (e) { threw = (e.name === 'SecurityError'); }")
+        body.push("out.setAttribute('threw', String(threw));")
+        body.push("out.setAttribute('href', location.href);")
+        body.push("history.pushState(null, '', '/safe');")
+        body.push("out.setAttribute('safe', location.pathname);")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "threw") == "true"
+        assert !w5_attr_by_id(r.ix.dom, "out", "href").starts_with("https://evil.test")
+        assert w5_attr_by_id(r.ix.dom, "out", "safe") == "/safe"
+    }
+}
+
+test "FileReader reads Blob and File as text, data URL and bytes (WHATWG File API §8)" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("var f = new File(['hi'], 'a.txt', { type: 'text/plain' });")
+        body.push("var r = new FileReader();")
+        body.push("var events = '';")
+        body.push("r.onloadstart = function () { events += 'start;'; };")
+        body.push("r.onload = function () { events += 'load;'; out.setAttribute('text', r.result); };")
+        body.push("r.onloadend = function () { events += 'end;'; };")
+        body.push("r.readAsText(f);")
+        body.push("out.setAttribute('state', String(r.readyState));")
+        body.push("var r2 = new FileReader(); r2.onload = function () { out.setAttribute('data', r2.result); };")
+        body.push("r2.readAsDataURL(f);")
+        body.push("var r3 = new FileReader(); r3.onload = function () { out.setAttribute('bytes', String(r3.result[0]) + ',' + String(r3.result[1])); };")
+        body.push("r3.readAsArrayBuffer(f);")
+        body.push("out.setAttribute('events', events);")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "text") == "hi"
+        assert w5_attr_by_id(r.ix.dom, "out", "data") == "data:text/plain;base64,aGk="
+        assert w5_attr_by_id(r.ix.dom, "out", "bytes") == "104,105"
+        assert w5_attr_by_id(r.ix.dom, "out", "events") == "start;load;end;"
+    }
+}
+
+test "modern_matchMedia: evaluates viewport queries and fires change events" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("var mq = matchMedia('(min-width: 700px)');")
+        body.push("out.setAttribute('initial', String(mq.matches));")
+        body.push("var changes = 0; mq.addEventListener('change', function (e) { changes = changes + (e.matches ? 1 : 10); });")
+        body.push("__cruor_set_viewport(400, 800);")
+        body.push("out.setAttribute('after', String(mq.matches));")
+        body.push("out.setAttribute('changes', String(changes));")
+        body.push("var portrait = matchMedia('(orientation: portrait)');")
+        body.push("out.setAttribute('portrait', String(portrait.matches));")
+        body.push("__cruor_set_viewport(900, 500);")
+        body.push("out.setAttribute('landscape', String(matchMedia('(orientation: landscape)').matches));")
+        body.push("out.setAttribute('maxw', String(matchMedia('(max-width: 500px)').matches));")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "initial") == "true"
+        assert w5_attr_by_id(r.ix.dom, "out", "after") == "false"
+        assert w5_attr_by_id(r.ix.dom, "out", "changes") == "10"
+        assert w5_attr_by_id(r.ix.dom, "out", "portrait") == "true"
+        assert w5_attr_by_id(r.ix.dom, "out", "landscape") == "true"
+        assert w5_attr_by_id(r.ix.dom, "out", "maxw") == "false"
+    }
+}
+
+test "modern_blob_formdata_clone_crypto: behaviors" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("var b = new Blob(['hello ', 'world'], { type: 'text/plain' });")
+        body.push("out.setAttribute('bsize', String(b.size));")
+        body.push("out.setAttribute('btype', b.type);")
+        body.push("var bt = ''; b.text().then(function (t) { bt = t; });")
+        body.push("var f = new FormData(); f.append('a', '1'); f.append('a', '2'); f.set('b', 'x'); f.append('c', 'y'); f.delete('c');")
+        body.push("out.setAttribute('fg', f.get('a'));")
+        body.push("out.setAttribute('fall', f.getAll('a').length);")
+        body.push("out.setAttribute('fhas', String(f.has('b')) + ':' + String(f.has('c')));")
+        body.push("var src = { a: 1, nested: { arr: [1, 2, 3] } }; var cl = structuredClone(src); cl.nested.arr.push(4); cl.a = 9;")
+        body.push("out.setAttribute('clone', String(src.a) + ':' + String(src.nested.arr.length) + ':' + String(cl.a) + ':' + String(cl.nested.arr.length));")
+        body.push("var rnd = new Uint8Array(16); crypto.getRandomValues(rnd); var same = true; for (var i = 1; i < rnd.length; i++) { if (rnd[i] !== rnd[0]) { same = false; } }")
+        body.push("out.setAttribute('rndlen', String(rnd.length)); out.setAttribute('rndsame', String(same));")
+        body.push("var uuid = crypto.randomUUID(); out.setAttribute('uuidlen', String(uuid.length)); out.setAttribute('uuid4', uuid.charAt(14));")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "bsize") == "11"
+        assert w5_attr_by_id(r.ix.dom, "out", "btype") == "text/plain"
+        assert w5_attr_by_id(r.ix.dom, "out", "fg") == "1"
+        assert w5_attr_by_id(r.ix.dom, "out", "fall") == "2"
+        assert w5_attr_by_id(r.ix.dom, "out", "fhas") == "true:false"
+        assert w5_attr_by_id(r.ix.dom, "out", "clone") == "1:3:9:4"
+        assert w5_attr_by_id(r.ix.dom, "out", "rndlen") == "16"
+        assert w5_attr_by_id(r.ix.dom, "out", "rndsame") == "false"
+        assert w5_attr_by_id(r.ix.dom, "out", "uuidlen") == "36"
+        assert w5_attr_by_id(r.ix.dom, "out", "uuid4") == "4"
+    }
+}
+
+test "modern_canvas: 2d context fills pixels and reads them back" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("var c = document.createElement('canvas'); c.width = 8; c.height = 4;")
+        body.push("var ctx = c.getContext('2d');")
+        body.push("ctx.fillStyle = '#ff0000'; ctx.fillRect(1, 1, 2, 2);")
+        body.push("var img = ctx.getImageData(0, 0, 8, 4);")
+        body.push("var p = (1 * 8 + 1) * 4; var q = (1 * 8 + 3) * 4;")
+        body.push("out.setAttribute('px', img.data[p] + ',' + img.data[p+1] + ',' + img.data[p+3]);")
+        body.push("out.setAttribute('outside', img.data[q] + ',' + img.data[q+3]);")
+        body.push("ctx.clearRect(1, 1, 1, 1); var img2 = ctx.getImageData(1, 1, 1, 1);")
+        body.push("out.setAttribute('cleared', String(img2.data[3]));")
+        body.push("out.setAttribute('w', String(c.width));")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "px") == "255,0,255"
+        assert w5_attr_by_id(r.ix.dom, "out", "outside") == "0,0"
+        assert w5_attr_by_id(r.ix.dom, "out", "cleared") == "0"
+        assert w5_attr_by_id(r.ix.dom, "out", "w") == "8"
+    }
+}
+
+test "modern_websocket: policy queue, open, message, send and close" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("var ws = new WebSocket('ws://example.test/sock');")
+        body.push("out.setAttribute('initial', String(ws.readyState));")
+        body.push("var q = JSON.parse(__cruor_take_websockets_json());")
+        body.push("out.setAttribute('queued', q.length + ':' + q[0].url);")
+        body.push("var events = '';")
+        body.push("ws.onopen = function () { events = events + 'open:'; };")
+        body.push("ws.onmessage = function (e) { events = events + 'msg=' + e.data + ':'; };")
+        body.push("ws.onclose = function (e) { events = events + 'close=' + e.code; };")
+        body.push("__cruor_websocket_open(q[0].id, 'chat'); ws.send('hi');")
+        body.push("var sends = JSON.parse(__cruor_take_websocket_sends_json()); out.setAttribute('send', sends[0].data);")
+        body.push("__cruor_websocket_message(q[0].id, 'pong');")
+        body.push("ws.close(1001, 'bye'); var c = JSON.parse(__cruor_take_websocket_sends_json())[0]; out.setAttribute('closemsg', String(c.close) + ':' + c.code);")
+        body.push("__cruor_websocket_close(q[0].id, 1001, 'bye', true);")
+        body.push("out.setAttribute('events', events); out.setAttribute('protocol', ws.protocol); out.setAttribute('state', String(ws.readyState));")
+        body.push("var denied = false; globalThis.__cruor_websocket_policy = 'deny'; try { new WebSocket('ws://x.test/'); } catch (e) { denied = true; }")
+        body.push("out.setAttribute('denied', String(denied));")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "initial") == "0"
+        assert w5_attr_by_id(r.ix.dom, "out", "queued") == "1:ws://example.test/sock"
+        assert w5_attr_by_id(r.ix.dom, "out", "send") == "hi"
+        assert w5_attr_by_id(r.ix.dom, "out", "closemsg") == "true:1001"
+        assert w5_attr_by_id(r.ix.dom, "out", "events") == "open:msg=pong:close=1001"
+        assert w5_attr_by_id(r.ix.dom, "out", "protocol") == "chat"
+        assert w5_attr_by_id(r.ix.dom, "out", "state") == "3"
+        assert w5_attr_by_id(r.ix.dom, "out", "denied") == "true"
+    }
+}
+
+test "modern_observers: MutationObserver records childList, attributes and characterData" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("var target = document.createElement('div'); out.appendChild(target);")
+        body.push("var kinds = []; var mo = new MutationObserver(function (records) {")
+        body.push("  for (var i = 0; i < records.length; i++) { kinds.push(records[i].type + (records[i].attributeName ? ':' + records[i].attributeName : '')); }")
+        body.push("  out.setAttribute('kinds', kinds.join(',')); });")
+        body.push("mo.observe(target, { childList: true, attributes: true, characterData: true, subtree: true, attributeOldValue: true });")
+        body.push("var kid = document.createElement('span'); target.appendChild(kid);")
+        body.push("target.setAttribute('data-x', '1');")
+        body.push("kid.textContent = 'hello';")
+        body.push("var txt = document.createTextNode('a'); target.appendChild(txt); txt.textContent = 'b';")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        let kinds = w5_attr_by_id(r.ix.dom, "out", "kinds")
+        assert kinds.contains("childList")
+        assert kinds.contains("attributes:data-x")
+        assert kinds.contains("characterData")
+    }
+}
+
+test "modern_geometry: computed style, rects, ResizeObserver and IntersectionObserver" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("out.setAttribute('style', 'width: 120px; height: 40px; left: 10px; top: 20px; color: rgb(1, 2, 3);');")
+        body.push("var cs = getComputedStyle(out);")
+        body.push("out.setAttribute('cs', cs.getPropertyValue('width') + ':' + cs.width + ':' + cs.color);")
+        body.push("var r = out.getBoundingClientRect();")
+        body.push("out.setAttribute('rect', r.left + ',' + r.top + ',' + r.width + ',' + r.height);")
+        body.push("var roSize = ''; var ro = new ResizeObserver(function (es) { roSize = es[0].contentRect.width + 'x' + es[0].contentRect.height; }); ro.observe(out);")
+        body.push("var ioIn = ''; var io = new IntersectionObserver(function (es) { ioIn = String(es[0].isIntersecting) + ':' + es[0].intersectionRatio; });")
+        body.push("var far = document.createElement('div'); far.setAttribute('style', 'width: 50px; height: 50px; left: 900px; top: 10px;'); out.appendChild(far);")
+        body.push("io.observe(far);")
+        body.push("Promise.resolve().then(function () {")
+        body.push("  out.setAttribute('ro', roSize); out.setAttribute('io1', ioIn);")
+        body.push("  far.setAttribute('style', 'width: 50px; height: 50px; left: 10px; top: 10px;');")
+        body.push("  return Promise.resolve();")
+        body.push("}).then(function () { Promise.resolve().then(function () { out.setAttribute('io2', ioIn); }); });")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "cs") == "120px:120px:rgb(1, 2, 3)"
+        assert w5_attr_by_id(r.ix.dom, "out", "rect") == "10,20,120,40"
+        assert w5_attr_by_id(r.ix.dom, "out", "ro") == "120x40"
+        assert w5_attr_by_id(r.ix.dom, "out", "io1") == "false:0"
+        assert w5_attr_by_id(r.ix.dom, "out", "io2") == "true:1"
+    }
+}
+
+test "modern_custom_elements: define, connectedCallback, attributeChangedCallback and shadow root" {
+    provide { std.sys.Random.Live } {
+        let body = ""
+        body.push("var out = document.getElementById('out');")
+        body.push("class XCard extends HTMLElement {")
+        body.push("  static get observedAttributes() { return ['label']; }")
+        body.push("  connectedCallback() { var s = this.attachShadow({ mode: 'open' }); s.innerHTML = '<span>card</span>'; this.setAttribute('connected', 'yes'); }")
+        body.push("  attributeChangedCallback(n, o, v) { this.setAttribute('changed', n + '=' + v); }")
+        body.push("}")
+        body.push("customElements.define('x-card', XCard);")
+        body.push("var card = document.createElement('x-card'); card.setAttribute('label', 'hi'); out.appendChild(card);")
+        body.push("out.setAttribute('defined', String(customElements.get('x-card') === XCard));")
+        body.push("out.setAttribute('connected', card.getAttribute('connected'));")
+        body.push("out.setAttribute('changed', card.getAttribute('changed'));")
+        body.push("out.setAttribute('shadow', String(card.shadowRoot !== null) + ':' + card.shadowRoot.innerHTML);")
+        body.push("var closed = document.createElement('div'); var cs = closed.attachShadow({ mode: 'closed' }); cs.innerHTML = '<b>x</b>';")
+        body.push("out.setAttribute('closed', String(closed.shadowRoot) + ':' + cs.innerHTML);")
+        let r = modern_script(body)
+        assert r.errors.len() == 0u64
+        assert w5_attr_by_id(r.ix.dom, "out", "defined") == "true"
+        assert w5_attr_by_id(r.ix.dom, "out", "connected") == "yes"
+        assert w5_attr_by_id(r.ix.dom, "out", "changed") == "label=hi"
+        assert w5_attr_by_id(r.ix.dom, "out", "shadow") == "true:<span>card</span>"
+        assert w5_attr_by_id(r.ix.dom, "out", "closed") == "null:<b>x</b>"
+    }
+}
+
+test "modern_crypto: OS entropy is unpredictable and fails closed when absent" {
+    provide { std.sys.Random.Live } {
+    let body = ""
+    body.push("var out = document.getElementById('out');")
+    body.push("var a = new Uint8Array(16); crypto.getRandomValues(a);")
+    body.push("var u = crypto.randomUUID(); var j = ''; for (var k = 0; k < a.length; k++) { j += (k ? ',' : '') + a[k]; }")
+    body.push("out.setAttribute('bytes', j); out.setAttribute('uuid', u);")
+    let r1 = modern_script(body)
+    let r2 = modern_script(body)
+    assert r1.errors.len() == 0u64
+    assert r2.errors.len() == 0u64
+    assert w5_attr_by_id(r1.ix.dom, "out", "bytes") != w5_attr_by_id(r2.ix.dom, "out", "bytes")
+    assert w5_attr_by_id(r1.ix.dom, "out", "uuid") != w5_attr_by_id(r2.ix.dom, "out", "uuid")
+    let html = "<html><body><div id='out'></div><script>var a = new Uint8Array(4); var threw = false; try { crypto.getRandomValues(a); } catch (e) { threw = true; } document.getElementById('out').setAttribute('threw', String(threw));</script></body></html>"
+    let d = parse(html)
+    let r0 = js.run_scripts_interp(move d, 16u64, 65536u64, 0u64)
+    assert r0.errors.len() == 0u64
+    assert w5_attr_by_id(r0.ix.dom, "out", "threw") == "true"
+    }
+}

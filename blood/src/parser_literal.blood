@@ -3,7 +3,7 @@ namespace js
 // Literals: function expressions, array literals with spread and object
 // literals with spread/accessors/shorthand.
 
-fn Parser.parse_function_expr(mut p: Parser) -> Expr {
+fn Parser.parse_function_expr(mut p: Parser, is_async: bool) -> Expr {
     p.eat_word("function")
     let generator = p.eat(.Star)
     let name = ""
@@ -11,12 +11,15 @@ fn Parser.parse_function_expr(mut p: Parser) -> Expr {
         name = p.text()
         p.pos += 1
     }
+    let saved_no_in = p.no_in
+    p.no_in = false
     let pl = p.parse_params()
     let outer_gen = p.in_generator
     p.in_generator = generator
     let body = p.parse_block()
     p.in_generator = outer_gen
-    Expr.Func(name, pl.params, prologue_then(pl.prologue, body), generator)
+    p.no_in = saved_no_in
+    Expr.Func(name, pl.params, prologue_then(pl.prologue, body), generator, is_async)
 }
 
 fn Parser.parse_array_literal(mut p: Parser) -> Expr {
@@ -63,14 +66,21 @@ fn Parser.parse_object_literal(mut p: Parser) -> Expr {
             }
             continue
         }
-        // Computed key: { [expr]: value }.
+        // Computed key: { [expr]: value } or computed method { [expr]() {} }.
         if p.check(.LBracket) {
             p.pos += 1
             let key_e = p.parse_assignment()
             p.expect(.RBracket)
-            p.expect(.Colon)
-            let val_e = p.parse_assignment()
-            entries.push(PropDef.Computed(key_e, val_e))
+            if p.check(.LParen) {
+                let pl = p.parse_params()
+                let body = p.parse_block()
+                let fn_e = Expr.Func("", pl.params, prologue_then(pl.prologue, body), false, false)
+                entries.push(PropDef.Computed(key_e, fn_e))
+            } else {
+                p.expect(.Colon)
+                let val_e = p.parse_assignment()
+                entries.push(PropDef.Computed(key_e, val_e))
+            }
             let more = p.eat(.Comma)
             if !more {
                 break
@@ -79,7 +89,15 @@ fn Parser.parse_object_literal(mut p: Parser) -> Expr {
         }
         // `get x() {}` / `set x(v) {}` accessors, but not `{ get: 1 }`.
         let kind: u64 = 0
-        if p.kind() == .Ident {
+        let method_async = false
+        if p.word("async") {
+            let next = p.peek_kind(1)
+            if next == .Ident || next == .Str || next == .Number || next == .Star {
+                p.pos += 1
+                method_async = true
+            }
+        }
+        if p.kind() == .Ident && !method_async {
             let w = p.text()
             let next = p.peek_kind(1)
             let named = next == .Ident || next == .Str || next == .Number
@@ -105,7 +123,7 @@ fn Parser.parse_object_literal(mut p: Parser) -> Expr {
         if kind != 0 {
             let pl = p.parse_params()
             let body = p.parse_block()
-            let f = Expr.Func("", pl.params, prologue_then(pl.prologue, body), false)
+            let f = Expr.Func("", pl.params, prologue_then(pl.prologue, body), false, false)
             if kind == 1 {
                 entries.push(PropDef.Getter(key, f))
             } else {
@@ -118,7 +136,7 @@ fn Parser.parse_object_literal(mut p: Parser) -> Expr {
             p.in_generator = generator
             let body = p.parse_block()
             p.in_generator = outer_gen
-            entries.push(PropDef.Key(key, Expr.Func("", pl.params, prologue_then(pl.prologue, body), generator)))
+            entries.push(PropDef.Key(key, Expr.Func("", pl.params, prologue_then(pl.prologue, body), generator, method_async)))
         } else if p.check(.Comma) || p.check(.RBrace) {
             // Shorthand: { a } means { a: a }.
             entries.push(PropDef.Key(key.clone(), Expr.Ident(key)))

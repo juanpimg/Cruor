@@ -14,10 +14,11 @@ namespace cruor
 // calls `ScriptHost.run_due` on each frame.
 
 /// Maximum number of inline scripts executed per document.
-pub const W5_MAX_SCRIPTS: u64 = 64
+pub const W5_MAX_SCRIPTS: u64 = 10_000
 
-/// Maximum cumulative inline script source bytes executed per document (1 MiB).
-pub const W5_MAX_SCRIPT_BYTES: u64 = 1_048_576
+// Budgets: inline sources are bounded by the page size (capped at
+// W5_MAX_SCRIPT_BYTES); external sources use js.EXT_SCRIPT_* instead.
+pub const W5_MAX_SCRIPT_BYTES: u64 = 8_388_608
 
 // --- stateful host for the browser shell -----------------------------------
 
@@ -30,20 +31,27 @@ pub struct ScriptHost {
     pub dcl_fired: u64,
     /// Audit R2 #22: DOMContentLoaded is dispatched at most once per host.
     pub dcl_dispatched: bool = false,
+    /// CSP header of the loaded document ("" when absent; meta policies are
+    /// read from the DOM by the CSP layer).
+    pub csp: str = "",
+    /// Final page URL for CSP 'self' / source matching.
+    pub page_url: str = "",
+    /// Every uncaught script error of the load, in order (`error` is the first).
+    pub errors: Vec<str> = [],
 }
 
 /// Parses nothing: runs the inline `<script>` elements already in `d` under
 /// the given deterministic clock (ms), keeping `ix` alive for timers/events.
-pub fn ScriptHost.new(move d: Dom, now_ms: u64) -> ScriptHost {
-    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, W5_MAX_SCRIPT_BYTES, now_ms)
+pub fn ScriptHost.new(move d: Dom, now_ms: u64, entropy: Vec<u8> = []) -> ScriptHost {
+    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, W5_MAX_SCRIPT_BYTES, now_ms, entropy)
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
-    ScriptHost { ix: out.ix, scripts_run: out.count, error, dcl_fired: 0, dcl_dispatched: false }
+    ScriptHost { ix: out.ix, scripts_run: out.count, error, dcl_fired: 0, dcl_dispatched: false, errors: out.errors.clone() }
 }
 
 /// Convenience for hosts that start from raw HTML bytes.
-pub fn ScriptHost.from_html(html: str, now_ms: u64) -> ScriptHost {
+pub fn ScriptHost.from_html(html: str, now_ms: u64, entropy: Vec<u8> = []) -> ScriptHost {
     let d = parse(html)
-    let sh = ScriptHost.new(move d, now_ms)
+    let sh = ScriptHost.new(move d, now_ms, entropy)
     sh.dispatch_dom_content_loaded()
 }
 
@@ -55,6 +63,7 @@ pub fn ScriptHost.dispatch_dom_content_loaded(move sh: ScriptHost) -> ScriptHost
     let count = sh.scripts_run
     let error = sh.error.clone()
     let dcl_before = sh.dcl_fired
+    let errors = sh.errors.clone()
     let d = ix.dom.clone()
     let (ix2, fired) = js.dispatch_dom_content_loaded(mut ix, d)
     ScriptHost {
@@ -63,6 +72,7 @@ pub fn ScriptHost.dispatch_dom_content_loaded(move sh: ScriptHost) -> ScriptHost
         error,
         dcl_fired: dcl_before + fired,
         dcl_dispatched: true,
+        errors,
     }
 }
 
@@ -76,6 +86,12 @@ pub fn ScriptHost.run_due(move sh: ScriptHost, now_ms: u64) -> (ScriptHost, Vec<
 /// Whether any timer callback is still pending (for frame/sleep decisions).
 pub fn ScriptHost.has_timers(sh: ScriptHost) -> bool {
     sh.ix.timers_pending()
+}
+
+/// Tells the page its viewport changed: innerWidth/innerHeight, matchMedia
+/// listeners and the `resize` event (CSSOM View §13.1). No-op when unchanged.
+pub fn script_resize(mut sh: ScriptHost, width: u64, view_h: u64) {
+    let _ = sh.ix.run_source("if (window.innerWidth !== ${width} || window.innerHeight !== ${view_h}) { __cruor_set_viewport(${width}, ${view_h}); window.dispatchEvent(new Event('resize')); }".clone())
 }
 
 /// Current DOM arena, for style/layout/paint after the script run.
@@ -95,11 +111,11 @@ pub fn dispatch_dom_content_loaded(mut ix: js.Interp, d: Dom) -> (js.Interp, u64
 ///
 /// Returns the mutated Dom, the number of scripts executed, and the first
 /// thrown error rendered as a string ("" when no script failed).
-pub fn run_document_scripts(move d: Dom, html: str) -> (Dom, u64, str) {
+pub fn run_document_scripts(move d: Dom, html: str, entropy: Vec<u8> = []) -> (Dom, u64, str) {
     // Script text originates in `html`, so its length bounds the total inline
     // source bytes; cap both by the document size and by W5_MAX_SCRIPT_BYTES.
     let cap = if html.len() < W5_MAX_SCRIPT_BYTES { html.len() } else { W5_MAX_SCRIPT_BYTES }
-    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, cap, 0)
+    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, cap, 0, entropy)
     let count = out.count
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
     let ix = out.ix
@@ -125,25 +141,81 @@ pub fn render_document_hosted_with_externals(
     base: str,
     now_ms: u64,
     external_sources: Vec<(str, str)>,
+    entropy: Vec<u8> = [],
 ) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
-    let d = parse(html)
+    render_document_hosted_with_externals_init_csp(
+        html, width, base, now_ms, external_sources, "".clone(), "".clone(), "".clone(), DEFAULT_VIEWPORT_HEIGHT, entropy,
+    )
+}
+
+pub fn render_document_hosted_with_externals_init(
+    html: str,
+    width: u64,
+    base: str,
+    now_ms: u64,
+    external_sources: Vec<(str, str)>,
+    init_script: str,
+    entropy: Vec<u8> = [],
+) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
+    render_document_hosted_with_externals_init_csp(
+        html, width, base, now_ms, external_sources, init_script, "".clone(), "".clone(), DEFAULT_VIEWPORT_HEIGHT, entropy,
+    )
+}
+
+pub fn render_document_hosted_with_externals_csp(
+    html: str,
+    width: u64,
+    base: str,
+    now_ms: u64,
+    external_sources: Vec<(str, str)>,
+    csp_header: str,
+    page_url: str,
+    view_h: u64 = DEFAULT_VIEWPORT_HEIGHT,
+    entropy: Vec<u8> = [],
+) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
+    render_document_hosted_with_externals_init_csp(
+        html, width, base, now_ms, external_sources, "".clone(), csp_header, page_url, view_h, entropy,
+    )
+}
+
+pub fn render_document_hosted_with_externals_init_csp(
+    html: str,
+    width: u64,
+    base: str,
+    now_ms: u64,
+    external_sources: Vec<(str, str)>,
+    init_script: str,
+    csp_header: str,
+    page_url: str,
+    view_h: u64 = DEFAULT_VIEWPORT_HEIGHT,
+    entropy: Vec<u8> = [],
+) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
+    let d0 = parse(html)
+    let csp = csp_from_header_and_dom(csp_header.clone(), d0.clone())
+    let d = csp_filter_dom(move d0, csp.clone(), page_url.clone())
     let cap = if html.len() < W5_MAX_SCRIPT_BYTES { html.len() } else { W5_MAX_SCRIPT_BYTES }
-    let out = js.run_scripts_interp_with_externals(move d, W5_MAX_SCRIPTS, cap, now_ms, external_sources)
+    // The page sees the same viewport as CSS and layout.
+    let init = "__cruor_set_viewport(${width}, ${view_h});\n${init_script}".clone()
+    let out = js.run_scripts_interp_with_externals_init(
+        move d, W5_MAX_SCRIPTS, cap, now_ms, external_sources, init,
+        csp_header.clone(), page_url.clone(), entropy,
+    )
     let count = out.count
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
-    let sh = ScriptHost { ix: out.ix, scripts_run: count, error, dcl_fired: 0, dcl_dispatched: false }
+    let sh = ScriptHost { ix: out.ix, scripts_run: count, error, dcl_fired: 0, dcl_dispatched: false, csp: csp_header.clone(), page_url: page_url.clone(), errors: out.errors.clone() }
     let sh = sh.dispatch_dom_content_loaded()
-    let d = sh.ix.dom.clone()
-    let rendered = finish_render(d, width, base, sh.scripts_run, sh.error.clone())
+    let dom_after = sh.ix.dom.clone()
+    let d = csp_filter_dom(move dom_after, csp, page_url.clone())
+    let rendered = finish_render(d, width, base, sh.scripts_run, sh.error.clone(), csp_header.clone(), page_url, view_h, Option.Some(sh.clone()))
     (rendered, sh)
 }
 
 /// Runs inline scripts with the host's wall clock, dispatches DOMContentLoaded
 /// once, paints the document and returns both the render and the live host.
 /// Audit R2 #9: keeps the interpreter alive so `--ui` can drive timers.
-pub fn render_document_hosted(html: str, width: u64, base: str, now_ms: u64) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
+pub fn render_document_hosted(html: str, width: u64, base: str, now_ms: u64, view_h: u64 = DEFAULT_VIEWPORT_HEIGHT, entropy: Vec<u8> = []) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     let none_ext: Vec<(str, str)> = []
-    render_document_hosted_with_externals(html, width, base, now_ms, none_ext)
+    render_document_hosted_with_externals_csp(html, width, base, now_ms, none_ext, "".clone(), "".clone(), view_h, entropy)
 }
 
 /// Repaints the document carried by `s.script_host` after script-driven DOM
@@ -155,13 +227,14 @@ fn refresh_scripted_document(mut s: State, fired: u64) needs { std.sys.Fs } {
     }
     let d = sh.ix.dom.clone()
     let width = if s.view_w > 0 { s.view_w } else if s.width > 0 { s.width } else { 1000 }
-    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone())
+    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone(), s.view_h, Option.Some(sh.clone()))
     s.width = rendered.width
     s.height = rendered.height
     s.pixels = rendered.pixels
     s.links = rendered.links
     s.controls = rendered.controls
     s.hit_boxes = rendered.hit_boxes
+    s.extras.runs = rendered.runs
     s.title = rendered.title
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
@@ -171,19 +244,22 @@ fn refresh_scripted_document(mut s: State, fired: u64) needs { std.sys.Fs } {
 /// Immediately re-runs style, layout, paint, links and form controls from the
 /// live `s.script_host` DOM after a UI/DOM mutation (reactive reflow/repaint).
 pub fn relayout_script_dom(mut s: State) needs { std.sys.Fs } {
-    let sh = match s.script_host {
+    let sh = match s.script_host.clone() {
         .Some(x) => x,
         .None => return,
     }
-    let d = sh.ix.dom.clone()
     let width = if s.view_w > 0 { s.view_w } else if s.width > 0 { s.width } else { 1000 }
-    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone())
+    script_resize(mut sh, width, s.view_h)
+    s.script_host = .Some(sh.clone())
+    let d = sh.ix.dom.clone()
+    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone(), s.view_h, Option.Some(sh.clone()))
     s.width = rendered.width
     s.height = rendered.height
     s.pixels = rendered.pixels
     s.links = rendered.links
     s.controls = rendered.controls
     s.hit_boxes = rendered.hit_boxes
+    s.extras.runs = rendered.runs
     s.title = rendered.title
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true

@@ -141,6 +141,42 @@ AbortController.prototype.abort = function (reason) {
 var __cruor_fetch_seq = 0;
 var __cruor_pending_fetches = [];
 var __cruor_fetch_resolvers = {};
+var __cruor_storage_dirty = false;
+function __cruor_storage_mark_saved() { __cruor_storage_dirty = false; }
+function __cruor_is_forbidden_request_header(name) {
+  var n = String(name).toLowerCase();
+  if (n === 'accept-charset' || n === 'accept-encoding' || n === 'access-control-request-headers'
+    || n === 'access-control-request-method' || n === 'connection' || n === 'content-length'
+    || n === 'cookie' || n === 'cookie2' || n === 'date' || n === 'dnt' || n === 'expect'
+    || n === 'host' || n === 'keep-alive' || n === 'origin' || n === 'referer'
+    || n === 'set-cookie' || n === 'te' || n === 'trailer' || n === 'transfer-encoding'
+    || n === 'upgrade' || n === 'user-agent' || n === 'via') { return true; }
+  if (n.indexOf('proxy-') === 0 || n.indexOf('sec-') === 0) { return true; }
+  return false;
+}
+function __cruor_collect_headers(h) {
+  var out = [];
+  if (!h || typeof h !== 'object') { return out; }
+  var pairs = [];
+  if (h._map && typeof h._map === 'object') {
+    var hks = Object.keys(h._map);
+    for (var i = 0; i < hks.length; i++) { pairs.push([hks[i], h._map[hks[i]]]); }
+  } else if (typeof h.length === 'number') {
+    for (var j = 0; j < h.length; j++) {
+      var p = h[j];
+      if (p && typeof p.length === 'number' && p.length >= 2) { pairs.push([p[0], p[1]]); }
+    }
+  } else {
+    var ks = Object.keys(h);
+    for (var k = 0; k < ks.length; k++) { pairs.push([ks[k], h[ks[k]]]); }
+  }
+  for (var m = 0; m < pairs.length; m++) {
+    var name = String(pairs[m][0]).trim().toLowerCase();
+    if (name.length === 0 || __cruor_is_forbidden_request_header(name)) { continue; }
+    out.push([name, String(pairs[m][1])]);
+  }
+  return out;
+}
 function fetch(url, init) {
   var opts = init || {};
   if (typeof globalThis.__cruor_fetch_handler === 'function') {
@@ -151,15 +187,28 @@ function fetch(url, init) {
   var method = opts.method === undefined ? 'GET' : String(opts.method).toUpperCase();
   var body = opts.body === undefined || opts.body === null ? '' : String(opts.body);
   var creds = opts.credentials === undefined ? 'same-origin' : String(opts.credentials);
+  var headers = __cruor_collect_headers(opts.headers);
+  // shortcut: fetch init mode/redirect/signal ignored (1 option each, credentials without cookie jar);
+  // raise when shell --ui wires FetchRequest.mode/redirect/signal + CookieJar into host_pump_fetches_on.
   return new Promise(function (resolve, reject) {
     __cruor_fetch_resolvers[String(id)] = { res: resolve, rej: reject };
-    __cruor_pending_fetches.push({ id: id, url: String(url), method: method, body: body, credentials: creds });
+    __cruor_pending_fetches.push({ id: id, url: String(url), method: method, body: body, credentials: creds, headers: headers });
   });
 }
 function __cruor_take_fetches_json() {
   var copy = __cruor_pending_fetches;
   __cruor_pending_fetches = [];
   return JSON.stringify(copy);
+}
+function __cruor_peek_fetches_json() {
+  return JSON.stringify(__cruor_pending_fetches);
+}
+function __cruor_drop_fetch(id) {
+  var out = [];
+  for (var i = 0; i < __cruor_pending_fetches.length; i++) {
+    if (__cruor_pending_fetches[i].id !== id) { out.push(__cruor_pending_fetches[i]); }
+  }
+  __cruor_pending_fetches = out;
 }
 function __cruor_settle_fetch(id, ok, status, statusText, url, body, headersObj) {
   var key = String(id);
@@ -192,6 +241,15 @@ function __cruor_import_storage(jsonStr) {
     }
   } catch (e) {}
 }
+if (typeof localStorage === 'object' && localStorage && !localStorage.__cruor_tracked) {
+  localStorage.__cruor_tracked = true;
+  var __cruor_ls_set = localStorage.setItem;
+  var __cruor_ls_remove = localStorage.removeItem;
+  var __cruor_ls_clear = localStorage.clear;
+  localStorage.setItem = function (k, v) { var r = __cruor_ls_set(k, v); __cruor_storage_dirty = true; return r; };
+  localStorage.removeItem = function (k) { var r = __cruor_ls_remove(k); __cruor_storage_dirty = true; return r; };
+  localStorage.clear = function () { var r = __cruor_ls_clear(); __cruor_storage_dirty = true; return r; };
+}
 "#
 
 fn web_apis_extra_present(ix: Interp) -> bool {
@@ -207,6 +265,9 @@ pub fn Interp.install_web_apis_extra(mut ix: Interp) {
     if web_apis_extra_present(ix) { return }
     let _ = ix.run_source(WEB_APIS_EXTRA_BOOTSTRAP)
     ix.install_web_apis_dom()
+    ix.install_web_apis_custom()
+    ix.install_web_apis_modern()
+    ix.install_web_apis_globals()
 }
 
 /// Evaluates `js_expr` and returns its string result ("" on non-string/error).
