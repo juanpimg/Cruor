@@ -40,6 +40,10 @@ pub fn mcp_tools_dispatch(move srv: McpServer, params: JsonVal) -> (McpServer, M
             }
         }
     }
+    let reads_page = name == "look" || name == "screenshot" || name == "audit" || name.starts_with("extract_")
+    if reads_page && srv.sess.host.is_none() {
+        return (move srv, mcp_call_ok(mcp_content("${name}: no document open", Option.None, true)))
+    }
     match name {
         "open" => mcp_tool_open(move srv, args),
         "navigate" => mcp_tool_open(move srv, args),
@@ -134,16 +138,23 @@ pub fn mcp_tool_do(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
     (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
 }
 
-pub fn mcp_tool_look(move srv: McpServer) -> (McpServer, McpCall) {
+/// PNG of the live document as it is now, laid out at the session viewport.
+fn mcp_page_png(sess: AgentSession) -> Option<str> needs { std.sys.Fs } {
+    let host = match sess.host.clone() { .Some(h) => h, .None => return .None }
+    let base = if sess.st.doc_url.len() > 0 { sess.st.doc_url.clone() } else { sess.st.url.clone() }
+    let r = finish_render(host.ix.dom.clone(), sess.st.view_w, base, host.scripts_run, host.error.clone(), host.csp.clone(), host.page_url.clone(), sess.st.view_h)
+    if r.width == 0 || r.height == 0 { return .None }
+    let png = encode_png(r.width, r.height, r.pixels.view_of())
+    .Some(mcp_base64(png.view_of()))
+}
+
+pub fn mcp_tool_look(move srv: McpServer) -> (McpServer, McpCall) needs { std.sys.Fs } {
     let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "snapshot", error: "" }
     let (next, out) = agent_dom_step(move srv.sess, step)
     srv.sess = move next
-    let png: Option<str> = if srv.sess.st.width > 0 && srv.sess.st.height > 0
-        && srv.sess.st.pixels.len() == srv.sess.st.width * srv.sess.st.height * 4 {
-        let png = encode_png(srv.sess.st.width, srv.sess.st.height, srv.sess.st.pixels.view_of())
-        Option.Some(mcp_base64(png.view_of()))
-    } else { Option.None }
-    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), png, !out.ok)))
+    let png = mcp_page_png(srv.sess.clone())
+    let failed = !out.ok || png.is_none()
+    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), png, failed)))
 }
 
 pub fn mcp_tool_eval(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
@@ -225,16 +236,12 @@ pub fn mcp_tool_wait(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
     (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
 }
 
-pub fn mcp_tool_select(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
-    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+pub fn mcp_tool_select(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
     let target = mcp_str_field(args.clone(), ["target"])
     let value = mcp_str_field(args, ["value"])
     match (target, value) {
         (.Some(t), .Some(v)) => {
-            // shortcut: no dedicated select step in AgentCmd; reuse Fill to set
-            // the element's value attribute, subir when agent_cli gains Select.
-            let step = AgentStep { cmd: .Fill, arg1: t.clone(), arg2: v.clone(), raw: "select ${t} ${v}", error: "" }
-            let (next, out) = agent_exec_step(move srv.sess, step)
+            let (next, out) = agent_select_step(move srv.sess, t, v)
             srv.sess = move next
             (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
         }
@@ -242,18 +249,11 @@ pub fn mcp_tool_select(move srv: McpServer, args: JsonVal) -> (McpServer, McpCal
     }
 }
 
-pub fn mcp_tool_hover(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
-    needs { std.sys.Fs, std.sys.Clock, http.Client } {
+pub fn mcp_tool_hover(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
     match mcp_str_field(args, ["target"]) {
         .None => (move srv, mcp_call_err(MCP_ERR_PARAMS, "hover requires a 'target' string")),
-        .Some(target) => {
-            // shortcut: no hover step in AgentCmd; snapshot to keep session
-            // alive without side effects, subir when agent_cli gains Hover.
-            let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "hover ${target}", error: "" }
-            let (next, out) = agent_dom_step(move srv.sess, step)
-            srv.sess = move next
-            (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), Option.None, !out.ok)))
-        }
+        // shortcut: no pointer state or :hover styling yet, raise with them.
+        .Some(_) => (move srv, mcp_call_ok(mcp_content("hover: not supported", Option.None, true))),
     }
 }
 
@@ -261,12 +261,12 @@ pub fn mcp_tool_audit(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall
     needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let _ = args
     let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
-    let width = if srv.sess.st.width > 0 { srv.sess.st.width } else { 1000u64 }
+    let width = srv.sess.st.view_w
     let base = if srv.sess.st.doc_url.len() > 0 { srv.sess.st.doc_url.clone() }
         else if srv.sess.st.url.len() > 0 { srv.sess.st.url.clone() }
         else { ".".clone() }
-    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, 600)))
-    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, 600))
+    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, srv.sess.st.view_h)))
+    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, srv.sess.st.view_h))
     let issues = audit_page(doc, styles, width)
     let text = render_audit(issues)
     (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
@@ -275,12 +275,12 @@ pub fn mcp_tool_audit(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall
 pub fn mcp_tool_extract_text(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
     needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
-    let width = if srv.sess.st.width > 0 { srv.sess.st.width } else { 1000u64 }
+    let width = srv.sess.st.view_w
     let base = if srv.sess.st.doc_url.len() > 0 { srv.sess.st.doc_url.clone() }
         else if srv.sess.st.url.len() > 0 { srv.sess.st.url.clone() }
         else { ".".clone() }
-    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, 600)))
-    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, 600))
+    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, srv.sess.st.view_h)))
+    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, srv.sess.st.view_h))
     let base_url = mcp_str_field(args.clone(), ["base_url"]) ?? srv.sess.st.url.clone()
     let max_chars = EXTRACT_DEFAULT_MAX_CHARS
     match mcp_int_arg(args.clone(), ["max_chars", "max_bytes"]) {
@@ -295,12 +295,12 @@ pub fn mcp_tool_extract_text(move srv: McpServer, args: JsonVal) -> (McpServer, 
 pub fn mcp_tool_extract_markdown(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall)
     needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let doc = match srv.sess.host.clone() { .Some(h) => h.ix.dom.clone(), .None => parse("") }
-    let width = if srv.sess.st.width > 0 { srv.sess.st.width } else { 1000u64 }
+    let width = srv.sess.st.view_w
     let base = if srv.sess.st.doc_url.len() > 0 { srv.sess.st.doc_url.clone() }
         else if srv.sess.st.url.len() > 0 { srv.sess.st.url.clone() }
         else { ".".clone() }
-    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, 600)))
-    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, 600))
+    let rules = parse_stylesheet(load_sheet_with_imports(doc.clone(), base, Viewport.new(width, srv.sess.st.view_h)))
+    let styles = compute_all_vp(doc.clone(), rules, Viewport.new(width, srv.sess.st.view_h))
     let base_url = mcp_str_field(args.clone(), ["base_url"]) ?? srv.sess.st.url.clone()
     let max_chars = EXTRACT_DEFAULT_MAX_CHARS
     match mcp_int_arg(args.clone(), ["max_chars", "max_bytes"]) {
@@ -350,15 +350,7 @@ pub fn mcp_tool_extract_tables(move srv: McpServer, args: JsonVal) -> (McpServer
     (move srv, mcp_call_ok(mcp_content(text, Option.None, false)))
 }
 
-pub fn mcp_tool_screenshot(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) {
+pub fn mcp_tool_screenshot(move srv: McpServer, args: JsonVal) -> (McpServer, McpCall) needs { std.sys.Fs } {
     let _ = args
-    let step = AgentStep { cmd: .Snapshot, arg1: "", arg2: "", raw: "snapshot", error: "" }
-    let (next, out) = agent_dom_step(move srv.sess, step)
-    srv.sess = move next
-    let png: Option<str> = if srv.sess.st.width > 0 && srv.sess.st.height > 0
-        && srv.sess.st.pixels.len() == srv.sess.st.width * srv.sess.st.height * 4 {
-        let png = encode_png(srv.sess.st.width, srv.sess.st.height, srv.sess.st.pixels.view_of())
-        Option.Some(mcp_base64(png.view_of()))
-    } else { Option.None }
-    (move srv, mcp_call_ok(mcp_content(mcp_step_text(out.clone()), png, !out.ok)))
+    mcp_tool_look(move srv)
 }

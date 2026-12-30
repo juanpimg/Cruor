@@ -33,3 +33,25 @@ habilitar HTTP/2 ni relajar la verificación de certificados hasta que
 interoperabilidad con certificados reales; cualquier activación futura debe
 reutilizar exactamente las mismas políticas de red ya aplicadas al modo normal
 y al aislado.
+
+## Falta TLS 1.2
+
+`pkg/tls` solo negocia TLS 1.3. Un servidor que solo ofrezca TLS 1.2 (observado:
+vimeo) falla en el handshake y Cruor muestra ese error tal cual. Se eliminó el
+salto apex↔`www`: cambiaba de origen (cookies, CSP, almacenamiento), no lo
+define ninguna norma y ocultaba la causa.
+
+Formas seguras de tener TLS 1.2, sin criptografía propia:
+
+1. **Que lo implemente `pkg/tls`** (RFC 5246 con solo ECDHE + AEAD según RFC 9325,
+   `extended_master_secret` de RFC 7627, sin renegociación ni compresión, y
+   protección de degradado de RFC 8446 §4.1.3). Es la vía recomendada: la misma
+   validación X.509 y la misma API, pero depende del proyecto aguas arriba y
+   amplía un parser aún sin auditar.
+2. **Enlazar una biblioteca auditada del sistema** (OpenSSL, rustls-ffi) para el
+   transporte, con mínimo TLS 1.2 y el almacén de raíces del sistema. Es madura,
+   pero exige FFI nueva en el proceso padre y aprobación de arquitectura
+   (AGENTS.md §7).
+
+Descartado: un proxy local que termine TLS (mueve la confianza fuera del
+navegador) y relajar la verificación de certificados.
