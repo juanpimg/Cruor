@@ -1,0 +1,253 @@
+namespace js
+
+// Custom elements, shadow-root helpers and node mutation instrumentation for
+// the DOM JS bridge (MutationObserver/customElements callbacks).
+
+const WEB_APIS_CUSTOM_MARKER: str = "__cruor_web_apis_custom_installed"
+
+const WEB_APIS_CUSTOM_BOOTSTRAP: str = r#"
+var __cruor_web_apis_custom_installed = true;
+// --- custom elements -------------------------------------------------------
+var __cruor_custom_registry = {};
+var __cruor_custom_waiters = {};
+var __cruor_custom_count = 0;
+function __cruor_custom_copy_proto(el, ctor) {
+  var proto = ctor && ctor.prototype;
+  if (!proto) { return; }
+  var names = Object.getOwnPropertyNames(proto);
+  for (var i = 0; i < names.length; i++) {
+    var n = names[i]; if (n === 'constructor') { continue; }
+    try { var d = Object.getOwnPropertyDescriptor(proto, n); if (d && d.value !== undefined) { el[n] = d.value; } } catch (e) {}
+  }
+}
+function __cruor_custom_upgrade(el) {
+  if (!el || !el.tagName || el.__cruor_upgraded) { return; }
+  var name = String(el.tagName).toLowerCase();
+  var ctor = __cruor_custom_registry[name];
+  if (!ctor) { return; }
+  el.__cruor_upgraded = true;
+  __cruor_custom_copy_proto(el, ctor);
+  try { ctor.call(el); } catch (e) {
+    try { var inst = new ctor(); var keys = Object.keys(inst); for (var i = 0; i < keys.length; i++) { el[keys[i]] = inst[keys[i]]; } } catch (e2) {}
+  }
+  if (typeof el.constructor === 'function' && el.constructor !== Object) { /* keep wrapper */ }
+}
+function __cruor_custom_connected(root) {
+  if (!root || !root.tagName || __cruor_custom_count === 0) { return; }
+  var stack = [root];
+  while (stack.length > 0) {
+    var el = stack.pop();
+    if (!el || !el.tagName) { continue; }
+    __cruor_custom_upgrade(el);
+    if (!el.__cruor_connected) {
+      el.__cruor_connected = true;
+      if (typeof el.connectedCallback === 'function') { try { el.connectedCallback(); } catch (e) {} }
+    }
+    var kids = el.children || [];
+    for (var i = 0; i < kids.length; i++) { stack.push(kids[i]); }
+    if (el.__shadowRoot) { var sk = el.__shadowRoot.children || []; for (var j = 0; j < sk.length; j++) { stack.push(sk[j]); } }
+  }
+}
+function __cruor_custom_disconnected(root) {
+  if (!root || !root.tagName || __cruor_custom_count === 0) { return; }
+  var stack = [root];
+  while (stack.length > 0) {
+    var el = stack.pop();
+    if (!el || !el.tagName) { continue; }
+    if (el.__cruor_connected) {
+      el.__cruor_connected = false;
+      if (typeof el.disconnectedCallback === 'function') { try { el.disconnectedCallback(); } catch (e) {} }
+    }
+    var kids = el.children || [];
+    for (var i = 0; i < kids.length; i++) { stack.push(kids[i]); }
+    if (el.__shadowRoot) { var sk = el.__shadowRoot.children || []; for (var j = 0; j < sk.length; j++) { stack.push(sk[j]); } }
+  }
+}
+function __cruor_custom_attr(el, name, oldValue, newValue) {
+  if (!el || !el.tagName) { return; }
+  __cruor_custom_upgrade(el);
+  var ctor = __cruor_custom_registry[String(el.tagName).toLowerCase()];
+  if (!ctor) { return; }
+  var observed = ctor.observedAttributes;
+  if (!observed || observed.indexOf(String(name)) < 0) { return; }
+  if (typeof el.attributeChangedCallback === 'function') { try { el.attributeChangedCallback(String(name), oldValue === undefined ? null : oldValue, newValue === undefined ? null : newValue); } catch (e) {} }
+}
+var customElements = {
+  define: function (name, ctor, options) {
+    var key = String(name).toLowerCase();
+    if (__cruor_custom_registry[key]) { throw new Error('Custom element already defined'); }
+    __cruor_custom_registry[key] = ctor;
+    __cruor_custom_count = __cruor_custom_count + 1;
+    var existing = document.getElementsByTagName(key);
+    for (var i = 0; i < existing.length; i++) {
+      __cruor_custom_upgrade(existing[i]);
+      if (document.documentElement && document.documentElement.contains(existing[i])) { __cruor_custom_connected(existing[i]); }
+    }
+    var waiters = __cruor_custom_waiters[key];
+    if (waiters) { for (var j = 0; j < waiters.length; j++) { try { waiters[j](ctor); } catch (e) {} } }
+  },
+  get: function (name) { return __cruor_custom_registry[String(name).toLowerCase()] || null; },
+  whenDefined: function (name) {
+    var key = String(name).toLowerCase();
+    if (__cruor_custom_registry[key]) { return Promise.resolve(__cruor_custom_registry[key]); }
+    var self = this;
+    return new Promise(function (resolve) {
+      if (!__cruor_custom_waiters[key]) { __cruor_custom_waiters[key] = []; }
+      __cruor_custom_waiters[key].push(resolve);
+    });
+  },
+  upgrade: function (root) {
+    if (!root) { return; }
+    var nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (var i = 0; i < nodes.length; i++) { __cruor_custom_upgrade(nodes[i]); }
+  }
+};
+// --- node mutation instrumentation ----------------------------------------
+function __cruor_instrument_node(el) {
+  if (!el || el.__cruor_instrumented) { return; }
+  el.__cruor_instrumented = true;
+  if (typeof el.appendChild === 'function') {
+    var origAppend = el.appendChild;
+    el.appendChild = function (child) {
+      var r = origAppend.call(el, child);
+      __cruor_notify_mutation({ type: 'childList', target: el, addedNodes: [child], removedNodes: [] });
+      __cruor_custom_connected(child);
+      if (__cruor_resize_observers.length || __cruor_intersection_observers.length) { __cruor_schedule_geometry(); }
+      return r;
+    };
+    var origInsert = el.insertBefore;
+    el.insertBefore = function (child, ref) {
+      var r = origInsert.call(el, child, ref);
+      __cruor_notify_mutation({ type: 'childList', target: el, addedNodes: [child], removedNodes: [], nextSibling: ref || null });
+      __cruor_custom_connected(child);
+      if (__cruor_resize_observers.length || __cruor_intersection_observers.length) { __cruor_schedule_geometry(); }
+      return r;
+    };
+    var origRemove = el.removeChild;
+    el.removeChild = function (child) {
+      __cruor_custom_disconnected(child);
+      var r = origRemove.call(el, child);
+      __cruor_notify_mutation({ type: 'childList', target: el, addedNodes: [], removedNodes: [child] });
+      if (__cruor_resize_observers.length || __cruor_intersection_observers.length) { __cruor_schedule_geometry(); }
+      return r;
+    };
+    var origReplace = el.replaceChild;
+    el.replaceChild = function (newChild, oldChild) {
+      __cruor_custom_disconnected(oldChild);
+      var r = origReplace.call(el, newChild, oldChild);
+      __cruor_notify_mutation({ type: 'childList', target: el, addedNodes: [newChild], removedNodes: [oldChild] });
+      __cruor_custom_connected(newChild);
+      if (__cruor_resize_observers.length || __cruor_intersection_observers.length) { __cruor_schedule_geometry(); }
+      return r;
+    };
+  }
+  if (typeof el.remove === 'function') {
+    var origRemoveSelf = el.remove;
+    el.remove = function () {
+      var parent = el.parentNode;
+      if (parent) { __cruor_custom_disconnected(el); }
+      var r = origRemoveSelf.call(el);
+      if (parent) { __cruor_notify_mutation({ type: 'childList', target: parent, addedNodes: [], removedNodes: [el] }); }
+      return r;
+    };
+  }
+  if (typeof el.setAttribute === 'function') {
+    var origSetAttr = el.setAttribute;
+    el.setAttribute = function (name, value) {
+      var old = el.getAttribute(name);
+      var r = origSetAttr.call(el, name, value);
+      __cruor_notify_mutation({ type: 'attributes', target: el, attributeName: String(name).toLowerCase(), oldValue: old });
+      __cruor_custom_attr(el, String(name).toLowerCase(), old, String(value));
+      if (__cruor_resize_observers.length || __cruor_intersection_observers.length) { __cruor_schedule_geometry(); }
+      return r;
+    };
+    var origRemoveAttr = el.removeAttribute;
+    el.removeAttribute = function (name) {
+      var old = el.getAttribute(name);
+      var r = origRemoveAttr.call(el, name);
+      __cruor_notify_mutation({ type: 'attributes', target: el, attributeName: String(name).toLowerCase(), oldValue: old });
+      __cruor_custom_attr(el, String(name).toLowerCase(), old, null);
+      if (__cruor_resize_observers.length || __cruor_intersection_observers.length) { __cruor_schedule_geometry(); }
+      return r;
+    };
+  }
+  if (typeof el.removeAttribute !== 'function') {
+    el.removeAttribute = function (name) { var old = el.getAttribute(name); if (old !== null) { el.setAttribute(name, ''); } };
+  }
+  function wrapAccessor(name, isHtml) {
+    var d = Object.getOwnPropertyDescriptor(el, name);
+    if (!d || !d.get || !d.set) { return; }
+    var getter = d.get, setter = d.set;
+    Object.defineProperty(el, name, {
+      get: function () { return getter.call(el); },
+      set: function (v) {
+        var old = getter.call(el);
+        var oldKids = [];
+        if (isHtml && el.children) { oldKids = Array.prototype.slice.call(el.children); }
+        setter.call(el, v);
+        if (isHtml) {
+          var newKids = el.children ? Array.prototype.slice.call(el.children) : [];
+          __cruor_notify_mutation({ type: 'childList', target: el, addedNodes: newKids, removedNodes: oldKids });
+          for (var i = 0; i < newKids.length; i++) { __cruor_custom_connected(newKids[i]); }
+        } else if (el.nodeType === 3 || el.nodeType === 8) {
+          __cruor_notify_mutation({ type: 'characterData', target: el, oldValue: old });
+        } else {
+          var nk = el.children ? Array.prototype.slice.call(el.children) : [];
+          __cruor_notify_mutation({ type: 'childList', target: el, addedNodes: nk, removedNodes: [] });
+          for (var j = 0; j < nk.length; j++) { __cruor_custom_connected(nk[j]); }
+        }
+      },
+      configurable: true, enumerable: true
+    });
+  }
+  wrapAccessor('textContent', false);
+  wrapAccessor('innerHTML', true);
+  if (el.tagName === 'SLOT') {
+    el.assignedNodes = function () {
+      var host = el.parentNode;
+      while (host && !host.__shadowRoot) { host = host.parentNode; }
+      var light = host ? host.children : [];
+      var want = el.getAttribute('name') || '';
+      var out = [];
+      for (var i = 0; i < light.length; i++) {
+        var s = light[i].getAttribute ? (light[i].getAttribute('slot') || '') : '';
+        if (s === want) { out.push(light[i]); }
+      }
+      return out;
+    };
+    el.assignedElements = el.assignedNodes;
+  }
+}
+// Patch document.createElement for canvas/custom element upgrade.
+(function () {
+  if (typeof document === 'undefined') { return; }
+  var nativeCreate = document.createElement;
+  document.createElement = function (tag) {
+    var el = nativeCreate.call(document, tag);
+    var low = String(tag).toLowerCase();
+    if (low === 'canvas' && typeof __cruor_attach_canvas === 'function') { __cruor_attach_canvas(el); }
+    if (__cruor_custom_registry[low]) { __cruor_custom_upgrade(el); }
+    return el;
+  };
+  try {
+    Object.defineProperty(document, 'readyState', { get: function () { return 'complete'; }, configurable: true });
+    document.defaultView = window;
+    document.currentScript = null;
+    if (typeof window !== 'undefined') { window.document = document; }
+  } catch (e) {}
+})();
+
+"#
+
+fn web_apis_custom_present(ix: Interp) -> bool {
+    match ix.lookup(WEB_APIS_CUSTOM_MARKER) {
+        .Bool(true) => true,
+        _ => false,
+    }
+}
+
+/// Installs customElements and node mutation instrumentation.
+pub fn Interp.install_web_apis_custom(mut ix: Interp) {
+    if web_apis_custom_present(ix) { return }
+    let _ = ix.run_source(WEB_APIS_CUSTOM_BOOTSTRAP)
+}

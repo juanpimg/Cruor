@@ -1,46 +1,61 @@
 namespace js
 
 // ES2015+ module syntax (`import` / `export`) parsing helpers.
-// Kept separate from parser.blood to stay well under the 500-line cap.
+// In module mode the metadata is collected in the parser and the statements
+// returned to the loader; in classic script mode imports keep the historical
+// undefined-binding lowering so bundles still parse.
 
-// Parses ES module `import` declarations and binds local names to `undefined`
-// when module linking has not populated them, allowing `<script type="module">`
-// bundles to parse and run without immediate SyntaxError.
+const DEFAULT_EXPORT_NAME: str = "\u{0}default"
+
+fn Parser.record_import(mut p: Parser, spec: str, default_local: str, namespace_local: str, named: Vec<(str, str)>) {
+    p.mod_imports.push(ImportDecl {
+        spec: spec.clone(),
+        default_local: default_local.clone(),
+        namespace_local: namespace_local.clone(),
+        named: named.clone(),
+    })
+}
+
 fn Parser.parse_import_stmt(mut p: Parser) -> Stmt {
     p.pos += 1 // consume `import`
     if p.check(.Str) {
-        // Side-effect import: `import "mod";`
+        let spec = p.text()
         p.pos += 1
         p.finish()
+        if p.is_module { p.record_import(spec, "", "", []) }
         return Stmt.Empty
     }
     let vars: Vec<Stmt> = []
+    let default_local = ""
+    let namespace_local = ""
+    let named: Vec<(str, str)> = []
     let saw_clause = false
     if p.kind() == .Ident && !p.word("from") {
-        // Default import: `import foo ...`
         saw_clause = true
-        vars.push(Stmt.Var(p.text(), Option.None, false))
+        default_local = p.text()
+        vars.push(Stmt.Var(default_local.clone(), Option.None, false))
         p.pos += 1
         let _ = p.eat(.Comma)
     }
     if p.eat(.Star) {
-        // Namespace import: `import * as ns from "mod"`
         saw_clause = true
         if p.eat_word("as") && p.kind() == .Ident {
-            vars.push(Stmt.Var(p.text(), Option.None, false))
+            namespace_local = p.text()
+            vars.push(Stmt.Var(namespace_local.clone(), Option.None, false))
             p.pos += 1
         }
     } else if p.eat(.LBrace) {
-        // Named imports: `import { a, b as c } from "mod"`
         saw_clause = true
         while !p.check(.RBrace) && !p.at_end() {
             if p.kind() == .Ident || p.check(.Str) {
-                let local = p.text()
+                let imported = p.text()
                 p.pos += 1
+                let local = imported.clone()
                 if p.eat_word("as") && p.kind() == .Ident {
                     local = p.text()
                     p.pos += 1
                 }
+                named.push((imported, local.clone()))
                 vars.push(Stmt.Var(local, Option.None, false))
             } else {
                 p.pos += 1
@@ -49,12 +64,18 @@ fn Parser.parse_import_stmt(mut p: Parser) -> Stmt {
         }
         p.expect(.RBrace)
     }
+    let spec = ""
     if saw_clause {
         if p.eat_word("from") && p.check(.Str) {
+            spec = p.text()
             p.pos += 1
         }
     }
     p.finish()
+    if p.is_module {
+        p.record_import(spec, default_local, namespace_local, named)
+        return Stmt.Empty
+    }
     if vars.len() == 0 {
         Stmt.Empty
     } else if vars.len() == 1 {
@@ -64,63 +85,194 @@ fn Parser.parse_import_stmt(mut p: Parser) -> Stmt {
     }
 }
 
-// Parses ES module `export` declarations.
+fn export_names_of(stmt: Stmt) -> Vec<str> {
+    let out: Vec<str> = []
+    match stmt {
+        .Var(name, _, _) => out.push(name.clone()),
+        .VarGroup(inner) => {
+            for s in inner {
+                for n in export_names_of(s) { out.push(n.clone()) }
+            }
+        },
+        .Destructure { names, init: _, from_object: _, lexical: _, rest: _ } => {
+            for n in names { out.push(n.clone()) }
+        },
+        .DestructurePattern(pat, _, _, _) => {
+            for n in pattern_names(pat) { out.push(n.clone()) }
+        },
+        .ExprStmt(e) => match const_decl_name(e.clone()) {
+            .Some(n) => out.push(n),
+            .None => {
+                for n in const_destructure_names(e) { out.push(n.clone()) }
+            },
+        },
+        .FuncDecl(name, _, _, _, _) => out.push(name.clone()),
+        .ClassDecl(name, _, _) => out.push(name.clone()),
+        _ => {},
+    }
+    out
+}
+
+fn Parser.record_export_stmt(mut p: Parser, stmt: Stmt) {
+    for n in export_names_of(stmt.clone()) {
+        let nm = n.clone()
+        p.mod_exports.push(ExportDecl { local: nm.clone(), exported: nm.clone() })
+    }
+}
+
 fn Parser.parse_export_stmt(mut p: Parser) -> Stmt {
     p.pos += 1 // consume `export`
     if p.eat_word("default") {
         if p.word("async") && p.peek_kind(1) == .Ident && p.tokens[p.pos + 1].text == "function" {
             p.pos += 1
-            return p.parse_function_decl()
+            let stmt = p.parse_function_decl(true, DEFAULT_EXPORT_NAME.clone())
+            p.mod_exports.push(ExportDecl { local: DEFAULT_EXPORT_NAME.clone(), exported: "default".clone() })
+            return stmt
         }
         if p.word("function") {
-            return p.parse_function_decl()
+            let stmt = p.parse_function_decl(false, DEFAULT_EXPORT_NAME.clone())
+            p.mod_exports.push(ExportDecl { local: DEFAULT_EXPORT_NAME.clone(), exported: "default".clone() })
+            return stmt
         }
         if p.word("class") {
-            return p.parse_class_decl()
+            let stmt = p.parse_class_decl()
+            let named = match stmt.clone() {
+                .ClassDecl(n, _, _) => if n == "" { DEFAULT_EXPORT_NAME.clone() } else { n },
+                _ => DEFAULT_EXPORT_NAME.clone(),
+            }
+            if named == DEFAULT_EXPORT_NAME {
+                match stmt {
+                    .ClassDecl(_, parent, methods) => {
+                        p.mod_exports.push(ExportDecl { local: DEFAULT_EXPORT_NAME.clone(), exported: "default".clone() })
+                        return Stmt.ClassDecl(DEFAULT_EXPORT_NAME.clone(), parent, methods)
+                    },
+                    other => return other,
+                }
+            }
+            p.mod_exports.push(ExportDecl { local: named.clone(), exported: "default".clone() })
+            return stmt
         }
         let e = p.parse_assignment()
         p.finish()
-        return Stmt.ExprStmt(e)
+        p.mod_exports.push(ExportDecl { local: DEFAULT_EXPORT_NAME.clone(), exported: "default".clone() })
+        return Stmt.Var(DEFAULT_EXPORT_NAME.clone(), Option.Some(e), false)
     }
     if p.eat(.Star) {
-        // `export * [as ns] from "mod";`
-        if p.eat_word("as") && p.kind() == .Ident {
+        let exported = ""
+        if p.eat_word("as") && (p.kind() == .Ident || p.check(.Str)) {
+            exported = p.text()
             p.pos += 1
         }
+        let spec = ""
         if p.eat_word("from") && p.check(.Str) {
+            spec = p.text()
             p.pos += 1
         }
         p.finish()
+        if p.is_module {
+            if exported == "" {
+                p.mod_stars.push(spec)
+            } else {
+                p.mod_reexports.push(ReexportDecl { spec, imported: "*".clone(), exported })
+            }
+        }
         return Stmt.Empty
     }
     if p.eat(.LBrace) {
-        // `export { a, b as c } [from "mod"];`
+        let pairs: Vec<(str, str)> = []
         while !p.check(.RBrace) && !p.at_end() {
-            p.pos += 1
+            if p.kind() == .Ident || p.check(.Str) {
+                let local = p.text()
+                p.pos += 1
+                let exported = local.clone()
+                if p.eat_word("as") && (p.kind() == .Ident || p.check(.Str)) {
+                    exported = p.text()
+                    p.pos += 1
+                }
+                pairs.push((local, exported))
+            } else {
+                p.pos += 1
+            }
+            let _ = p.eat(.Comma)
         }
         p.expect(.RBrace)
+        let spec = ""
+        let from = false
         if p.eat_word("from") && p.check(.Str) {
+            spec = p.text()
             p.pos += 1
+            from = true
         }
         p.finish()
+        if p.is_module {
+            for pair in pairs {
+                if from {
+                    p.mod_reexports.push(ReexportDecl {
+                        spec: spec.clone(),
+                        imported: pair.0.clone(),
+                        exported: pair.1.clone(),
+                    })
+                } else {
+                    p.mod_exports.push(ExportDecl { local: pair.0.clone(), exported: pair.1.clone() })
+                }
+            }
+        }
         return Stmt.Empty
     }
     if p.word("async") && p.peek_kind(1) == .Ident && p.tokens[p.pos + 1].text == "function" {
         p.pos += 1
-        return p.parse_function_decl()
+        let stmt = p.parse_function_decl(true, "")
+        p.record_export_stmt(stmt.clone())
+        return stmt
     }
     if p.word("var") || p.word("let") || p.word("const") {
-        let s = p.parse_var_stmt()
+        let stmt = p.parse_var_stmt()
         p.finish()
-        return s
+        p.record_export_stmt(stmt.clone())
+        return stmt
     }
     if p.word("function") {
-        return p.parse_function_decl()
+        let stmt = p.parse_function_decl(false, "")
+        p.record_export_stmt(stmt.clone())
+        return stmt
     }
     if p.word("class") {
-        return p.parse_class_decl()
+        let stmt = p.parse_class_decl()
+        p.record_export_stmt(stmt.clone())
+        return stmt
     }
     let e = p.parse_expression()
     p.finish()
     Stmt.ExprStmt(e)
+}
+
+/// Parse a module and return its statements plus static import/export metadata.
+pub fn parse_module_checked(move tokens: Vec<Token>) -> (ModuleAst, Option<str>) {
+    for i in 0..tokens.len() {
+        if tokens[i].kind == .Eof && tokens[i].text.starts_with(LEX_ERROR_TAG) {
+            let msg = tokens[i].text[LEX_ERROR_TAG.len()..tokens[i].text.len()].clone()
+            return (ModuleAst { stmts: [], imports: [], exports: [], reexports: [], stars: [] }, Option.Some(msg))
+        }
+    }
+    let p = Parser {
+        tokens,
+        pos: 0,
+        error: Option.None,
+        class_parented: false,
+        no_in: false,
+        in_generator: false,
+    }
+    p.is_module = true
+    let out: Vec<Stmt> = []
+    while !p.at_end() && p.error is .None {
+        out.push(p.parse_statement())
+    }
+    let ast = ModuleAst {
+        stmts: out,
+        imports: p.mod_imports.clone(),
+        exports: p.mod_exports.clone(),
+        reexports: p.mod_reexports.clone(),
+        stars: p.mod_stars.clone(),
+    }
+    (ast, p.error)
 }

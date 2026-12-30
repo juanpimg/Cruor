@@ -1,80 +1,78 @@
-# Async functions and `await` — design
+# Async functions, `await` and generators — design
 
-Status: design only (no code). Target: ES2017 async functions in the Blood
-tree-walking interpreter.
+Status: implemented with **real suspension** (explicit continuation frames in
+the heap) in the Blood tree-walking interpreter.
 
-## Current state
+## VM vs interpreter decision (measured)
 
-- `parser*.blood` parses `async function` / async arrows as ordinary
-  functions; `await` is a unary operator (`Expr.Unary(.Await, _)`).
-- `interp_async.blood::eval_await` drains microtasks and returns the settled
-  value, or `undefined` when pending. It cannot suspend, and async calls
-  return raw values, not promises.
-- Generators (`gen.blood`) already suspend without continuations by replaying
-  the body with a yield journal and a private sentinel thrown past `try`/`catch`.
+Before implementing, both execution engines were compared with the existing
+small tests (`blood1 test -k vm_compile` and `-k js_vm`):
 
-## Chosen approach: replay with an await journal
+- `js_vm.blood` is a 20-opcode stack VM covering numbers, strings, arrays,
+  plain objects and recursive calls. Its compiler rejects `try`/`catch` and
+  async/await (`vm_compile: bytecode VM rejects try/catch and async/await`),
+  and it has no closures, promises/microtasks, DOM bindings, module loader or
+  GC integration.
+- The tree-walking interpreter already implements those, plus the live
+  mark-and-sweep GC, DOM/timers/fetch and module hooks. Completing the VM would
+  mean re-porting the whole runtime before async/await or modules.
 
-Mirror the generator replay model; do not rewrite the tree-walker into a VM.
+Decision: **extend the tree-walking interpreter**, not the bytecode VM.
+Replay with an await journal was implemented first and then rejected because
+it repeated side effects before a suspended `await` (`n++`, `push`,
+`appendChild`, `fetch`, `console.log`); it was replaced by explicit
+continuation frames.
 
-1. **Parse and mark.** Record `async` on function declarations, expressions,
-   arrows and methods (new `HeapObj.async` flag beside `generator`). Track
-   `in_async` in the parser; keep top-level `await` accepted by treating
-   scripts/modules as async.
-2. **Call contract.** Calling an async function allocates a promise and starts
-   the body synchronously. Normal `return v` resolves it via `promise_resolve`
-   (so promise adoption works); a thrown value rejects it.
-3. **Suspension.** `eval_await(v)`: non-promise or settled fulfilled -> value;
-   settled rejected -> throw the reason; pending promise -> record the await
-   index and throw a private suspend sentinel carrying the promise.
-   `try`/`catch`/`finally` rethrow the sentinel untouched (like `gen_marker`).
-4. **Resume.** The async driver catches the sentinel, marks the awaited promise
-   handled, and attaches `then(on_ok, on_err)` callbacks that enqueue a promise
-   microtask. Each resume replays the body from the start with an await journal
-   (values/errors for completed awaits): awaits before the cursor return
-   journaled values without re-evaluating operands; the cursor await returns
-   the settled value or throws the rejection there; later awaits run normally.
-   The body runs until it returns, throws, or suspends again on a new pending
-   await. The returned promise settles exactly once.
-5. **Ordering and limits.** Resumes are ordinary promise jobs (FIFO,
-   `PROMISE_MAX_JOBS`). Awaiting an already-settled promise still queues one
-   microtask per ECMA-262 §27.7.5.3. Step budgets reset per resume.
+## Explicit-continuation engine
 
-## Files touched
-
-- `ast.blood`, `parser.blood`, `parser_expr.blood`, `parser_literal.blood`,
-  `parser_module.blood`: async flag, `in_async`, async methods/arrows.
-- `heap.blood`, `value.blood`: `async` function flag and suspend-sentinel
-  plumbing if it cannot reuse an existing hidden field.
-- `interp_call.blood`: async call wrapper returning a promise, resume driver.
-- `interp_async.blood`: journaled `eval_await`, suspend signal, resume helper.
-- `interp_expr.blood`, `interp_flow.blood`: pass the sentinel through
-  try/catch/finally without swallowing it.
-- `builtins_promise.blood`: only if helper hooks are needed (keep under cap).
-- `js_async_module_tests.blood` (and a focused test file if needed).
-
-## Risks and limitations
-
-- Replay repeats side effects before a suspended `await` on every resume (the
-  documented generator limitation); O(n^2) for long bodies with many pending
-  awaits. Later mitigation: explicit resume frames/continuations.
-- Suspend sentinel must not be catchable by user `try`/`catch` or overridden by
-  `finally` returns; needs dedicated tests.
-- Each pending await adds one resume job; must respect the 4096-job cap and
-  unhandled-rejection tracking.
-- Parser must reject `await` outside async functions unless top-level await is
-  intended; existing tests expect top-level await to keep working.
+- `async_cont.blood` defines `AsyncCont`/`AsyncContKind`: one frame per
+  statement/expression/control construct, holding AST payload, stage/index,
+  temporary Values (`vals`, `pending_value`), an optional allocated object
+  handle, and Interp frame ids for block/try/for scopes.
+- `async_step.blood` is the driver. It runs frames until completion, or until
+  an `Await`/`Yield` action saves the continuation stack in the task/generator
+  heap object (`HeapObj.cont`, `HeapObj.cont_frame`) and returns to the caller.
+  Async resumes are ordinary promise microtasks (`ACT_ASYNC_RESUME`); generator
+  resumes come from `next`/`throw`/`return`.
+- `async_expr*.blood`, `async_call.blood`, `async_stmt.blood` and
+  `async_loops.blood` implement expression and statement frames. Any subtree
+  without `await`/`yield` runs synchronously through the existing evaluator;
+  subtrees with suspension points push frames. Every expression and statement
+  is evaluated exactly once; child arguments, computed keys, loops, `for...of`,
+  `switch`, `try/catch/finally` (including return/break/continue), object/array
+  literals and calls keep their exact order across suspension.
+- Generators use the same engine: `yield`/`yield*` suspend, `next(v)` resumes
+  with the sent value, `throw(e)` raises at the yield (catchable by try/catch),
+  and `return(v)` runs `finally` before completing.
+- GC sees suspended tasks/generators as roots: `gc_interp.blood` marks every
+  continuation frame's Values, pending value, object handle, frame ids, the
+  active frame chain and the result promise.
+- ES modules run their body on the same engine: top-level `await` suspends,
+  importers wait on dependency evaluation promises, and an unresolved module
+  is a link error rather than an empty module.
+- Top-level `await` in classic scripts keeps the historical synchronous
+  unwrap; modules use the suspending engine.
 
 ## Tests
 
-1. Async function returns a Promise; return/throw/sync-throw settle it.
-2. `await` on non-promise and fulfilled/rejected promises keeps current behavior.
-3. `await` on a pending promise suspends; pre-await code runs, body resumes in
-   microtask order after resolution, returned promise settles.
-4. Rejection at `await` is catchable inside async `try`/`catch`; uncaught
-   rejection reports one unhandled rejection on the returned promise.
-5. Sequential awaits, awaiting the same promise, nested async calls, async
-   arrows/methods preserve order and values.
-6. `return Promise` adopts the inner promise; `finally` runs on both paths.
-7. User `try`/`catch`/`finally` does not swallow the suspend signal.
-8. Replay-limitation test documenting side effects before a pending await.
+- `js_async_suspend_tests.blood`: counters, array push, appendChild,
+  console.log, fetch, for/while, nested calls, argument order
+  (`f(a(), await b(), c())`), try/finally (including return/break/continue),
+  generator side effects/return-finally, Promise.all, for-of/switch, object/
+  array/call spread and optional chaining.
+- `js_async_tests.blood`: microtask/timer ordering, async arrows/methods,
+  rejection/finally, promise adoption.
+- `js_module_tests.blood`: static imports/exports, cycles, live bindings,
+  namespaces/re-exports, deferred module scripts, top-level await and missing
+  module errors.
+
+## test262 subset notes
+
+The checked-in subset has 227 files. The 12 omissions are: 3 `module`-flagged
+parse-negative tests in `language/export` (escaped `as`/`default`/`from`
+keywords), 6 `async`-flagged tests in `language/expressions/optional-chaining`
+(they use `asyncTest`/`$DONE` harness helpers not driven by this runner), and
+3 `tail-call-optimization` tests (no TCO; deep tail recursion overflows the
+native stack). Directories `async-functions`, `Promise` and `module-code` are
+not present in the local `tests/test262/tree` subset, so it cannot be expanded
+with them locally.

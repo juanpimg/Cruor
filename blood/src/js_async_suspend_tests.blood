@@ -1,0 +1,134 @@
+namespace js
+
+// Real suspension tests: every statement/expression must run exactly once
+// across await, including loops, nested calls, argument order, try/finally,
+// generators and Promise.all.
+
+test "suspend: counter and array push run exactly once across awaits" {
+    let src = "var n = 0; var a = []; async function f() { n++; a.push('a'); await 0; n++; a.push('b'); await 0; n++; a.push('c'); } f().then(function () { print(n + ':' + a.join(',')); });"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "3:a,b,c"
+}
+
+test "suspend: appendChild runs exactly once across awaits" {
+    let html = "<html><body><div id=\"out\"></div><script>var n = 0; async function f() { var d = document.createElement('div'); d.id = 'one'; document.getElementById('out').appendChild(d); await 0; var e = document.createElement('div'); e.id = 'two'; document.getElementById('out').appendChild(e); await 0; } f();</script></body></html>"
+    let sh = cruor.ScriptHost.from_html(html, 0u64)
+    assert sh.error == ""
+    let d = sh.dom()
+    let out = module_find_node(d, "out")
+    assert out != cruor.NO_PARENT
+    assert cruor.Dom.child_count(d, out) == 2u64
+    assert cruor.Dom.attr(d, cruor.Dom.child(d, out, 0), "id") == .Some("one")
+    assert cruor.Dom.attr(d, cruor.Dom.child(d, out, 1), "id") == .Some("two")
+}
+
+test "suspend: console.log runs exactly once across awaits" {
+    let r = run("async function f() { console.log('a'); await 0; console.log('b'); await 0; console.log('c'); } f();")
+    assert r.error is .None
+    assert r.printed.len() == 3
+    assert r.printed[0] == "a"
+    assert r.printed[1] == "b"
+    assert r.printed[2] == "c"
+}
+
+test "suspend: fetch is not sent twice across awaits" {
+    let html = "<html><body id='body'><script>var calls = 0; globalThis.__cruor_fetch_handler = function (url) { calls++; return new Response('ok', { status: 200 }); }; async function f() { fetch('/one'); await 0; fetch('/two'); await 0; document.body.setAttribute('calls', String(calls)); } f();</script></body></html>"
+    let sh = cruor.ScriptHost.from_html(html, 0u64)
+    assert sh.error == ""
+    let d = sh.dom()
+    let body = module_find_node(d, "body")
+    assert body != cruor.NO_PARENT
+    assert cruor.Dom.attr(d, body, "calls") == .Some("2")
+}
+
+test "suspend: for and while loops advance exactly once per iteration" {
+    let src = "var n = 0; var log = ''; async function f() { for (var i = 0; i < 3; i++) { n++; log += 'f' + i; await 0; } var j = 0; while (j < 2) { n++; log += 'w' + j; j++; await 0; } } f().then(function () { print(n + ':' + log); });"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "5:f0f1f2w0w1"
+}
+
+test "suspend: nested async calls run their bodies exactly once" {
+    let src = "var n = 0; async function inner() { n++; await 0; n++; } async function outer() { n++; await inner(); n++; await 0; n++; } outer().then(function () { print(n); });"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "5"
+}
+
+test "suspend: call arguments evaluate left to right and exactly once" {
+    let src = "var log = ''; function a() { log += 'a'; return 1; } async function b() { log += 'b'; await 0; log += 'B'; return 2; } function c() { log += 'c'; return 3; } function f(x, y, z) { log += 'f' + x + y + z; } async function run() { f(a(), await b(), c()); } run().then(function () { print(log); });"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "abBcf123"
+}
+
+test "suspend: try/finally runs each branch once across awaits" {
+    let src = "var log = ''; async function f() { try { log += 't'; await 0; log += 'a'; } finally { log += 'f'; } log += 'z'; } async function g() { try { await Promise.reject('e'); } catch (e) { log += 'c' + e; } finally { log += 'F'; } } f().then(function () { return g(); }).then(function () { print(log); });"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "tafzceF"
+}
+
+test "suspend: generator side effects before yield run exactly once" {
+    let src = "var n = 0; function* g() { n++; yield 1; n++; yield 2; } var it = g(); var a = it.next().value; var b = it.next().value; print(n + ':' + a + ':' + b);"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "2:1:2"
+}
+
+test "suspend: Promise.all awaits all results exactly once" {
+    let src = "var n = 0; async function f() { n++; var r = await Promise.all([Promise.resolve(1), Promise.resolve(2)]); n++; print(r.join(',')); } f().then(function () { print(n); });"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 2
+    assert r.printed[0] == "1,2"
+    assert r.printed[1] == "2"
+}
+
+test "suspend: for-of and switch with await execute once" {
+    let src = "var out = ''; async function f() { for (var v of ['a', 'b']) { out += v; await 0; } switch (out) { case 'ab': out += 'S'; await 0; out += 'T'; break; default: out += 'X'; } } f().then(function () { print(out); });"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "abST"
+}
+
+test "suspend: try/finally return and loop continue/break across await" {
+    let src = "var log = ''; var out = ''; async function f() { try { await 0; return 'r'; } finally { log += 'F'; await 0; log += 'G'; } } async function loops() { for (var i = 0; i < 4; i++) { try { if (i == 1) { await 0; continue; } if (i == 3) { await 0; break; } out += String(i); await 0; } finally { out += 'f'; } } } f().then(function (v) { print(v + ':' + log); return loops(); }).then(function () { print(out); });"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 2
+    assert r.printed[0] == "r:FG"
+    assert r.printed[1] == "0ff2ff"
+}
+
+test "suspend: for-let closures keep per-iteration bindings across await" {
+    let src = "var fns = []; async function f() { for (let i = 0; i < 3; i++) { await 0; fns.push(function () { return i; }); } print(fns[0]() + ':' + fns[1]() + ':' + fns[2]()); } f();"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "0:1:2"
+}
+
+test "suspend: object, array spread, call spread and optional chain with await" {
+    let src = "async function f() { var o = { a: await 1, [await Promise.resolve('b')]: await 2 }; var arr = [1, ...(await Promise.resolve([2, 3])), 4]; var m = Math.max(...(await Promise.resolve([1, 5, 3]))); var opt = (await Promise.resolve(null))?.x; print(o.a + ':' + o.b + ':' + arr.join(',') + ':' + m + ':' + String(opt)); } f();"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "1:2:1,2,3,4:5:undefined"
+}
+
+test "suspend: generator return runs finally and side effects once" {
+    let src = "var n = 0; function* g() { try { n++; yield 1; n++; yield 2; } finally { n++; } } var it = g(); var a = it.next().value; var r = it.return(9); print(n + ':' + a + ':' + r.value + ':' + r.done);"
+    let r = run(src)
+    assert r.error is .None
+    assert r.printed.len() == 1
+    assert r.printed[0] == "2:1:9:true"
+}

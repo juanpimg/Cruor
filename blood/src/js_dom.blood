@@ -97,9 +97,14 @@ pub fn run_scripts_interp_with_externals(
     csp_header: str = "",
     page_url: str = "",
 ) -> InterpRun {
-    run_scripts_interp_with_externals_init(move d, max_scripts, max_source_bytes, now_ms, external_sources, "".clone(), csp_header, page_url)
+    run_scripts_interp_with_externals_limits(
+        move d, max_scripts, max_source_bytes, now_ms, external_sources, 100_000,
+        csp_header, page_url, "".clone(),
+    )
 }
 
+/// Isolated-renderer variant: runs `init_script` on the fresh interpreter
+/// before document scripts (e.g. to hydrate localStorage into the child).
 pub fn run_scripts_interp_with_externals_init(
     move d: cruor.Dom,
     max_scripts: u64,
@@ -110,7 +115,26 @@ pub fn run_scripts_interp_with_externals_init(
     csp_header: str = "",
     page_url: str = "",
 ) -> InterpRun {
+    run_scripts_interp_with_externals_limits(
+        move d, max_scripts, max_source_bytes, now_ms, external_sources, 100_000,
+        csp_header, page_url, init_script,
+    )
+}
+
+pub fn run_scripts_interp_with_externals_limits(
+    move d: cruor.Dom,
+    max_scripts: u64,
+    max_source_bytes: u64,
+    now_ms: u64,
+    external_sources: Vec<(str, str)>,
+    heap_limit: u64,
+    csp_header: str = "",
+    page_url: str = "",
+    init_script: str = "",
+) -> InterpRun {
     let ix = Interp.new()
+    ix.heap_limit = heap_limit
+    ix.module_sources = external_sources.clone()
     ix.dom = d
     ix.now = now_ms.to_f64()
     let csp = cruor.csp_from_header_and_dom(csp_header, ix.dom.clone())
@@ -118,7 +142,7 @@ pub fn run_scripts_interp_with_externals_init(
     ix.csp_page_url = page_url.clone()
     // Bound per-script work on real web pages so heavy webpack bundles cannot
     // stall initial load or timer ticks (standalone JS tests keep 1_000_000).
-    ix.max_steps = 120_000
+    ix.max_steps = 2_000_000
     ix.install_dom()
     ix.install_promise_jobs()
     if init_script.len() > 0u64 {
@@ -126,14 +150,16 @@ pub fn run_scripts_interp_with_externals_init(
     }
     let errors: Vec<str> = []
     let executed: Vec<u64> = []
+    let deferred: Vec<(str, str, str)> = []
     let count = 0
     let inline_bytes = 0
     let external_bytes = 0
     let external_count = 0
-    while count < max_scripts {
+    while count + deferred.len() < max_scripts {
         match next_script(ix.dom, executed) {
             .Some(id) => {
                 executed.push(id)
+                let is_module = is_module_script(ix.dom, id)
                 if !cruor.csp_script_element_allowed(ix.dom, id, csp.clone(), page_url.clone()) {
                     continue
                 }
@@ -141,6 +167,53 @@ pub fn run_scripts_interp_with_externals_init(
                 let is_external = match src_attr.clone() {
                     .Some(_) => true,
                     .None => false,
+                }
+                if is_module {
+                    let mod_key = ""
+                    let mod_base = ""
+                    let mod_src = ""
+                    let mut_found = false
+                    match src_attr.clone() {
+                        .Some(raw_src) => {
+                            match module_find_source(external_sources.clone(), raw_src.clone(), raw_src.clone()) {
+                                .Some(pair) => {
+                                    mod_key = pair.0.clone()
+                                    mod_base = pair.0.clone()
+                                    mod_src = pair.1.clone()
+                                    mut_found = true
+                                },
+                                .None => {
+                                    let err = ix.make_error("TypeError", "Failed to resolve module '${raw_src}'")
+                                    errors.push(ix.inspect(err))
+                                },
+                            }
+                        },
+                        .None => {
+                            mod_src = node_text(ix.dom, id)
+                            mod_key = "inline:${id}:${count}:${deferred.len()}"
+                            mod_base = ""
+                            mut_found = true
+                        },
+                    }
+                    if !mut_found { continue }
+                    let bytes = mod_src.len()
+                    if is_external {
+                        if bytes > EXT_SCRIPT_MAX_EACH_BYTES
+                            || external_bytes + bytes > EXT_SCRIPT_MAX_TOTAL_BYTES
+                            || external_count >= EXT_SCRIPT_MAX_COUNT {
+                            continue
+                        }
+                        external_bytes += bytes
+                        external_count += 1
+                    } else {
+                        if bytes > max_source_bytes
+                            || inline_bytes + bytes > max_source_bytes {
+                            continue
+                        }
+                        inline_bytes += bytes
+                    }
+                    deferred.push((mod_key, mod_base, mod_src))
+                    continue
                 }
                 let src_opt: Option<str> = match src_attr {
                     .Some(raw_src) => lookup_external_script(external_sources.clone(), raw_src),
@@ -181,8 +254,25 @@ pub fn run_scripts_interp_with_externals_init(
             .None => break,
         }
     }
+    // WHATWG HTML: module scripts are deferred until after parsing, then run
+    // in document order before DOMContentLoaded.
+    for mod in deferred {
+        if count >= max_scripts { break }
+        match ix.run_module_source(mod.2.clone(), mod.0.clone(), mod.1.clone()) {
+            .Some(v) => {
+                let text = ix.inspect(v)
+                errors.push(text)
+            },
+            .None => {},
+        }
+        count += 1
+    }
     // ECMA-262 §9.5: drain Promise microtasks queued by scripts.
     ix.drain_jobs()
+    for me in ix.module_errors.clone() {
+        errors.push(ix.inspect(me))
+    }
+    ix.module_errors = []
     let logs = ix.printed.clone()
     InterpRun { ix, errors, logs, count }
 }
@@ -228,10 +318,25 @@ pub fn Interp.run_source(mut ix: Interp, source: str) -> Option<Value> {
     } catch {
         JsError.Thrown { value } => Outcome.Thrown(value),
     }
+    let thrown_root: u64 = 0
+    match outcome.clone() {
+        .Thrown(v) => { ix.push_root(v); thrown_root = 1 },
+        .Flow(_) => {},
+    }
     ix.drain_jobs()
+    ix.gc_collect()
     match outcome {
-        .Flow(_) => Option.None,
-        .Thrown(v) => Option.Some(v),
+        .Flow(_) => {
+            ix.pop_roots(thrown_root)
+            match ix.gc_enforce_limit() {
+                .Some(err) => Option.Some(err),
+                .None => Option.None,
+            }
+        },
+        .Thrown(v) => {
+            ix.pop_roots(thrown_root)
+            Option.Some(v)
+        },
     }
 }
 
@@ -240,12 +345,23 @@ pub fn Interp.run_source(mut ix: Interp, source: str) -> Option<Value> {
 // object (it has no __node id), and the timer globals are installed here too.
 pub fn Interp.install_dom(mut ix: Interp) {
     let doc = ix.alloc_object(Option.Some(OBJECT_PROTO))
+    let droot = document_root(ix.dom)
+    if droot != cruor.NO_PARENT {
+        ix.push_prop(doc, "__node", Value.Number(droot.to_f64()))
+        ix.attach_node_api(doc, droot)
+    }
     ix.push_prop(doc, "getElementById", Value.Builtin(.DomGetById))
     ix.push_prop(doc, "getElementsByTagName", Value.Builtin(.DomGetByTag))
     ix.push_prop(doc, "querySelector", Value.Builtin(.DomQuery))
     ix.push_prop(doc, "querySelectorAll", Value.Builtin(.DomQueryAll))
     ix.push_prop(doc, "createElement", Value.Builtin(.DomCreateElement))
     ix.push_prop(doc, "createTextNode", Value.Builtin(.DomCreateText))
+    ix.push_prop(doc, "createComment", Value.Builtin(.DomCreateComment))
+    ix.push_prop(doc, "createDocumentFragment", Value.Builtin(.DomCreateFragment))
+    ix.push_prop(doc, "createElementNS", Value.Builtin(.DomCreateElementNS))
+    ix.define_accessor(doc, "head", Option.Some(Value.Builtin(.DomHeadGet)), Option.None)
+    ix.define_accessor(doc, "title", Option.Some(Value.Builtin(.DomTitleGet)), Option.Some(Value.Builtin(.DomTitleSet)))
+    ix.define_accessor(doc, "activeElement", Option.Some(Value.Builtin(.DomActiveElementGet)), Option.None)
     ix.push_prop(doc, "write", Value.Builtin(.DocumentWrite))
     ix.push_prop(doc, "writeln", Value.Builtin(.DocumentWriteln))
     ix.push_prop(doc, "addEventListener", Value.Builtin(.DomAddEventListener))
@@ -302,6 +418,17 @@ fn is_js_script_type(d: cruor.Dom, id: u64) -> bool {
         || mime == "text/javascript1.3"
         || mime == "text/javascript1.4"
         || mime == "text/javascript1.5"
+}
+
+fn is_module_script(d: cruor.Dom, id: u64) -> bool {
+    match cruor.Dom.attr(d, id, "type") {
+        .Some(t) => {
+            let low = ascii_case(t.trim().clone(), false)
+            let semi = low.find(";") ?? low.len()
+            low[0..semi].trim() == "module"
+        },
+        .None => false,
+    }
 }
 
 fn is_script(d: cruor.Dom, id: u64) -> bool {

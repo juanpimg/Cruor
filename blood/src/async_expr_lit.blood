@@ -1,0 +1,202 @@
+namespace js
+
+// Object/array/template expression frames split from async_expr.blood.
+
+pub fn Interp.async_step_array(mut ix: Interp, move cont: AsyncCont, items: Vec<Expr>, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+            if cont.stage == 0 {
+                if cont.index >= items.len() {
+                    let c = cont
+                    let arr = ix.alloc_array(c.vals.clone())
+                    return AsyncAction.Complete(signal_normal(Value.Obj(arr)))
+                }
+                let item = items[cont.index].clone()
+                let c = cont
+                match item {
+                    .Spread(inner) => {
+                        c.flag = true
+                        return ix.expr_start_child(c, inner)
+                    },
+                    other => {
+                        c.flag = false
+                        return ix.expr_start_child(c, other)
+                    },
+                }
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let c = pair.0
+            if c.flag {
+                let vals = ix.iter_values_checked(c.pending_value.clone())?
+                for v in vals { c.vals.push(v.clone()) }
+                c.flag = false
+            } else {
+                c.vals.push(c.pending_value.clone())
+            }
+            c.index += 1
+            c.stage = 0
+            return AsyncAction.Replace(c)
+}
+
+pub fn Interp.async_step_object(mut ix: Interp, move cont: AsyncCont, entries: Vec<PropDef>, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+            if cont.obj is .None {
+                let h = ix.alloc_object(Option.Some(OBJECT_PROTO))
+                let c = cont
+                c.obj = Option.Some(h)
+                c.stage = 1
+                c.index = 0
+                return AsyncAction.Replace(c)
+            }
+            let h = cont.obj ?? 0
+            if cont.stage == 1 {
+                if cont.index >= entries.len() {
+                    return AsyncAction.Complete(signal_normal(Value.Obj(h)))
+                }
+                let entry = entries[cont.index].clone()
+                match entry {
+                    .Key(_, e) => return ix.expr_start_child(cont, e),
+                    .Computed(k, _) => return ix.expr_start_child(cont, k),
+                    .Spread(e) => return ix.expr_start_child(cont, e),
+                    .Getter(_, e) => return ix.expr_start_child(cont, e),
+                    .Setter(_, e) => return ix.expr_start_child(cont, e),
+                }
+            }
+            if cont.stage == 2 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                let entry = entries[c.index].clone()
+                match entry {
+                    .Key(k, _) => {
+                        ix.define_data(h, k, c.pending_value.clone())
+                        c.index += 1
+                        c.stage = 1
+                        return AsyncAction.Replace(c)
+                    },
+                    .Computed(_, v) => {
+                        c.vals.push(c.pending_value.clone())
+                        return ix.expr_start_child(c, v)
+                    },
+                    .Spread(_) => {
+                        ix.spread_into(h, c.pending_value.clone())?
+                        c.index += 1
+                        c.stage = 1
+                        return AsyncAction.Replace(c)
+                    },
+                    .Getter(k, _) => {
+                        ix.add_accessor(h, k, 1, c.pending_value.clone())
+                        c.index += 1
+                        c.stage = 1
+                        return AsyncAction.Replace(c)
+                    },
+                    .Setter(k, _) => {
+                        ix.add_accessor(h, k, 2, c.pending_value.clone())
+                        c.index += 1
+                        c.stage = 1
+                        return AsyncAction.Replace(c)
+                    },
+                }
+            }
+            if cont.stage == 3 {
+                let pair = expr_take_child(cont, has_child, child.clone())
+                if !pair.1 { return AsyncAction.Complete(child.clone()) }
+                let c = pair.0
+                let entry = entries[c.index].clone()
+                match entry {
+                    .Computed(_, _) => {
+                        let k = ix.key_of(c.vals[c.vals.len() - 1].clone())
+                        ix.define_data(h, k, c.pending_value.clone())
+                    },
+                    _ => {},
+                }
+                c.vals.pop() ?? Value.Undefined
+                c.index += 1
+                c.stage = 1
+                return AsyncAction.Replace(c)
+            }
+            return AsyncAction.Complete(signal_normal(Value.Obj(h)))
+}
+
+pub fn Interp.async_step_template(mut ix: Interp, move cont: AsyncCont, parts: Vec<Expr>, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+            if cont.stage == 0 {
+                let c = cont
+                c.vals.push(Value.Str(""))
+                c.index = 0
+                c.stage = 1
+                return AsyncAction.Replace(c)
+            }
+            if cont.stage == 1 {
+                if cont.index >= parts.len() {
+                    return AsyncAction.Complete(signal_normal(cont.vals[0].clone()))
+                }
+                let part = parts[cont.index].clone()
+                match part {
+                    .Str(s) => {
+                        let c = cont
+                        let out = ix.to_js_string(c.vals[0].clone())
+                        out.push(s)
+                        c.vals[0] = Value.Str(out)
+                        c.index += 1
+                        return AsyncAction.Replace(c)
+                    },
+                    other => return ix.expr_start_child(cont, other),
+                }
+            }
+            let pair = expr_take_child(cont, has_child, child.clone())
+            if !pair.1 { return AsyncAction.Complete(child.clone()) }
+            let c = pair.0
+            let out = ix.to_js_string(c.vals[0].clone())
+            out.push(ix.to_js_string(c.pending_value.clone()))
+            c.vals[0] = Value.Str(out)
+            c.index += 1
+            c.stage = 1
+            return AsyncAction.Replace(c)
+}
+
+pub fn Interp.async_step_tagged_template(mut ix: Interp, move cont: AsyncCont, tag: Expr, parts: Vec<Expr>, has_child: bool, child: AsyncSignal) -> AsyncAction fails { JsError } {
+    if cont.stage == 0 { return ix.expr_start_child(cont, tag) }
+    if cont.stage == 1 {
+        let pair = expr_take_child(cont, has_child, child.clone())
+        if !pair.1 { return AsyncAction.Complete(child.clone()) }
+        let c = pair.0
+        c.vals.push(c.pending_value.clone())
+        c.vals.push(Value.Obj(ix.alloc_array([])))
+        c.vals.push(Value.Obj(ix.alloc_array([])))
+        c.index = 0
+        c.stage = 2
+        return AsyncAction.Replace(c)
+    }
+    if cont.stage == 2 {
+        if cont.index >= parts.len() {
+            let c = cont
+            let strings = match c.vals[1].clone() { .Obj(h) => h, _ => 0 }
+            let subs = match c.vals[2].clone() { .Obj(h) => h, _ => 0 }
+            let cooked = c.vals[1].clone()
+            let raw = ix.alloc_array(ix.heap[strings].items.clone())
+            ix.heap[strings].props.push(new_data_prop("raw", Value.Obj(raw)))
+            let call_args: Vec<Value> = []
+            call_args.push(cooked)
+            for v in ix.heap[subs].items.clone() { call_args.push(v.clone()) }
+            let r = ix.call(c.vals[0].clone(), Value.Undefined, call_args)?
+            return AsyncAction.Complete(signal_normal(r))
+        }
+        let part = parts[cont.index].clone()
+        match part {
+            .Str(st) => {
+                let c = cont
+                let sh = match c.vals[1].clone() { .Obj(h) => h, _ => 0 }
+                ix.heap[sh].items.push(Value.Str(st))
+                c.index += 1
+                return AsyncAction.Replace(c)
+            },
+            other => return ix.expr_start_child(cont, other),
+        }
+    }
+    let pair = expr_take_child(cont, has_child, child.clone())
+    if !pair.1 { return AsyncAction.Complete(child.clone()) }
+    let c = pair.0
+    let subs = match c.vals[2].clone() { .Obj(h) => h, _ => 0 }
+    ix.heap[subs].items.push(c.pending_value.clone())
+    c.index += 1
+    c.stage = 2
+    return AsyncAction.Replace(c)
+}

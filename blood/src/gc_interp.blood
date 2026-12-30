@@ -1,0 +1,324 @@
+namespace js
+
+// Mark-and-sweep collector for the live tree-walking interpreter.
+//
+// Heap objects and frames are referenced by stable indices; swept slots are
+// cleared and reused through free lists so memory stays bounded. Collection
+// only runs at safe points (gc_safe_point) where no interpreter local holds an
+// unrooted temporary. Roots cover global/current frames, closures, pending
+// promise jobs, timers/listeners (reachable through heap properties), DOM
+// wrapper cache, generators, async tasks, module frames and the explicit
+// root stack used around callbacks.
+
+fn gc_mark_h(mut mark: Vec<bool>, mut work: Vec<u64>, h: u64, hn: u64) {
+    if h < hn && !mark[h] {
+        mark[h] = true
+        work.push(h)
+    }
+}
+
+fn gc_mark_v(mut mark: Vec<bool>, mut work: Vec<u64>, v: Value, hn: u64) {
+    match v {
+        .Obj(h) => gc_mark_h(mut mark, mut work, h, hn),
+        _ => {},
+    }
+}
+
+fn gc_mark_opt_v(mut mark: Vec<bool>, mut work: Vec<u64>, v: Option<Value>, hn: u64) {
+    match v {
+        .Some(x) => gc_mark_v(mut mark, mut work, x, hn),
+        .None => {},
+    }
+}
+
+fn gc_mark_opt_h(mut mark: Vec<bool>, mut work: Vec<u64>, h: Option<u64>, hn: u64) {
+    match h {
+        .Some(x) => gc_mark_h(mut mark, mut work, x, hn),
+        .None => {},
+    }
+}
+
+fn gc_mark_f(mut mark: Vec<bool>, mut work: Vec<u64>, f: u64, nframes: u64) {
+    if f < nframes && !mark[f] {
+        mark[f] = true
+        work.push(f)
+    }
+}
+
+fn gc_false_vec(n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(false)
+        i += 1
+    }
+    out
+}
+
+pub fn Interp.eval(mut ix: Interp, move expr: Expr) -> Value fails { JsError } {
+    ix.eval_depth += 1
+    let outcome: Result<Value, Value> = try {
+        Result.Ok(ix.eval_inner(expr)?)
+    } catch {
+        JsError.Thrown { value } => Result.Err(value),
+    }
+    ix.eval_depth -= 1
+    match outcome {
+        .Ok(v) => {
+            // Keep intermediate expression results rooted until the enclosing
+            // statement finishes so GC inside called functions is safe.
+            if ix.stmt_depth > 0 { ix.root_stack.push(v.clone()) }
+            v
+        },
+        .Err(e) => fail JsError.Thrown { value: e },
+    }
+}
+
+pub fn Interp.push_root(mut ix: Interp, move v: Value) {
+    ix.root_stack.push(v)
+}
+
+pub fn Interp.pop_roots(mut ix: Interp, n: u64) {
+    let i: u64 = 0
+    while i < n && ix.root_stack.len() > 0 {
+        let popped: Option<Value> = try { Option.Some(ix.root_stack.pop()?) } catch { std.NotFound { .. } => Option.None }
+        let _ = popped
+        i += 1
+    }
+}
+
+pub fn Interp.pop_roots_to(mut ix: Interp, base: u64) {
+    while ix.root_stack.len() > base {
+        let popped: Option<Value> = try { Option.Some(ix.root_stack.pop()?) } catch { std.NotFound { .. } => Option.None }
+        let _ = popped
+    }
+}
+
+/// Full mark-and-sweep over heap objects and frames. Returns freed objects.
+pub fn Interp.gc_collect(mut ix: Interp) -> u64 {
+    let hn = ix.heap.len()
+    let nframes = ix.frames.len()
+    let mark_h = gc_false_vec(hn)
+    let mark_f = gc_false_vec(nframes)
+    let hwork: Vec<u64> = []
+    let fwork: Vec<u64> = []
+
+    // Root frame 0 and the active frame chain.
+    gc_mark_f(mut mark_f, mut fwork, 0, nframes)
+    let cur = ix.current
+    let cf = cur
+    let guard: u64 = 0
+    while guard < nframes + 1 && cf < nframes {
+        gc_mark_f(mut mark_f, mut fwork, cf, nframes)
+        let p = ix.frames[cf].parent
+        if p == cf { break }
+        cf = p
+        guard += 1
+    }
+
+    // Built-in prototype handles are referenced by constants, not globals.
+    gc_mark_h(mut mark_h, mut hwork, OBJECT_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, ARRAY_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, FUNCTION_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, REGEX_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, MAP_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, SET_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, DATE_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, PROMISE_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, SYMBOL_PROTO, hn)
+    gc_mark_h(mut mark_h, mut hwork, GENERATOR_PROTO, hn)
+    // Interpreter-held roots.
+    gc_mark_v(mut mark_h, mut hwork, ix.last.clone(), hn)
+    gc_mark_opt_v(mut mark_h, mut hwork, ix.error.clone(), hn)
+    gc_mark_opt_v(mut mark_h, mut hwork, ix.pending_new_target.clone(), hn)
+    gc_mark_h(mut mark_h, mut hwork, ix.gen_marker, hn)
+    gc_mark_h(mut mark_h, mut hwork, ix.await_marker, hn)
+    gc_mark_v(mut mark_h, mut hwork, ix.gen_throw_value.clone(), hn)
+    for v in ix.gen_sent.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+    for v in ix.gen_yielded.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+    for v in ix.root_stack.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+    for v in ix.async_journal_values.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+    gc_mark_h(mut mark_h, mut hwork, ix.async_suspended_promise, hn)
+    gc_mark_h(mut mark_h, mut hwork, ix.async_task, hn)
+    for h in ix.dom_cache.clone() {
+        match h {
+            .Some(x) => gc_mark_h(mut mark_h, mut hwork, x, hn),
+            .None => {},
+        }
+    }
+    let jh = ix.job_head
+    let j: u64 = jh
+    while j < ix.jobs.len() {
+        let job = ix.jobs[j].clone()
+        gc_mark_v(mut mark_h, mut hwork, job.on_ok, hn)
+        gc_mark_v(mut mark_h, mut hwork, job.on_err, hn)
+        gc_mark_v(mut mark_h, mut hwork, job.value, hn)
+        gc_mark_v(mut mark_h, mut hwork, job.finally_cb, hn)
+        gc_mark_h(mut mark_h, mut hwork, job.child, hn)
+        j += 1
+    }
+    // Module cache frames and namespace objects are roots (module_loader).
+    for m in ix.module_cache.clone() {
+        gc_mark_f(mut mark_f, mut fwork, m.frame, nframes)
+        match m.namespace_obj {
+            .Some(ns) => gc_mark_h(mut mark_h, mut hwork, ns, hn),
+            .None => {},
+        }
+        gc_mark_h(mut mark_h, mut hwork, m.eval_promise, hn)
+    }
+    for e in ix.module_errors.clone() { gc_mark_v(mut mark_h, mut hwork, e, hn) }
+    for pair in ix.symbol_registry.clone() { gc_mark_h(mut mark_h, mut hwork, pair.1, hn) }
+
+    // Interleaved mark until both worklists are empty.
+    while hwork.len() > 0 || fwork.len() > 0 {
+        if fwork.len() > 0 {
+            let f = fwork.pop() ?? 0
+            if f < nframes {
+                gc_mark_f(mut mark_f, mut fwork, ix.frames[f].parent, nframes)
+                gc_mark_f(mut mark_f, mut fwork, ix.frames[f].caller, nframes)
+                let vars = ix.frames[f].vars.clone()
+                for b in vars {
+                    gc_mark_v(mut mark_h, mut hwork, b.value, hn)
+                    match b.alias_frame {
+                        .Some(af) => gc_mark_f(mut mark_f, mut fwork, af, nframes),
+                        .None => {},
+                    }
+                }
+            }
+        }
+        if hwork.len() > 0 {
+            let h = hwork.pop() ?? 0
+            if h < hn {
+                let tag = ix.heap[h].tag
+                let promise_action = ix.heap[h].promise_action
+                match ix.heap[h].proto {
+                    .Some(p) => gc_mark_h(mut mark_h, mut hwork, p, hn),
+                    .None => {},
+                }
+                for p in ix.heap[h].props.clone() {
+                    gc_mark_v(mut mark_h, mut hwork, p.value, hn)
+                    gc_mark_opt_v(mut mark_h, mut hwork, p.getter, hn)
+                    gc_mark_opt_v(mut mark_h, mut hwork, p.setter, hn)
+                }
+                for v in ix.heap[h].items.clone() {
+                    gc_mark_v(mut mark_h, mut hwork, v, hn)
+                }
+                gc_mark_opt_v(mut mark_h, mut hwork, ix.heap[h].super_val.clone(), hn)
+                gc_mark_opt_v(mut mark_h, mut hwork, ix.heap[h].bound_target.clone(), hn)
+                gc_mark_v(mut mark_h, mut hwork, ix.heap[h].bound_this.clone(), hn)
+                for v in ix.heap[h].bound_args.clone() {
+                    gc_mark_v(mut mark_h, mut hwork, v, hn)
+                }
+                gc_mark_v(mut mark_h, mut hwork, ix.heap[h].promise_value.clone(), hn)
+                for r in ix.heap[h].promise_reactions.clone() {
+                    gc_mark_v(mut mark_h, mut hwork, r.on_ok, hn)
+                    gc_mark_v(mut mark_h, mut hwork, r.on_err, hn)
+                    gc_mark_h(mut mark_h, mut hwork, r.child, hn)
+                    gc_mark_v(mut mark_h, mut hwork, r.finally_cb, hn)
+                }
+                gc_mark_opt_h(mut mark_h, mut hwork, ix.heap[h].promise_target, hn)
+                gc_mark_v(mut mark_h, mut hwork, ix.heap[h].gen_fn.clone(), hn)
+                gc_mark_v(mut mark_h, mut hwork, ix.heap[h].gen_this.clone(), hn)
+                for v in ix.heap[h].gen_args.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+                for v in ix.heap[h].gen_sent.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+                gc_mark_v(mut mark_h, mut hwork, ix.heap[h].gen_result.clone(), hn)
+                gc_mark_opt_h(mut mark_h, mut hwork, ix.heap[h].proxy_target, hn)
+                gc_mark_opt_h(mut mark_h, mut hwork, ix.heap[h].proxy_handler, hn)
+                gc_mark_v(mut mark_h, mut hwork, ix.heap[h].async_fn.clone(), hn)
+                gc_mark_v(mut mark_h, mut hwork, ix.heap[h].async_this.clone(), hn)
+                for v in ix.heap[h].async_args.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+                gc_mark_h(mut mark_h, mut hwork, ix.heap[h].async_result, hn)
+                for v in ix.heap[h].async_values.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+                match ix.heap[h].cont_frame {
+                    .Some(cf) => gc_mark_f(mut mark_f, mut fwork, cf, nframes),
+                    .None => {},
+                }
+                for c in ix.heap[h].cont.clone() {
+                    for v in c.vals.clone() { gc_mark_v(mut mark_h, mut hwork, v, hn) }
+                    gc_mark_v(mut mark_h, mut hwork, c.pending_value.clone(), hn)
+                    match c.obj {
+                        .Some(o) => gc_mark_h(mut mark_h, mut hwork, o, hn),
+                        .None => {},
+                    }
+                    match c.frame {
+                        .Some(f) => gc_mark_f(mut mark_f, mut fwork, f, nframes),
+                        .None => {},
+                    }
+                    match c.prev {
+                        .Some(f) => gc_mark_f(mut mark_f, mut fwork, f, nframes),
+                        .None => {},
+                    }
+                }
+                if tag == .Func {
+                    if promise_action == 0 {
+                        gc_mark_f(mut mark_f, mut fwork, ix.heap[h].env, nframes)
+                    } else if promise_action == 3 {
+                        gc_mark_h(mut mark_h, mut hwork, ix.heap[h].env, hn)
+                    }
+                }
+            }
+        }
+    }
+
+    // Sweep frames first: dead frames release bindings and frame slots.
+    let fi: u64 = 0
+    while fi < nframes {
+        let alive_f = if fi < ix.frame_alive.len() { ix.frame_alive[fi] } else { true }
+        if alive_f && !mark_f[fi] {
+            ix.frames[fi] = Frame { parent: 0, vars: [], function_scope: false }
+            if fi < ix.frame_alive.len() { ix.frame_alive[fi] = false }
+            ix.frame_free.push(fi)
+        }
+        fi += 1
+    }
+    // Sweep heap objects.
+    let freed: u64 = 0
+    let hi: u64 = 0
+    while hi < hn {
+        let alive_h = if hi < ix.heap_alive.len() { ix.heap_alive[hi] } else { true }
+        if alive_h && !mark_h[hi] {
+            ix.heap[hi] = gc_blank_obj()
+            if hi < ix.heap_alive.len() { ix.heap_alive[hi] = false }
+            ix.heap_free.push(hi)
+            freed += 1
+        }
+        hi += 1
+    }
+    // Recompute live count from the alive bitmap.
+    let live: u64 = 0
+    for a in ix.heap_alive.clone() {
+        if a { live += 1 }
+    }
+    ix.heap_live = live
+    ix.gc_freed += freed
+    ix.gc_collections += 1
+    let add = if live / 2 > 2048 { live / 2 } else { 2048 }
+    ix.gc_threshold = live + add
+    if live <= ix.heap_limit { ix.oom = false }
+    freed
+}
+
+pub fn Interp.gc_enforce_limit(mut ix: Interp) -> Option<Value> {
+    if ix.oom || ix.heap_live > ix.heap_limit {
+        ix.gc_collect()
+        if ix.heap_live > ix.heap_limit {
+            ix.oom = true
+            return Option.Some(ix.make_error("RangeError", "Maximum heap size exceeded"))
+        }
+        ix.oom = false
+    }
+    Option.None
+}
+
+pub fn Interp.gc_safe_point(mut ix: Interp) -> () fails { JsError } {
+    if ix.builtin_depth > 0 || ix.gc_lock > 0 {
+        return
+    }
+    if ix.heap_live >= ix.gc_threshold {
+        ix.gc_collect()
+    }
+    match ix.gc_enforce_limit() {
+        .Some(err) => fail JsError.Thrown { value: err },
+        .None => {},
+    }
+}
