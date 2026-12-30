@@ -29,7 +29,16 @@ struct Loaded {
 }
 /// Loads a local document by path; remote navigation goes through
 /// `load_target_cached` so it can use the HTTP cache and cookie jar.
-fn load_target(target: str, width: u64, view_h: u64) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
+/// OS entropy from getentropy/getrandom for Web Crypto in page scripts.
+/// Fails closed: when unavailable the pool is empty and crypto throws.
+pub fn host_entropy() -> Vec<u8> needs { std.sys.Random } {
+    match try std.sys.Random.bytes(8192) {
+        .Ok(bytes) => bytes,
+        .Err(_) => [],
+    }
+}
+
+fn load_target(target: str, width: u64, view_h: u64) -> Loaded needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let html = read_document(target.clone())
     let base_dir = dir_name(target.clone())
     if html.len() == 0 {
@@ -43,7 +52,7 @@ fn load_target(target: str, width: u64, view_h: u64) -> Loaded needs { std.sys.F
         }
     }
     let find_lines = ui_page_lines(html.clone())
-    let (rendered, sh) = render_document_hosted(html, width, base_dir.clone(), wall_secs() * 1000, view_h)
+    let (rendered, sh) = render_document_hosted(html, width, base_dir.clone(), wall_secs() * 1000, view_h, host_entropy())
     Loaded {
         url: target.clone(),
         base: base_dir.clone(),
@@ -108,11 +117,11 @@ fn download_loaded(page: FetchedPage, final_url: str, width: u64, dl_dir: str) -
 /// `Loaded.base` is the safe app-local directory where remote subresources are
 /// materialized (WS-3.2 #9). `State.url` keeps the final URL for link and
 /// cookie resolution; `State.doc_url` keeps the materialized base for rendering.
-pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+pub fn load_target_cached_policy(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
     load_target_cached_policy_dl(mut s, target, allow_private, allowed_origins, "Downloads".clone())
 }
 
-pub fn load_target_cached_policy_dl(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>, dl_dir: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+pub fn load_target_cached_policy_dl(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>, dl_dir: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
     let width: u64 = if s.view_w > 0 { s.view_w } else { 1000 }
     let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
     let target = normalize_user_url(target, local_exists)
@@ -146,7 +155,7 @@ pub fn load_target_cached_policy_dl(mut s: State, target: str, allow_private: bo
     let base_href = first_base_href(d)
     let _ = materialize_page_remote_budgeted_policy(d, final_url.clone(), base_href, base_dir.clone(), s.jar.clone(), now, allow_private, page.csp.clone(), s.blocked_hosts.clone())
     let ext_scripts = fetch_external_scripts_budgeted(d.clone(), final_url.clone(), allow_private, page.csp.clone(), s.blocked_hosts.clone())
-    let (rendered, sh) = render_document_hosted_with_externals_csp(page.html, width, base_dir.clone(), now * 1000, ext_scripts, page.csp.clone(), final_url.clone(), s.view_h)
+    let (rendered, sh) = render_document_hosted_with_externals_csp(page.html, width, base_dir.clone(), now * 1000, ext_scripts, page.csp.clone(), final_url.clone(), s.view_h, host_entropy())
     let (rendered, sh, next_jar) = finish_live_page_scripts(mut sh, rendered, width, base_dir.clone(), final_url.clone(), s.data_dir.clone(), allow_private, s.jar.clone(), now)
     s.jar = next_jar
     (s.clone(), Loaded {
@@ -338,7 +347,7 @@ pub fn iso_flush_pending_post(
 
 /// Loads `target` in the isolated child renderer (--isolated): the parent
 /// keeps network/cookies/cache/disk, the child does parse/style/JS/layout/paint.
-pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>, dl_dir: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, WorkerProcess } {
+pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: bool, allowed_origins: Vec<str>, dl_dir: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, WorkerProcess, std.sys.Random } {
     let width: u64 = if s.view_w > 0 { s.view_w } else { 1000 }
     let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
     let target = normalize_user_url(target, local_exists)
@@ -426,7 +435,7 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
     (s.clone(), loaded)
 }
 
-fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, WorkerProcess } {
+fn load_target_cached(mut s: State, target: str) -> (State, Loaded) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, WorkerProcess, std.sys.Random } {
     let allow_private = agent_args_allow_private(std.os.args())
     let allowed_origins = agent_collect_allowed_origins(std.os.args())
     let dl_dir = downloads_dir_for(s)

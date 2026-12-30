@@ -14,11 +14,11 @@ namespace cruor
 // calls `ScriptHost.run_due` on each frame.
 
 /// Maximum number of inline scripts executed per document.
-pub const W5_MAX_SCRIPTS: u64 = 64
+pub const W5_MAX_SCRIPTS: u64 = 10_000
 
 // Budgets: inline sources are bounded by the page size (capped at
 // W5_MAX_SCRIPT_BYTES); external sources use js.EXT_SCRIPT_* instead.
-pub const W5_MAX_SCRIPT_BYTES: u64 = 1_048_576
+pub const W5_MAX_SCRIPT_BYTES: u64 = 8_388_608
 
 // --- stateful host for the browser shell -----------------------------------
 
@@ -42,16 +42,16 @@ pub struct ScriptHost {
 
 /// Parses nothing: runs the inline `<script>` elements already in `d` under
 /// the given deterministic clock (ms), keeping `ix` alive for timers/events.
-pub fn ScriptHost.new(move d: Dom, now_ms: u64) -> ScriptHost {
-    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, W5_MAX_SCRIPT_BYTES, now_ms)
+pub fn ScriptHost.new(move d: Dom, now_ms: u64, entropy: Vec<u8> = []) -> ScriptHost {
+    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, W5_MAX_SCRIPT_BYTES, now_ms, entropy)
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
     ScriptHost { ix: out.ix, scripts_run: out.count, error, dcl_fired: 0, dcl_dispatched: false, errors: out.errors.clone() }
 }
 
 /// Convenience for hosts that start from raw HTML bytes.
-pub fn ScriptHost.from_html(html: str, now_ms: u64) -> ScriptHost {
+pub fn ScriptHost.from_html(html: str, now_ms: u64, entropy: Vec<u8> = []) -> ScriptHost {
     let d = parse(html)
-    let sh = ScriptHost.new(move d, now_ms)
+    let sh = ScriptHost.new(move d, now_ms, entropy)
     sh.dispatch_dom_content_loaded()
 }
 
@@ -111,11 +111,11 @@ pub fn dispatch_dom_content_loaded(mut ix: js.Interp, d: Dom) -> (js.Interp, u64
 ///
 /// Returns the mutated Dom, the number of scripts executed, and the first
 /// thrown error rendered as a string ("" when no script failed).
-pub fn run_document_scripts(move d: Dom, html: str) -> (Dom, u64, str) {
+pub fn run_document_scripts(move d: Dom, html: str, entropy: Vec<u8> = []) -> (Dom, u64, str) {
     // Script text originates in `html`, so its length bounds the total inline
     // source bytes; cap both by the document size and by W5_MAX_SCRIPT_BYTES.
     let cap = if html.len() < W5_MAX_SCRIPT_BYTES { html.len() } else { W5_MAX_SCRIPT_BYTES }
-    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, cap, 0)
+    let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, cap, 0, entropy)
     let count = out.count
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
     let ix = out.ix
@@ -141,9 +141,10 @@ pub fn render_document_hosted_with_externals(
     base: str,
     now_ms: u64,
     external_sources: Vec<(str, str)>,
+    entropy: Vec<u8> = [],
 ) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     render_document_hosted_with_externals_init_csp(
-        html, width, base, now_ms, external_sources, "".clone(), "".clone(), "".clone(),
+        html, width, base, now_ms, external_sources, "".clone(), "".clone(), "".clone(), DEFAULT_VIEWPORT_HEIGHT, entropy,
     )
 }
 
@@ -154,9 +155,10 @@ pub fn render_document_hosted_with_externals_init(
     now_ms: u64,
     external_sources: Vec<(str, str)>,
     init_script: str,
+    entropy: Vec<u8> = [],
 ) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     render_document_hosted_with_externals_init_csp(
-        html, width, base, now_ms, external_sources, init_script, "".clone(), "".clone(),
+        html, width, base, now_ms, external_sources, init_script, "".clone(), "".clone(), DEFAULT_VIEWPORT_HEIGHT, entropy,
     )
 }
 
@@ -169,9 +171,10 @@ pub fn render_document_hosted_with_externals_csp(
     csp_header: str,
     page_url: str,
     view_h: u64 = DEFAULT_VIEWPORT_HEIGHT,
+    entropy: Vec<u8> = [],
 ) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     render_document_hosted_with_externals_init_csp(
-        html, width, base, now_ms, external_sources, "".clone(), csp_header, page_url, view_h,
+        html, width, base, now_ms, external_sources, "".clone(), csp_header, page_url, view_h, entropy,
     )
 }
 
@@ -185,6 +188,7 @@ pub fn render_document_hosted_with_externals_init_csp(
     csp_header: str,
     page_url: str,
     view_h: u64 = DEFAULT_VIEWPORT_HEIGHT,
+    entropy: Vec<u8> = [],
 ) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     let d0 = parse(html)
     let csp = csp_from_header_and_dom(csp_header.clone(), d0.clone())
@@ -194,7 +198,7 @@ pub fn render_document_hosted_with_externals_init_csp(
     let init = "__cruor_set_viewport(${width}, ${view_h});\n${init_script}".clone()
     let out = js.run_scripts_interp_with_externals_init(
         move d, W5_MAX_SCRIPTS, cap, now_ms, external_sources, init,
-        csp_header.clone(), page_url.clone(),
+        csp_header.clone(), page_url.clone(), entropy,
     )
     let count = out.count
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
@@ -209,9 +213,9 @@ pub fn render_document_hosted_with_externals_init_csp(
 /// Runs inline scripts with the host's wall clock, dispatches DOMContentLoaded
 /// once, paints the document and returns both the render and the live host.
 /// Audit R2 #9: keeps the interpreter alive so `--ui` can drive timers.
-pub fn render_document_hosted(html: str, width: u64, base: str, now_ms: u64, view_h: u64 = DEFAULT_VIEWPORT_HEIGHT) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
+pub fn render_document_hosted(html: str, width: u64, base: str, now_ms: u64, view_h: u64 = DEFAULT_VIEWPORT_HEIGHT, entropy: Vec<u8> = []) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     let none_ext: Vec<(str, str)> = []
-    render_document_hosted_with_externals_csp(html, width, base, now_ms, none_ext, "".clone(), "".clone(), view_h)
+    render_document_hosted_with_externals_csp(html, width, base, now_ms, none_ext, "".clone(), "".clone(), view_h, entropy)
 }
 
 /// Repaints the document carried by `s.script_host` after script-driven DOM

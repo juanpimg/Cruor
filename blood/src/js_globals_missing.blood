@@ -1,0 +1,386 @@
+namespace js
+
+// Missing Web Platform globals needed by real sites (SITE-COMPAT.md):
+// performance, encodeURI/decodeURI family, ReadableStream, typed arrays,
+// WeakMap/WeakSet and globalThis reflection. Pure ES5-ish bootstrap, no caps.
+// Specs: ECMA-262 §19.2.6 (URI functions), WHATWG Streams §4.2,
+// ECMA-262 §23.2 / §24.1 (TypedArrays), HR Time §4 (performance).
+
+const WEB_APIS_GLOBALS_MARKER: str = "__cruor_web_apis_globals_installed"
+
+const WEB_APIS_GLOBALS_BOOTSTRAP: str = r#"
+var __cruor_web_apis_globals_installed = true;
+
+// --- performance (High Resolution Time §4) -------------------------------
+var __cruor_perf_origin = Date.now();
+var performance = {
+  timeOrigin: __cruor_perf_origin,
+  now: function () { return Date.now() - __cruor_perf_origin; },
+  mark: function (n) { return 0; },
+  measure: function (n, s, e) { return { name: String(n), duration: 0 }; },
+  clearMarks: function () {},
+  clearMeasures: function () {},
+  getEntriesByType: function () { return []; },
+  getEntriesByName: function () { return []; }
+};
+
+// --- URI encoding / decoding (ECMA-262 §19.2.6) ---------------------------
+function __cruor_utf8_bytes(s) {
+  var out = [];
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+      var lo = s.charCodeAt(i + 1);
+      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+        c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+        i++;
+      }
+    }
+    if (c < 0x80) { out.push(c); }
+    else if (c < 0x800) { out.push(0xC0 | (c >> 6), 0x80 | (c & 63)); }
+    else if (c < 0x10000) {
+      out.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    } else {
+      out.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+  }
+  return out;
+}
+function __cruor_uri_hex_byte(b) {
+  var h = '0123456789ABCDEF';
+  return h.charAt((b >> 4) & 15) + h.charAt(b & 15);
+}
+function __cruor_uri_encode(s, extra) {
+  var bytes = __cruor_utf8_bytes(String(s));
+  var out = '';
+  for (var i = 0; i < bytes.length; i++) {
+    var b = bytes[i];
+    var ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+      b === 45 || b === 95 || b === 46 || b === 33 || b === 126 || b === 42 || b === 39 ||
+      b === 40 || b === 41 || extra.indexOf(String.fromCharCode(b)) >= 0;
+    if (ok) { out += String.fromCharCode(b); }
+    else { out += '%' + __cruor_uri_hex_byte(b); }
+  }
+  return out;
+}
+function __cruor_uri_decode(s, reserved) {
+  var str = String(s);
+  var bytes = [];
+  var out_reserved = '';
+  var i = 0;
+  while (i < str.length) {
+    if (str.charAt(i) === '%') {
+      if (i + 2 >= str.length) { throw new Error('URIError: malformed URI sequence'); }
+      var a = __cruor_hex_val(str.charAt(i + 1));
+      var b = __cruor_hex_val(str.charAt(i + 2));
+      if (a < 0 || b < 0) { throw new Error('URIError: malformed URI sequence'); }
+      var v = a * 16 + b;
+      if (reserved.indexOf(String.fromCharCode(v)) >= 0) {
+        out_reserved += '%' + __cruor_uri_hex_byte(v);
+      } else {
+        bytes.push(v);
+      }
+      i += 3;
+    } else {
+      var ch = str.charCodeAt(i);
+      if (ch >= 0x80) { throw new Error('URIError: malformed URI sequence'); }
+      bytes.push(ch);
+      i++;
+    }
+  }
+  // UTF-8 decode with surrogates preserved as code units.
+  var out = out_reserved;
+  var j = 0;
+  while (j < bytes.length) {
+    var b0 = bytes[j];
+    var cp = b0;
+    var width = 1;
+    if (b0 >= 0xC2 && b0 <= 0xDF) { width = 2; cp = b0 & 31; }
+    else if (b0 >= 0xE0 && b0 <= 0xEF) { width = 3; cp = b0 & 15; }
+    else if (b0 >= 0xF0 && b0 <= 0xF4) { width = 4; cp = b0 & 7; }
+    if (j + width > bytes.length) { throw new Error('URIError: malformed URI sequence'); }
+    for (var k = 1; k < width; k++) {
+      var bx = bytes[j + k];
+      if ((bx & 0xC0) !== 0x80) { throw new Error('URIError: malformed URI sequence'); }
+      cp = (cp << 6) | (bx & 63);
+    }
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+      throw new Error('URIError: malformed URI sequence');
+    }
+    if (cp < 0x10000) { out += String.fromCharCode(cp); }
+    else {
+      cp -= 0x10000;
+      out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 1023));
+    }
+    j += width;
+  }
+  return out;
+}
+function __cruor_hex_val(c) {
+  if (c >= '0' && c <= '9') { return c.charCodeAt(0) - 48; }
+  if (c >= 'A' && c <= 'F') { return c.charCodeAt(0) - 55; }
+  if (c >= 'a' && c <= 'f') { return c.charCodeAt(0) - 87; }
+  return -1;
+}
+function encodeURIComponent(s) { return __cruor_uri_encode(s, ''); }
+function encodeURI(s) { return __cruor_uri_encode(s, ';/?:@&=+$,#'); }
+function decodeURIComponent(s) { return __cruor_uri_decode(s, ''); }
+function decodeURI(s) { return __cruor_uri_decode(s, ';/?:@&=+$,#'); }
+
+// --- Typed arrays and ArrayBuffer (ECMA-262 §23.2 / §24.1) ---------------
+// shortcut: views are plain arrays backed by their own storage, not shared
+// byte offsets; subarray() copies. Subir con native ArrayBuffer en js_vm.
+function ArrayBuffer(n) {
+  var len = typeof n === 'number' && n > 0 ? Math.floor(n) : 0;
+  var a = [];
+  for (var i = 0; i < len; i++) { a.push(0); }
+  a.byteLength = len;
+  return a;
+}
+ArrayBuffer.isView = function (v) {
+  return !!v && typeof v.BYTES_PER_ELEMENT === 'number' && typeof v.length === 'number';
+};
+function DataView(buf, byteOffset, byteLength) {
+  var len = buf && typeof buf.length === 'number' ? buf.length : 0;
+  this.buffer = buf;
+  this.byteLength = typeof byteLength === 'number' ? byteLength : len;
+  this.byteOffset = typeof byteOffset === 'number' ? byteOffset : 0;
+  this._bytes = [];
+  for (var i = 0; i < this.byteLength; i++) {
+    this._bytes.push(buf && buf[byteOffset + i] !== undefined ? buf[byteOffset + i] : 0);
+  }
+}
+DataView.prototype.getUint8 = function (o) { return this._bytes[o] || 0; };
+DataView.prototype.setUint8 = function (o, v) { this._bytes[o] = Number(v) & 255; };
+
+// shortcut: typed arrays are dense arrays with per-constructor prototypes;
+// index assignment after construction is not coerced/clamped. Subir con
+// native IntegerIndexedElementSet en js_vm (ECMA-262 §10.4.5.16).
+function __cruor_ta_norm(name, v) {
+  var n = Number(v);
+  if (isNaN(n) || n === Infinity || n === -Infinity) { return 0; }
+  if (name === 'Float32' || name === 'Float64') { return n; }
+  n = Math.floor(n);
+  var bits = name === 'Int8' || name === 'Uint8' || name === 'Uint8Clamped' ? 8 :
+    (name === 'Int16' || name === 'Uint16' ? 16 : 32);
+  var mod = Math.pow(2, bits);
+  n = n % mod;
+  if (n < 0) { n += mod; }
+  if (name === 'Int8' || name === 'Int16' || name === 'Int32') {
+    if (n >= mod / 2) { n -= mod; }
+  }
+  if (name === 'Uint8Clamped') {
+    if (Number(v) < 0) { n = 0; }
+    else if (Number(v) > 255) { n = 255; }
+    else { n = Math.round(Number(v)); }
+  }
+  return n;
+}
+function __cruor_make_ta(name, bpe) {
+  var Ctor = function (arg, byteOffset, length) {
+    var a = [];
+    var len = 0;
+    if (typeof arg === 'number') { len = Number(arg); }
+    else if (arg && typeof arg.length === 'number') {
+      len = Number(arg.length);
+      for (var i = 0; i < len; i++) { a.push(__cruor_ta_norm(name, arg[i])); }
+    }
+    if (len < 0) { len = 0; }
+    for (var j = a.length; j < len; j++) { a.push(0); }
+    this.length = len;
+    for (var q = 0; q < len; q++) { this[q] = a[q]; }
+    this.BYTES_PER_ELEMENT = bpe;
+    this.byteLength = len * bpe;
+    this.byteOffset = 0;
+    this.buffer = null;
+    this.__cruor_ta = name;
+  };
+  Ctor.BYTES_PER_ELEMENT = bpe;
+  Ctor.prototype = Object.create(Array.prototype);
+  Ctor.prototype.BYTES_PER_ELEMENT = bpe;
+  Ctor.prototype.set = function (src, off) {
+    var o = off === undefined ? 0 : Number(off);
+    for (var i = 0; i < src.length; i++) { this[o + i] = src[i]; }
+  };
+  Ctor.prototype.subarray = function (start, end) {
+    var s = start === undefined ? 0 : Number(start);
+    var e = end === undefined ? this.length : Number(end);
+    var out = [];
+    for (var i = s; i < e && i < this.length; i++) { out.push(this[i]); }
+    out.length = e - s > 0 ? Math.min(e, this.length) - s : 0;
+    out.BYTES_PER_ELEMENT = bpe;
+    out.byteLength = out.length * bpe;
+    return out;
+  };
+  Ctor.prototype.fill = function (v, start, end) {
+    var s = start === undefined ? 0 : Number(start);
+    var e = end === undefined ? this.length : Number(end);
+    for (var i = s; i < e && i < this.length; i++) { this[i] = v; }
+    return this;
+  };
+  return Ctor;
+}
+var Int8Array = __cruor_make_ta('Int8', 1);
+var Uint8Array = __cruor_make_ta('Uint8', 1);
+var Uint8ClampedArray = __cruor_make_ta('Uint8Clamped', 1);
+var Int16Array = __cruor_make_ta('Int16', 2);
+var Uint16Array = __cruor_make_ta('Uint16', 2);
+var Int32Array = __cruor_make_ta('Int32', 4);
+var Uint32Array = __cruor_make_ta('Uint32', 4);
+var Float32Array = __cruor_make_ta('Float32', 4);
+var Float64Array = __cruor_make_ta('Float64', 8);
+
+// --- WeakMap / WeakSet (ECMA-262 §24.3 / §24.4) ---------------------------
+// shortcut: object-only keys are enforced, but entries are held strongly until
+// the interpreter's arena GC; subir con weak keys en js_vm.
+function WeakMap() {
+  this.__wm = new Map();
+}
+WeakMap.prototype.get = function (k) {
+  if (k === null || (typeof k !== 'object' && typeof k !== 'function')) { return undefined; }
+  return this.__wm.get(k);
+};
+WeakMap.prototype.set = function (k, v) {
+  if (k === null || (typeof k !== 'object' && typeof k !== 'function')) {
+    throw new TypeError('Invalid value used as weak map key');
+  }
+  this.__wm.set(k, v);
+  return this;
+};
+WeakMap.prototype.has = function (k) {
+  if (k === null || (typeof k !== 'object' && typeof k !== 'function')) { return false; }
+  return this.__wm.has(k);
+};
+WeakMap.prototype.delete = function (k) { return this.__wm.delete(k); };
+
+function WeakSet() {
+  this.__ws = new Set();
+}
+WeakSet.prototype.add = function (v) {
+  if (v === null || (typeof v !== 'object' && typeof v !== 'function')) {
+    throw new TypeError('Invalid value used in weak set');
+  }
+  this.__ws.add(v);
+  return this;
+};
+WeakSet.prototype.has = function (v) { return this.__ws.has(v); };
+WeakSet.prototype.delete = function (v) { return this.__ws.delete(v); };
+
+// --- ReadableStream (WHATWG Streams §4.2, basic pull/reader path) ---------
+function ReadableStream(underlying) {
+  var src = underlying || {};
+  var queue = [];
+  var qhead = 0;
+  var closed = false;
+  var errored = null;
+  var pulling = false;
+  var stream = this;
+  function pending() { return queue.length - qhead; }
+  function take() { var v = queue[qhead]; queue[qhead] = undefined; qhead++; return v; }
+  function do_pull() {
+    if (closed || errored || pulling || pending() > 0) { return; }
+    if (typeof src.pull === 'function') {
+      pulling = true;
+      try {
+        src.pull({
+          enqueue: function (chunk) { queue.push(chunk); pulling = false; },
+          close: function () { closed = true; pulling = false; },
+          error: function (e) { errored = e; pulling = false; }
+        });
+      } catch (e) { errored = e; pulling = false; }
+    } else {
+      closed = true;
+      pulling = false;
+    }
+  }
+  this.locked = false;
+  this.getReader = function () {
+    if (stream.locked) { throw new TypeError('ReadableStream is locked'); }
+    stream.locked = true;
+    return {
+      read: function () {
+        do_pull();
+        if (pending() > 0) { return Promise.resolve({ value: take(), done: false }); }
+        if (errored) { return Promise.reject(errored); }
+        if (closed) { return Promise.resolve({ value: undefined, done: true }); }
+        return Promise.resolve({ value: undefined, done: false });
+      },
+      cancel: function (reason) {
+        if (typeof src.cancel === 'function') { src.cancel(reason); }
+        closed = true;
+        stream.locked = false;
+        return Promise.resolve();
+      },
+      releaseLock: function () { stream.locked = false; }
+    };
+  };
+  this.cancel = function (reason) {
+    if (typeof src.cancel === 'function') { src.cancel(reason); }
+    closed = true;
+    return Promise.resolve();
+  };
+  this.pipeTo = function (dest) {
+    var reader = stream.getReader();
+    function step() {
+      return reader.read().then(function (r) {
+        if (r.done) { reader.releaseLock(); return dest.close ? dest.close() : undefined; }
+        return dest.write ? dest.write(r.value).then(step) : step();
+      });
+    }
+    return step();
+  };
+  if (typeof src.start === 'function') {
+    src.start({
+      enqueue: function (chunk) { queue.push(chunk); },
+      close: function () { closed = true; },
+      error: function (e) { errored = e; }
+    });
+  }
+}
+
+// --- globalThis reflection (ECMA-262 §19.1.1) -----------------------------
+function URIError(message) { return new Error('URIError' + (message ? ': ' + message : '')); }
+window.performance = performance;
+self.performance = performance;
+
+var __cruor_global_names = [
+  'window', 'self', 'globalThis', 'document', 'navigator', 'location', 'history',
+  'performance', 'crypto', 'console', 'Math', 'JSON', 'Object', 'Array', 'String',
+  'Number', 'Boolean', 'Symbol', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise',
+  'Date', 'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'URIError',
+  'URL', 'URLSearchParams', 'Headers', 'Response', 'Request', 'fetch',
+  'localStorage', 'sessionStorage', 'HTMLElement', 'Element', 'Node', 'Document',
+  'Event', 'CustomEvent', 'Blob', 'FormData', 'FileReader', 'WebSocket',
+  'AbortController', 'AbortSignal', 'TextEncoder', 'TextDecoder', 'atob', 'btoa',
+  'encodeURIComponent', 'encodeURI', 'decodeURIComponent', 'decodeURI',
+  'ReadableStream', 'ArrayBuffer', 'DataView', 'Int8Array', 'Uint8Array',
+  'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+  'Float32Array', 'Float64Array', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+  'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask',
+  'addEventListener', 'removeEventListener', 'dispatchEvent', 'getComputedStyle',
+  'requestAnimationFrame', 'cancelAnimationFrame', 'MutationObserver',
+  'ResizeObserver', 'IntersectionObserver', 'matchMedia', 'structuredClone',
+  'customElements', 'CSS', 'CSSStyleSheet', 'XMLHttpRequest'
+];
+for (var gi = 0; gi < __cruor_global_names.length; gi++) {
+  var gname = __cruor_global_names[gi];
+  try {
+    var gval = eval(gname);
+    if (typeof gval !== 'undefined') { globalThis[gname] = gval; }
+  } catch (e) {}
+}
+"#
+
+fn web_apis_globals_present(ix: Interp) -> bool {
+    match ix.lookup(WEB_APIS_GLOBALS_MARKER) {
+        .Bool(true) => true,
+        _ => false,
+    }
+}
+
+/// Installs the missing global constructors/functions for real-site scripts.
+pub fn Interp.install_web_apis_globals(mut ix: Interp) {
+    if web_apis_globals_present(ix) { return }
+    let _ = ix.run_source(WEB_APIS_GLOBALS_BOOTSTRAP)
+}
+

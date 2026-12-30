@@ -24,6 +24,8 @@ fn precedence(k: TokenKind) -> u64 {
         8
     } else if k == .Plus || k == .Minus {
         9
+    } else if k == .StarStar {
+        11
     } else if k == .Star || k == .Slash || k == .Percent {
         10
     } else {
@@ -36,6 +38,8 @@ fn binary_op(k: TokenKind) -> BinaryOp {
         .Add
     } else if k == .Minus {
         .Sub
+    } else if k == .StarStar {
+        .Pow
     } else if k == .Star {
         .Mul
     } else if k == .Slash {
@@ -189,13 +193,17 @@ fn Parser.try_arrow(mut p: Parser) -> Option<Expr> {
 
 // Expression bodies become `return expr` so both forms execute the same way.
 fn Parser.arrow_body(mut p: Parser, pl: ParamList, is_async: bool) -> Expr {
+    let saved_no_in = p.no_in
+    p.no_in = false
     if p.check(.LBrace) {
         let body = p.parse_block()
+        p.no_in = saved_no_in
         Expr.Arrow(pl.params.clone(), prologue_then(pl.prologue.clone(), body), is_async)
     } else {
         let e = p.parse_assignment()
         let body: Vec<Stmt> = []
         body.push(Stmt.Return(Option.Some(e)))
+        p.no_in = saved_no_in
         Expr.Arrow(pl.params.clone(), prologue_then(pl.prologue.clone(), body), is_async)
     }
 }
@@ -216,6 +224,7 @@ fn Parser.parse_assignment(mut p: Parser) -> Expr {
         .None => {},
     }
     let left = p.parse_ternary()
+    if p.nl_before() { return left }
     if p.eat(.Assign) {
         if has_optional_chain(left.clone()) {
             p.fail("Invalid left-hand side in assignment")
@@ -231,6 +240,9 @@ fn Parser.parse_assignment(mut p: Parser) -> Expr {
     }
     if p.eat(.MinusAssign) {
         return Expr.Compound(to_target(left), .Sub, p.parse_assignment())
+    }
+    if p.eat(.StarStarAssign) {
+        return Expr.Compound(to_target(left), .Pow, p.parse_assignment())
     }
     if p.eat(.StarAssign) {
         return Expr.Compound(to_target(left), .Mul, p.parse_assignment())
@@ -301,7 +313,8 @@ fn Parser.parse_binary(mut p: Parser, min_prec: u64) -> Expr {
         }
         let word = if k == .Ident { p.text() } else { "" }
         p.pos += 1
-        let right = p.parse_binary(prec + 1)
+        // ECMA-262 §12.6: `**` is right-associative.
+        let right = p.parse_binary(if k == .StarStar { prec } else { prec + 1 })
         left = combine_binary(k, word, move left, move right)
     }
     left
@@ -379,13 +392,13 @@ fn Parser.parse_postfix(mut p: Parser) -> Expr {
     if p.check(.Template) && has_optional_chain(out.clone()) {
         p.fail("Optional chaining cannot appear in the tag of tagged template expressions")
     }
-    if p.eat(.PlusPlus) {
+    if !p.nl_before() && p.eat(.PlusPlus) {
         if has_optional_chain(out.clone()) {
             p.fail("Invalid left-hand side expression in postfix operation")
         }
         return Expr.Update(false, true, to_target(out))
     }
-    if p.eat(.MinusMinus) {
+    if !p.nl_before() && p.eat(.MinusMinus) {
         if has_optional_chain(out.clone()) {
             p.fail("Invalid left-hand side expression in postfix operation")
         }
