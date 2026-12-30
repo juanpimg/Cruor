@@ -77,6 +77,7 @@ def build_blood_view(root: Path, dest: Path) -> Path:
         "CONTRIBUTING.md",
         "docs/DESLOP-AUDIT.md",
         "docs/GETTING-STARTED.md",
+        "docs/VISUAL-PARITY.md",
     )
     for relative in documented:
         source = root / relative
@@ -122,6 +123,12 @@ GATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("main_guard", (PY, "tools/check_main_guard.py")),
     ("parity_schema", (PY, "tools/check_parity_schema.py")),
     ("parity_baseline", (PY, "tools/check_parity_baseline.py", BASELINE)),
+    ("fixture_hashes", (PY, "tools/check_fixture_hashes.py")),
+    ("fixture_links", (PY, "tools/check_fixture_links.py")),
+    ("real_site_md5", (PY, "tools/check_real_site_md5.py")),
+    ("wpt_manifest_files", (PY, "tools/check_wpt_manifest_files.py")),
+    ("test262_pin", (PY, "tools/test262_pin.py", "--check")),
+    ("parity_docs", (PY, "tools/check_parity_docs.py")),
     ("real_site_snapshots", (PY, "tools/check_real_site_snapshots.py")),
     ("tool_test_coverage", (PY, "tools/check_tool_test_coverage.py")),
     ("real_site_manifest", (PY, "tools/check_real_site_manifest.py")),

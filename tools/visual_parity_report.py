@@ -2,7 +2,7 @@
 """Build a Markdown/JSON parity report from *-cruor.png / *-chrome.png pairs.
 
 No Rust compilation and no browser automation: it consumes captures produced
-separately (see docs/archive/rust/VISUAL-PARITY.md) and reuses tools/visual_parity.py.
+separately (see docs/VISUAL-PARITY.md) and reuses tools/visual_parity.py.
 
 Usage:
     python3 tools/visual_parity_report.py DIRECTORY [--site example --site rust]

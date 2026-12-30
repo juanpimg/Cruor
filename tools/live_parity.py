@@ -248,7 +248,7 @@ def measure(site: dict, out: Path, chrome: str, threshold: int, system_fonts: bo
 
 
 def markdown(report: dict) -> str:
-    """Render the report as the Markdown table published in docs/archive/rust/VISUAL-PARITY.md."""
+    """Render the report as the Markdown table published in docs/VISUAL-PARITY.md."""
     lines = [
         "| id | Píxeles cambiados | % | Diff media | Peor zona (x,y) |",
         "|---|---:|---:|---:|---|",

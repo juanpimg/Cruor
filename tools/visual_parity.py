@@ -7,7 +7,7 @@ Usage:
 A pixel counts as changed when its largest per-channel absolute difference is
 greater than ``--threshold``. ``--side`` writes a side-by-side image. Requires
 Pillow; the engine and reference capture are produced separately (see
-``docs/archive/rust/VISUAL-PARITY.md``).
+``docs/VISUAL-PARITY.md``).
 """
 from __future__ import annotations
 

@@ -1,5 +1,9 @@
 # Paridad visual frente a otros motores
 
+> Las cifras y la baseline son de la etapa Rust: sirven de referencia de regresión
+> para las herramientas, no describen el motor Blood (ver
+> [`H5-PARITY.md`](blood-port/H5-PARITY.md)). Las rutas `crates/` ya no existen.
+
 Este documento registra la comparación de Cruor con **Google Chrome 157.0.8103.50**
 sobre las instantáneas versionadas de sitios reales (`tests/fixtures/real-sites/`).
 Es una medición de render, no una métrica de conformidad WPT.
@@ -11,7 +15,7 @@ Es una medición de render, no una métrica de conformidad WPT.
    google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
      --force-device-scale-factor=1 --window-size=1024,768 \
      --virtual-time-budget=3000 --screenshot=out-chrome.png \
-     file:///home/jp/Cruor/tests/fixtures/real-sites/example.html
+     file://<repo>/tests/fixtures/real-sites/example.html
    ```
    **`--headless=new` no es opcional.** El modo *headless* antiguo (sin `=new`)
    compone distinto: sobre `hn.html` produce otra maquetación (cuerpo de 993 px
@@ -42,11 +46,7 @@ compilar:
 +0,5 puntos porcentuales y +1,0 de diferencia media). La propia baseline se
 valida contra el manifiesto de sitios y su esquema con
 `python3 tools/check_parity_schema.py`. La tabla de este documento se comprueba
-contra la baseline mediante `python3 tools/check_parity_docs.py`. El registro de
-todos estos artefactos en el ledger se comprueba con
-`python3 tools/check_parity_ledger.py`, y que la lista de artefactos declarada
-esté completa con `python3 tools/check_parity_inventory.py`.
-
+contra la baseline mediante `python3 tools/check_parity_docs.py`. 
 Las capturas usadas para estas mediciones están bajo `/tmp/opencode/compare-out/`
 (temporales, no versionadas); la herramienta y su metodología sí están versionadas.
 
@@ -360,7 +360,7 @@ uno en `/tmp/live-parity/<id>-side.png`.
 - Revisar el código fuente con `deslop-please --allow .deslop-please.allow` y
   reportar hallazgos, sin necesidad de `cargo build`.
 - Ejecutar los gates Python puros: `tools/check_arch.py`,
-  `tools/check_docs_links.py`, `tools/audit_coverage.py --check --strict`.
+  `tools/check_docs_links.py`.
 
 
 ## Referencia cruzada Chrome + Firefox (2026-12-14)
@@ -373,11 +373,11 @@ versionadas autocontenidas, con el viewport indicado y sin scrollbar:
 google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
   --force-device-scale-factor=1 --window-size=1000,700 \
   --virtual-time-budget=3000 --screenshot=hn_chrome.png \
-  file:///home/jp/Cruor/tests/fixtures/real-sites/hn.html
+  file://<repo>/tests/fixtures/real-sites/hn.html
 # Firefox
 firefox --headless --no-remote --profile /tmp/ffprofile \
   --window-size=1000,700 --screenshot hn_firefox.png \
-  file:///home/jp/Cruor/tests/fixtures/real-sites/hn.html
+  file://<repo>/tests/fixtures/real-sites/hn.html
 ```
 
 Comparación con el render determinista de Cruor (`render` release,

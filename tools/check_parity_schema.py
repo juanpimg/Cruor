@@ -6,7 +6,7 @@ metrics entry and that each entry follows the schema produced by
 ``tools/visual_parity.py``.
 
 The baseline is measured from the vendored copies under
-``tests/fixtures/real-sites/`` (see ``docs/archive/rust/VISUAL-PARITY.md``), so only sites
+``tests/fixtures/real-sites/`` (see ``docs/VISUAL-PARITY.md``), so only sites
 that declare a ``snapshot`` can have a reproducible entry. Live-only sites
 (no ``snapshot``) are measured against the network and therefore have no
 baseline; the manifest may grow with them without invalidating this file.
