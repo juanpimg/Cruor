@@ -1,0 +1,72 @@
+namespace cruor
+
+// Outline-to-pixel mapping: fractional scale plus the vertical-only "light"
+// hinting Chrome applies on Linux (FreeType FT_LOAD_TARGET_LIGHT): the
+// x-height and cap height land on whole pixels, x stays untouched so subpixel
+// positioning and advances are exact.
+
+@derive(Copy)
+pub struct GlyphMap {
+    pub scale: f64,
+    // Zone heights in unhinted pixels and their snapped positions; 0 = off.
+    pub xh: f64,
+    pub xh_px: f64,
+    pub cap: f64,
+    pub cap_px: f64,
+}
+
+pub fn GlyphMap.unhinted(scale: f64) -> GlyphMap {
+    GlyphMap { scale, xh: 0.0, xh_px: 0.0, cap: 0.0, cap_px: 0.0 }
+}
+
+/// Map for x-height / cap height given in font units. Zones that are missing,
+/// inverted or snap to nothing disable hinting instead of distorting glyphs.
+pub fn GlyphMap.hinted(scale: f64, x_units: i64, cap_units: i64) -> GlyphMap {
+    let xh = x_units.to_f64() * scale
+    let cap = cap_units.to_f64() * scale
+    let xh_px = xh.round()
+    let cap_px = cap.round()
+    if xh < 1.0 || cap <= xh || xh_px < 1.0 || cap_px <= xh_px { return GlyphMap.unhinted(scale) }
+    GlyphMap { scale, xh, xh_px, cap, cap_px }
+}
+
+/// Height above the baseline in pixels for `units`: piecewise linear through
+/// (0, 0), (x-height, snapped), (cap, snapped); descenders stay unhinted.
+pub fn GlyphMap.height_px(m: GlyphMap, units: f64) -> f64 {
+    let y = units * m.scale
+    if m.xh <= 0.0 || y <= 0.0 { return y }
+    if y <= m.xh { return y * m.xh_px / m.xh }
+    if y <= m.cap { return m.xh_px + (y - m.xh) * (m.cap_px - m.xh_px) / (m.cap - m.xh) }
+    y + (m.cap_px - m.cap)
+}
+
+fn hint_u16(bytes: [u8], at: u64) -> u64 {
+    (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+}
+
+fn hint_u32(bytes: [u8], at: u64) -> u64 {
+    (hint_u16(bytes, at) << 16) | hint_u16(bytes, at + 2)
+}
+
+/// (sxHeight, sCapHeight) from the OS/2 table (version >= 2), bounds-checked.
+pub fn sfnt_os2_zones(bytes: [u8]) -> Option<(i64, i64)> {
+    if bytes.len() < 12 { return .None }
+    let count = hint_u16(bytes, 4)
+    let i: u64 = 0
+    while i < count && i < 128 {
+        let at = 12 + i * 16
+        if at + 16 > bytes.len() { return .None }
+        if hint_u32(bytes, at) == 0x4F532F32 {
+            let off = hint_u32(bytes, at + 8)
+            let len = hint_u32(bytes, at + 12)
+            if len < 90 || off > bytes.len() || bytes.len() - off < 90 { return .None }
+            if hint_u16(bytes, off) < 2 { return .None }
+            let xh = hint_u16(bytes, off + 86)
+            let cap = hint_u16(bytes, off + 88)
+            if xh == 0 || cap == 0 || xh > 0x7FFF || cap > 0x7FFF { return .None }
+            return .Some((xh.to_i64(), cap.to_i64()))
+        }
+        i += 1
+    }
+    .None
+}

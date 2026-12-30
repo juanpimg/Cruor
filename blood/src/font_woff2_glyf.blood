@@ -1,0 +1,235 @@
+namespace cruor
+
+// WOFF2 transformed glyf/loca reconstruction (W3C WOFF2 §5.1-5.3). The input
+// is attacker-controlled: every stream has its own bounds, every read is
+// checked and the output is capped.
+
+const W2G_MAX_GLYF: u64 = 33554432
+const W2G_MAX_POINTS: u64 = 65535
+
+// A bounded cursor over one sub-stream of the transformed table.
+struct W2Stream { pos: u64, end: u64 }
+
+fn w2_u8(bytes: [u8], mut s: W2Stream) -> Option<u64> {
+    if s.pos >= s.end || s.pos >= bytes.len() { return .None }
+    let v = bytes[s.pos].to_u64()
+    s.pos += 1
+    .Some(v)
+}
+
+fn w2_u16(bytes: [u8], mut s: W2Stream) -> Option<u64> {
+    let hi = w2_u8(bytes, mut s)?
+    let lo = w2_u8(bytes, mut s)?
+    .Some((hi << 8) | lo)
+}
+
+// 255UInt16 (WOFF2 §6.1.1).
+fn w2_255(bytes: [u8], mut s: W2Stream) -> Option<u64> {
+    let code = w2_u8(bytes, mut s)?
+    if code == 253 { return w2_u16(bytes, mut s) }
+    if code == 254 { return .Some(w2_u8(bytes, mut s)? + 506) }
+    if code == 255 { return .Some(w2_u8(bytes, mut s)? + 253) }
+    .Some(code)
+}
+
+fn w2_copy(bytes: [u8], mut s: W2Stream, n: u64, mut out: Vec<u8>) -> Option<()> {
+    if n > s.end - s.pos || s.end > bytes.len() { return .None }
+    let i: u64 = 0
+    while i < n {
+        out.push(bytes[s.pos + i])
+        i += 1
+    }
+    s.pos += n
+    .Some(())
+}
+
+fn w2_sign(flag: u64, v: u64) -> i64 {
+    if (flag & 1) != 0 { v.to_i64() } else { 0 - v.to_i64() }
+}
+
+/// Decodes one coordinate triplet (WOFF2 §5.2); `flag` has 7 significant bits.
+pub fn woff2_triplet(flag: u64, b0: u64, b1: u64, b2: u64, b3: u64) -> (i64, i64) {
+    if flag < 10 {
+        (0, w2_sign(flag, ((flag & 14) << 7) + b0))
+    } else if flag < 20 {
+        (w2_sign(flag, (((flag - 10) & 14) << 7) + b0), 0)
+    } else if flag < 84 {
+        let v = flag - 20
+        (w2_sign(flag, 1 + (v & 0x30) + (b0 >> 4)), w2_sign(flag >> 1, 1 + ((v & 0x0C) << 2) + (b0 & 0x0F)))
+    } else if flag < 120 {
+        let v = flag - 84
+        (w2_sign(flag, 1 + ((v / 12) << 8) + b0), w2_sign(flag >> 1, 1 + (((v % 12) >> 2) << 8) + b1))
+    } else if flag < 124 {
+        (w2_sign(flag, (b0 << 4) + (b1 >> 4)), w2_sign(flag >> 1, ((b1 & 0x0F) << 8) + b2))
+    } else {
+        (w2_sign(flag, (b0 << 8) + b1), w2_sign(flag >> 1, (b2 << 8) + b3))
+    }
+}
+
+fn w2_triplet_len(flag: u64) -> u64 {
+    if flag < 84 { 1 } else if flag < 120 { 2 } else if flag < 124 { 3 } else { 4 }
+}
+
+fn w2_push_i16(mut out: Vec<u8>, v: i64) -> Option<()> {
+    if v < -32768 || v > 32767 { return .None }
+    let u = if v < 0 { (v + 65536).to_u64() } else { v.to_u64() }
+    out.push((u >> 8).to_u8())
+    out.push((u & 0xFF).to_u8())
+    .Some(())
+}
+
+struct W2Streams {
+    contours: W2Stream,
+    points: W2Stream,
+    flags: W2Stream,
+    glyphs: W2Stream,
+    composites: W2Stream,
+    bbox: W2Stream,
+    instructions: W2Stream,
+}
+
+fn w2_simple(bytes: [u8], mut s: W2Streams, contours: u64, bbox: Option<[i64; 4]>, mut out: Vec<u8>) -> Option<()> {
+    let ends: Vec<u64> = []
+    let total: u64 = 0
+    let c: u64 = 0
+    while c < contours {
+        total += w2_255(bytes, mut s.points)?
+        if total == 0 || total > W2G_MAX_POINTS { return .None }
+        ends.push(total - 1)
+        c += 1
+    }
+    let on: Vec<u8> = []
+    let xs: Vec<i64> = []
+    let ys: Vec<i64> = []
+    let x: i64 = 0
+    let y: i64 = 0
+    let box: [i64; 4] = [32767, 32767, -32768, -32768]
+    let p: u64 = 0
+    while p < total {
+        let raw = w2_u8(bytes, mut s.flags)?
+        let flag = raw & 0x7F
+        let n = w2_triplet_len(flag)
+        let b0 = w2_u8(bytes, mut s.glyphs)?
+        let b1 = if n > 1 { w2_u8(bytes, mut s.glyphs)? } else { 0 }
+        let b2 = if n > 2 { w2_u8(bytes, mut s.glyphs)? } else { 0 }
+        let b3 = if n > 3 { w2_u8(bytes, mut s.glyphs)? } else { 0 }
+        let (dx, dy) = woff2_triplet(flag, b0, b1, b2, b3)
+        x += dx
+        y += dy
+        if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return .None }
+        if x < box[0] { box[0] = x }
+        if y < box[1] { box[1] = y }
+        if x > box[2] { box[2] = x }
+        if y > box[3] { box[3] = y }
+        on.push(if raw < 128 { 1 } else { 0 })
+        xs.push(dx)
+        ys.push(dy)
+        p += 1
+    }
+    let ilen = w2_255(bytes, mut s.glyphs)?
+    let used = match bbox { .Some(b) => b, .None => box }
+    w2_push_i16(mut out, contours.to_i64())?
+    for k in 0..4 { w2_push_i16(mut out, used[k])? }
+    for e in ends {
+        out.push((e >> 8).to_u8())
+        out.push((e & 0xFF).to_u8())
+    }
+    out.push((ilen >> 8).to_u8())
+    out.push((ilen & 0xFF).to_u8())
+    w2_copy(bytes, mut s.instructions, ilen, mut out)?
+    // Uncompressed form: one flag per point, then 16-bit deltas.
+    for f in on { out.push(f) }
+    for dx in xs { w2_push_i16(mut out, dx)? }
+    for dy in ys { w2_push_i16(mut out, dy)? }
+    .Some(())
+}
+
+fn w2_composite(bytes: [u8], mut s: W2Streams, bbox: [i64; 4], mut out: Vec<u8>) -> Option<()> {
+    w2_push_i16(mut out, -1)?
+    for k in 0..4 { w2_push_i16(mut out, bbox[k])? }
+    let more = true
+    let instructions = false
+    while more {
+        let flags = w2_u16(bytes, mut s.composites)?
+        out.push((flags >> 8).to_u8())
+        out.push((flags & 0xFF).to_u8())
+        let size: u64 = 2 + (if (flags & 0x0001) != 0 { 4 } else { 2 })
+            + (if (flags & 0x0008) != 0 { 2 } else if (flags & 0x0040) != 0 { 4 }
+                else if (flags & 0x0080) != 0 { 8 } else { 0 })
+        w2_copy(bytes, mut s.composites, size, mut out)?
+        if (flags & 0x0100) != 0 { instructions = true }
+        more = (flags & 0x0020) != 0
+        if out.len() > W2G_MAX_GLYF { return .None }
+    }
+    if instructions {
+        let ilen = w2_255(bytes, mut s.glyphs)?
+        out.push((ilen >> 8).to_u8())
+        out.push((ilen & 0xFF).to_u8())
+        w2_copy(bytes, mut s.instructions, ilen, mut out)?
+    }
+    .Some(())
+}
+
+/// Rebuilds `(glyf, loca, num_glyphs)` from a transformed glyf table. The loca
+/// table is always written in the long format.
+pub fn woff2_reconstruct_glyf(table: [u8]) -> Option<(Vec<u8>, Vec<u8>, u64)> {
+    let head = W2Stream { pos: 0, end: table.len() }
+    let _ = w2_u16(table, mut head)?
+    let _ = w2_u16(table, mut head)?
+    let num_glyphs = w2_u16(table, mut head)?
+    let _ = w2_u16(table, mut head)?
+    let sizes: Vec<u64> = []
+    for _ in 0..7 {
+        let hi = w2_u16(table, mut head)?
+        let lo = w2_u16(table, mut head)?
+        sizes.push((hi << 16) | lo)
+    }
+    let starts: Vec<u64> = []
+    let at = head.pos
+    for n in sizes {
+        if n > table.len() - at { return .None }
+        starts.push(at)
+        at += n
+    }
+    let bitmap = ((num_glyphs + 31) >> 5) << 2
+    if bitmap > sizes[5] { return .None }
+    let s = W2Streams {
+        contours: W2Stream { pos: starts[0], end: starts[0] + sizes[0] },
+        points: W2Stream { pos: starts[1], end: starts[1] + sizes[1] },
+        flags: W2Stream { pos: starts[2], end: starts[2] + sizes[2] },
+        glyphs: W2Stream { pos: starts[3], end: starts[3] + sizes[3] },
+        composites: W2Stream { pos: starts[4], end: starts[4] + sizes[4] },
+        bbox: W2Stream { pos: starts[5] + bitmap, end: starts[5] + sizes[5] },
+        instructions: W2Stream { pos: starts[6], end: starts[6] + sizes[6] },
+    }
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    let g: u64 = 0
+    while g < num_glyphs {
+        woff2_push_u32(mut loca, glyf.len().to_u32())
+        let n = w2_u16(table, mut s.contours)?
+        let has_box = (table[starts[5] + g / 8].to_u64() & (0x80 >> (g % 8))) != 0
+        let bbox: [i64; 4] = [0, 0, 0, 0]
+        if has_box {
+            for k in 0..4 {
+                let v = w2_u16(table, mut s.bbox)?
+                bbox[k] = if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }
+            }
+        }
+        if n == 0xFFFF {
+            if !has_box { return .None }
+            w2_composite(table, mut s, bbox, mut glyf)?
+        } else if n >= 0x8000 {
+            return .None
+        } else if n > 0 {
+            w2_simple(table, mut s, n, if has_box { .Some(bbox) } else { .None }, mut glyf)?
+        } else if has_box {
+            return .None
+        }
+        while glyf.len() % 4 != 0 { glyf.push(0u8) }
+        if glyf.len() > W2G_MAX_GLYF { return .None }
+        g += 1
+    }
+    woff2_push_u32(mut loca, glyf.len().to_u32())
+    .Some((glyf, loca, num_glyphs))
+}

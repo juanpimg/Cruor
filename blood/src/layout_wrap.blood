@@ -1,0 +1,196 @@
+namespace cruor
+
+// Line-breaking opportunities over the inline token stream (CSS Text 3 §5,
+// UAX #14 subset as Chrome applies it): spaces, after hyphens / dashes / '?',
+// between CJK ideographs, around atomic boxes, and inside words for
+// `word-break: break-all` and `overflow-wrap: break-word | anywhere`.
+
+fn wrap_is_cjk(cp: u64) -> bool {
+    (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7A3)
+        || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF00 && cp <= 0xFF60)
+        || (cp >= 0x20000 && cp <= 0x3FFFF)
+}
+
+// Closing punctuation never starts a line (UAX #14 classes CL / EX / IS).
+fn wrap_is_closer(cp: u64) -> bool {
+    cp == 0x3001 || cp == 0x3002 || cp == 0xFF0C || cp == 0xFF0E || cp == 0x300D || cp == 0x300F
+        || cp == 0xFF09 || cp == 0xFF01 || cp == 0xFF1F || cp == 0x3011 || cp == 0x300B
+}
+
+fn wrap_breaks_after(cp: u64) -> bool {
+    cp == 45 || cp == 63 || cp == 0x2010 || cp == 0x2013 || cp == 0x2014 || cp == 0x200B
+}
+
+/// Byte offsets inside `word` (never 0 or len) where a line may break.
+pub fn word_break_points(word: str, mode: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let prev: u64 = 0
+    for cp: u32 in word.chars() {
+        let c = cp.to_u64()
+        if i > 0 && !wrap_is_closer(c) {
+            let cjk = mode != BREAK_KEEP_ALL && (wrap_is_cjk(c) || wrap_is_cjk(prev))
+            // "?" or a dash run stays together with what follows it.
+            let dash = wrap_breaks_after(prev) && !wrap_breaks_after(c)
+            if mode == BREAK_ALL || cjk || dash { out.push(i) }
+        }
+        prev = c
+        i += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    out
+}
+
+fn wrap_first_cp(s: str) -> u64 {
+    for cp: u32 in s.chars() { return cp.to_u64() }
+    0
+}
+
+fn wrap_last_cp(s: str) -> u64 {
+    let last: u64 = 0
+    for cp: u32 in s.chars() { last = cp.to_u64() }
+    last
+}
+
+// Splits `word` at the byte offsets in `points`.
+fn wrap_pieces(word: str, points: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    let piece = ""
+    let next: u64 = 0
+    while i < word.len() {
+        let (ch, n) = char_at(word, i)
+        if next < points.len() && points[next] == i {
+            out.push(piece.clone())
+            piece = ""
+            next += 1
+        }
+        piece.push(ch)
+        i += n
+    }
+    if piece.len() > 0 { out.push(piece.clone()) }
+    out
+}
+
+fn wrap_with_text(t: Token, text: str) -> Token {
+    Token { text: text.clone(), style: t.style, group: t.group, dy: t.dy, extra: t.extra, atom: t.atom, node: t.node }
+}
+
+/// Splits every wrappable word at its break opportunities and returns the new
+/// tokens plus, for each one, the width in 1/1024 px that has to fit on the
+/// current line when breaking before it: 0 means no break is allowed there,
+/// otherwise the unit up to the next opportunity.
+fn wrap_prepare(tokens: Vec<Token>, max_w: u64, fonts: FontDb) -> (Vec<Token>, Vec<i64>) {
+    let out: Vec<Token> = []
+    let widths: Vec<i64> = []
+    // true where a break is allowed before the token
+    let open: Vec<bool> = []
+    // the token starts an over-long word that may be cut between characters
+    let forced: Vec<i64> = []
+    let limit = std.num.min(max_w, 1 << 30).to_i64() * 1024
+    for t in tokens {
+        let text = t.text.clone()
+        let wraps = t.style.white_space.wraps()
+        let is_word = t.atom == NO_BOX && text.len() > 0 && text != "\n" && !text.starts_with(" ")
+        let pieces: Vec<str> = []
+        let cut: i64 = 0
+        if wraps && is_word {
+            let whole = wrap_exact(fonts, text.clone(), t.style)
+            let anywhere = t.style.word_break == BREAK_ALL
+                || (t.style.overflow_wrap && whole > limit + 512)
+            let points = word_break_points(text.clone(), if anywhere { BREAK_ALL } else { t.style.word_break })
+            if anywhere && t.style.word_break != BREAK_ALL { cut = whole }
+            pieces = wrap_pieces(text.clone(), points)
+        } else {
+            pieces.push(text.clone())
+        }
+        let first = true
+        for piece in pieces {
+            let allowed = if !wraps || t.atom != NO_BOX {
+                wraps
+            } else if !first {
+                true
+            } else if out.len() == 0 {
+                false
+            } else {
+                let p = out[out.len() - 1]
+                p.atom != NO_BOX || p.text.starts_with(" ")
+                    || (!piece.starts_with(" ") && (wrap_breaks_after(wrap_last_cp(p.text))
+                        || wrap_is_cjk(wrap_last_cp(p.text)) && !wrap_is_closer(wrap_first_cp(piece))
+                        || wrap_is_cjk(wrap_first_cp(piece))))
+            }
+            let w = wrap_exact(fonts, piece.clone(), t.style) + t.extra.to_i64() * 1024
+            out.push(wrap_with_text(t, piece.clone()))
+            widths.push(w)
+            open.push(allowed && !piece.starts_with(" "))
+            forced.push(if first { cut } else { 0 })
+            first = false
+        }
+    }
+    // Accumulate the unbreakable tail into each opportunity.
+    let need: Vec<i64> = Vec.filled(out.len(), 0)
+    let tail: i64 = 0
+    let i = out.len()
+    while i > 0 {
+        i -= 1
+        let text = out[i].text
+        if text == "\n" || text.starts_with(" ") {
+            tail = 0
+            continue
+        }
+        tail = std.num.min(tail + widths[i], 1 << 50)
+        if open[i] {
+            need[i] = std.num.max(std.num.max(tail, forced[i]), 1)
+            tail = 0
+        }
+    }
+    (out, need)
+}
+
+fn wrap_exact(fonts: FontDb, text: str, st: Style) -> i64 {
+    // Without a font file layout places per-glyph rounded runs, so the wrap
+    // test has to measure the same way.
+    if !fonts.is_loaded() { return run_width_fonts(fonts, text, st).to_i64() * 1024 }
+    text_exact_fonts(fonts, text, st) + spacing_extra(text, st) * 1024
+}
+
+/// `text-overflow: ellipsis` (CSS UI 4 §6.1): on a clipping block, cut every
+/// run that crosses the content edge and end it with U+2026.
+fn apply_ellipsis(mut l: Layout, parent_box: u64, line_start: u64, x: u64, max_w: u64) {
+    let st = l.boxes[parent_box].style
+    if !st.text_ellipsis || st.overflow == 0 { return }
+    let edge = x + max_w
+    let end = l.boxes.len()
+    let crosses = false
+    for idx in line_start..end {
+        if !l.boxes[idx].inline_box && l.boxes[idx].x + l.boxes[idx].width > edge { crosses = true }
+    }
+    if !crosses { return }
+    let done = false
+    for idx in line_start..end {
+        let b = l.boxes[idx]
+        if b.inline_box || b.block { continue }
+        if done {
+            l.boxes[idx].text = ""
+            l.boxes[idx].width = 0
+            continue
+        }
+        let dots = run_width_fonts(l.fonts, "\u{2026}", b.style)
+        if b.x + b.width + dots <= edge { continue }
+        let room = if edge > b.x + dots { edge - b.x - dots } else { 0 }
+        let kept = ""
+        let i: u64 = 0
+        while i < b.text.len() {
+            let (ch, n) = char_at(b.text, i)
+            let longer = kept.clone()
+            longer.push(ch)
+            if run_width_fonts(l.fonts, longer.clone(), b.style) > room { break }
+            kept = longer
+            i += n
+        }
+        kept.push("\u{2026}")
+        l.boxes[idx].width = run_width_fonts(l.fonts, kept.clone(), b.style)
+        l.boxes[idx].text = kept
+        done = true
+    }
+}

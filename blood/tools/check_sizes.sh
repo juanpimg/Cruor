@@ -15,6 +15,6 @@ while IFS= read -r file; do
         printf 'ERROR: %s has %d lines (hard cap 500)\n' "${file#"$src"/}" "$lines" >&2
         status=1
     fi
-done < <(find "$src" -maxdepth 1 -type f -name '*.blood' | sort)
+done < <(find "$src" -type f -name '*.blood' | sort)
 
 exit "$status"

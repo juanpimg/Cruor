@@ -19,7 +19,6 @@ from pathlib import Path
 DEFAULT_DOCS = (
     "AGENTS.md",
     "CONTRIBUTING.md",
-    "docs/CONTRIBUTOR-ONBOARDING.md",
     "docs/DESLOP-AUDIT.md",
     "docs/GETTING-STARTED.md",
     "docs/VISUAL-PARITY.md",

@@ -23,13 +23,13 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
 ### 1.3 Auto-Testeo Continuo en Bucle Cerrado (Closed-Loop Testing)
 - Ninguna funcionalidad se considera completada sin una prueba de conformidad que la valide.
 - Trabajamos con las suites de prueba de referencia de la industria:
-  - **`html5lib-tests`** y **Web Platform Tests (WPT)**: suites de referencia; los ports históricos viven en `blood/lanes/harness-port`. Las cifras de la etapa Rust no describen hoy el motor Blood: la paridad medida frente a Chrome está en [`docs/blood-port/H5-PARITY.md`](docs/blood-port/H5-PARITY.md) (93.57 en fixtures, 83.32 en sitios reales; H5 cerrado con re-escopo ≥ 93 / ≥ 83, H6 cerrado).
+  - **`html5lib-tests`** y **Web Platform Tests (WPT)**: suites de referencia. En este árbol: la paridad medida frente a Chrome está en [`docs/blood-port/H5-PARITY.md`](docs/blood-port/H5-PARITY.md) (93.57 en fixtures, 83.32 en sitios reales; H5 cerrado con re-escopo ≥ 93 / ≥ 83, H6 cerrado).
 - El motor Blood se verifica con:
 
   ```bash
   cd blood
   tools/blood1 check     # typecheck + ownership
-  tools/blood1 test      # 2519 bloques `test` en blood/src/*.blood tras W18-W20 batch G (ver gate vigente)
+  tools/blood1 test      # bloques `test` de blood/src
   tools/blood1 build     # binario `cruor`
   tools/check_sizes.sh ../blood/src
   ```
@@ -50,7 +50,7 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
 
 El motor es un **DAG acíclico de paquetes**: `core → html, css, net, js, image, fonts`, `css+fonts → layout → paint → raster → render`, `render → webview`, `webview → browser`, `browser → sandbox/ui`.
 
-El código vive en `blood/src` (módulos del motor) y los ports completos por capa histórica en `blood/lanes/*-port`. Los contratos entre capas son tipos owned, `Copy` cuando es posible, sin `Rc`/`RefCell`/préstamos con lifetime. Las reglas detalladas están en `AGENTS.md` §3 y `docs/architecture-deps.toml`.
+El código vive en `blood/src` (un paquete; división propuesta en [`docs/STRUCTURE-PLAN.md`](docs/STRUCTURE-PLAN.md)). Los contratos entre capas son tipos owned, `Copy` cuando es posible, sin `Rc`/`RefCell`/préstamos con lifetime. Las reglas detalladas están en `AGENTS.md` §3 y `docs/architecture-deps.toml`.
 
 ## 3. Flujo de Trabajo
 
