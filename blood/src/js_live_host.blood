@@ -48,7 +48,38 @@ fn live_fnv1a_hex(s: str) -> str {
 }
 
 fn live_storage_path(data_dir: str, origin: str) -> str {
-    "${data_dir}/storage_${live_fnv1a_hex(origin)}.json".clone()
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(origin)))
+    "${data_dir}/storage_${digest}.json".clone()
+}
+
+fn live_read_file(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "".clone() }
+}
+
+fn live_storage_store(data_dir: str, origin: str, raw: str) -> bool needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(data_dir.clone())?; true } catch { _ => false }
+    let path = live_storage_path(data_dir, origin.clone())
+    try { std.sys.Fs.write(path, std.bytes.of_str("${origin}\n${raw}"))?; true } catch { _ => false }
+}
+
+/// Stored JSON of `origin` ("" when absent). The file records its origin and
+/// is ignored if it names another. A file from the FNV-1a naming carries no
+/// origin: it goes once to the origin whose name it bears and is removed.
+fn live_storage_load(data_dir: str, origin: str) -> str needs { std.sys.Fs } {
+    let stored = live_read_file(live_storage_path(data_dir.clone(), origin.clone()))
+    if stored.len() > 0u64 {
+        let prefix = "${origin}\n"
+        if !stored.starts_with(prefix.clone()) { return "".clone() }
+        let raw = stored[prefix.len()..stored.len()].clone()
+        return if raw.len() <= LIVE_STORAGE_MAX_BYTES { raw } else { "".clone() }
+    }
+    let legacy = "${data_dir}/storage_${live_fnv1a_hex(origin.clone())}.json"
+    let raw = live_read_file(legacy.clone())
+    if raw.len() == 0u64 || raw.len() > LIVE_STORAGE_MAX_BYTES || !raw.starts_with("{") { return "".clone() }
+    if live_storage_store(data_dir, origin, raw.clone()) {
+        let _ = try { std.sys.Fs.remove(legacy)?; true } catch { _ => false }
+    }
+    raw
 }
 
 fn live_resolve_fetch_url(page_url: str, raw_url: str) -> str {
@@ -157,18 +188,10 @@ pub fn host_sync_location_and_storage(mut sh: ScriptHost, data_dir: str, page_ur
     }
     let origin = origin_from_url(u)
     if data_dir.len() == 0 || origin.len() == 0 { return }
-    let path = live_storage_path(data_dir, origin)
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
-    if !exists { return }
-    let raw_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
-    match raw_opt {
-        .Some(raw) => {
-            if raw.len() > 0 && raw.len() <= LIVE_STORAGE_MAX_BYTES {
-                let _ = sh.ix.run_source("__cruor_import_storage(${agent_json_quote(raw)});")
-                let _ = sh.ix.run_source("__cruor_storage_mark_saved();")
-            }
-        }
-        .None => {},
+    let raw = live_storage_load(data_dir, origin)
+    if raw.len() > 0 {
+        let _ = sh.ix.run_source("__cruor_import_storage(${agent_json_quote(raw)});")
+        let _ = sh.ix.run_source("__cruor_storage_mark_saved();")
     }
 }
 
@@ -177,10 +200,7 @@ fn live_write_origin_storage(mut sh: ScriptHost, data_dir: str, page_url: str) -
     if data_dir.len() == 0 || origin.len() == 0 { return false }
     let raw = sh.ix.eval_str_expr("__cruor_export_storage()")
     if raw.len() == 0 || raw.len() > LIVE_STORAGE_MAX_BYTES { return false }
-    let _ = try { std.sys.Fs.make_dir_all(data_dir.clone())?; true } catch { _ => false }
-    let path = live_storage_path(data_dir, origin)
-    let ok = try { std.sys.Fs.write(path, std.bytes.of_str(raw))?; true } catch { _ => false }
-    ok
+    live_storage_store(data_dir, origin, raw)
 }
 
 /// Reads the persisted localStorage JSON for the origin derived from the
@@ -188,12 +208,7 @@ fn live_write_origin_storage(mut sh: ScriptHost, data_dir: str, page_url: str) -
 pub fn host_storage_read_origin(data_dir: str, page_url: str) -> str needs { std.sys.Fs } {
     let origin = origin_from_url(page_url)
     if data_dir.len() == 0 || origin.len() == 0 { return "".clone() }
-    let path = live_storage_path(data_dir, origin)
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
-    if !exists { return "".clone() }
-    let raw: str = try { std.sys.Fs.read_text(path)? } catch { _ => return "".clone() }
-    if raw.len() == 0 || raw.len() > LIVE_STORAGE_MAX_BYTES { return "".clone() }
-    raw
+    live_storage_load(data_dir, origin)
 }
 
 /// Writes raw localStorage JSON under the origin derived from the parent's own
@@ -201,9 +216,7 @@ pub fn host_storage_read_origin(data_dir: str, page_url: str) -> str needs { std
 pub fn host_storage_write_origin(data_dir: str, page_url: str, raw: str) -> bool needs { std.sys.Fs } {
     let origin = origin_from_url(page_url)
     if data_dir.len() == 0 || origin.len() == 0 || raw.len() == 0 || raw.len() > LIVE_STORAGE_MAX_BYTES { return false }
-    let _ = try { std.sys.Fs.make_dir_all(data_dir.clone())?; true } catch { _ => false }
-    let path = live_storage_path(data_dir, origin)
-    try { std.sys.Fs.write(path, std.bytes.of_str(raw))?; true } catch { _ => false }
+    live_storage_store(data_dir, origin, raw)
 }
 
 /// Persists `localStorage` entries (including the empty `{}` state left by
