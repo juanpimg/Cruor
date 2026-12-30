@@ -27,7 +27,7 @@ class SeccompSigsys(unittest.TestCase):
             seccomp = SANDBOX / "sandbox_seccomp.c"
             if seccomp.is_file():
                 sources.append(str(seccomp))
-            subprocess.run(["cc", "-O1", "-std=c23", f"-I{SANDBOX}"] + sources
+            subprocess.run(["cc", "-O1", f"-I{SANDBOX}"] + sources
                            + ["-o", binary], check=True)
             out = subprocess.run([binary, os.path.join(tmp, "out.bin")],
                                  capture_output=True, text=True, check=True).stdout
