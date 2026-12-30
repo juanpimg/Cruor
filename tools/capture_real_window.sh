@@ -1,27 +1,21 @@
 #!/usr/bin/env bash
-# Best-effort capture of the real composited window using spectacle.
-# A compositor that refuses background capture is NOT an error: print the
-# reason and exit 0, because no real image and no measurement is claimed.
+# Capture a real Cruor window on a private X server with a throwaway profile
+# (tools/isolated_window.py). It never captures or opens anything on the user's
+# screen; without Xvfb it fails and claims no image.
 #
-# Usage: tools/capture_real_window.sh [output.png]
-set -uo pipefail
+# Usage: tools/capture_real_window.sh [output.png] [url]
+#        CRUOR_BIN=/path/to/cruor tools/capture_real_window.sh
+set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="${1:-$REPO_ROOT/target/ui-captures/real-window.png}"
+url="${2:-about:blank}"
+bin="${CRUOR_BIN:-$REPO_ROOT/blood/out}"
+if [[ ! -x "$bin" ]]; then
+    echo "capture_real_window: missing binary $bin; no capture was fabricated" >&2
+    exit 1
+fi
 mkdir -p "$(dirname "$out")"
-
-if ! command -v spectacle >/dev/null 2>&1; then
-    echo "capture_real_window: spectacle is not installed; real window capture skipped" >&2
-    exit 0
-fi
-
-if reason="$(spectacle --background --output "$out" 2>&1)"; then
-    echo "capture_real_window: wrote $out"
-    if [[ -f "$out" ]] && command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$out"
-    fi
-else
-    echo "capture_real_window: spectacle failed (compositor or window may not support background capture): $reason" >&2
-    echo "capture_real_window: real window capture skipped; no PNG or measurement claimed" >&2
-fi
-exit 0
+python3 "$REPO_ROOT/tools/isolated_window.py" --screenshot "$out" -- "$bin" --ui "$url"
+echo "capture_real_window: wrote $out"
+sha256sum "$out"

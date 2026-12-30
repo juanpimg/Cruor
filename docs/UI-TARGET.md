@@ -54,9 +54,9 @@ El gate sin compilación `tools/check_window_ui.py` mide la paridad del shell co
   Por defecto las capturas se leen de `target/ui-captures/{hn,rust,wikipedia}.png`
   y se producen con `tools/capture_window_ui.sh`, que usa el binario release
   `cruor --screenshot --width 1000 --height 700` con `nice`/`ionice` y sin
-  `--chrome`. `tools/capture_real_window.sh` intenta una captura de ventana real
-  con `spectacle --background --output`; si el compositor no la soporta, imprime
-  el motivo y termina con EXIT 0 sin afirmar que se obtuvo una imagen.
+  `--chrome`. `tools/capture_real_window.sh` captura una ventana real en un
+  servidor X privado con perfil temporal (`tools/isolated_window.py`); sin Xvfb
+  falla sin afirmar que se obtuvo una imagen.
 - Las referencias Chromium sí están versionadas en `tests/fixtures/chrome/ui/`
   (`hn.png`, `rust.png`, `wikipedia.png`). Las capturas de Cruor se generan en
   `target/ui-captures/` y no se versionan: `--check` falla con un mensaje claro
@@ -102,9 +102,8 @@ tools/capture_real_window.sh /tmp/opencode/ui-real-window.png
 Las referencias son `tests/fixtures/chrome/ui/{hn,rust,wikipedia}.png`, capturadas
 con Chrome headless a 1000×700 desde `tests/fixtures/real-sites/{hn,rust,wikipedia}.html`.
 Las capturas versionadas están en `tests/fixtures/chrome/ui/captures/`; `--captures DIR`
-permite usar otro directorio. `capture_real_window.sh` emplea
-`spectacle --background --output …` y, si el compositor no captura, imprime el
-motivo y termina sin error.
+permite usar otro directorio. `capture_real_window.sh` nunca usa la pantalla ni
+el perfil del usuario.
 
 Mediciones reales de esta rama (capturas generadas con un binario release
 precompilado vía `CRUOR_BIN`; sin compilación nueva):
