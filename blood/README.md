@@ -11,7 +11,7 @@ The engine, written in Blood. The code lives in `src/` (engine modules).
 - **One compile at a time.** Use `tools/blood1` (it sets `BLOOD_JOBS=1` and
   caps each build at 5 GB in its own cgroup) and never run two Blood builds in
   parallel. At most **2 compile-heavy agents** at once. Build stores live
-  under `/home` (e.g. `/home/jp/.cache/blood`), never `/tmp`: it is a 7.7 GB
+  under `/home` (e.g. `$HOME/.cache/blood`), never `/tmp`: it is a 7.7 GB
   RAM-backed tmpfs.
 - **Modularity.** One file, one responsibility: target 400 lines per file,
   hard cap 500. Split a module before growing it past the cap; generated
@@ -39,7 +39,7 @@ Desktop window (needs the clang wrapper that enables GNU inline asm and
 `libwgpu_native`):
 
 ```sh
-BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build
+BLOOD_CC=$HOME/.cache/cruor-deps/clang-wrap tools/blood1 build
 ./cruor --ui                    # local fixture
 ./cruor --ui https://example.com/
 ```

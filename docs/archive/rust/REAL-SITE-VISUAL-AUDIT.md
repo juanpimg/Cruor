@@ -21,7 +21,7 @@ target/release/render https://doc.rust-lang.org/book/ch01-00-getting-started.htm
     /var/tmp/sites/rust_book.png --width 1024 --height 768 --json
 
 # veredicto PASS/DEGRADADO y artefactos versionados
-PATH=/home/jp/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
+PATH=$HOME/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
 CARGO_BUILD_JOBS=2 nice -n 19 python3 tools/real_site_check.py --live --release
 ```
 

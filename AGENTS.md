@@ -58,19 +58,19 @@ playbook: `docs/blood-port/PARALLEL-EXECUTION-PLAYBOOK.md`; soporte: `docs/SUPPO
   (`pkg/http`, `pkg/ui`, `wgpu-native`), documentadas en `docs/ARCHITECTURE.md`.
 - **Sandbox del renderer** (#33): Landlock (ABI V11) está **enforced** en el
   renderer headless vía `third_party/ui/linux/sandbox_linux.c`
-  (`ui.Landlock`, `cruor_sandbox.apply_headless_sandbox`); el shell `--ui` de un
-  solo proceso no aplica Landlock (Wayland/GPU/fuentes). No se anuncia
+  (`ui.Landlock`, `cruor_sandbox.apply_headless_sandbox`); el shell `--ui` aísla
+  cada documento en un hijo sandbox por defecto; `--no-isolation` usa un solo
+  proceso sin Landlock. No se anuncia
   aislamiento donde no existe.
 - Cero dependencias circulares entre módulos del DAG. Un edge nuevo requiere PR
   de arquitectura + actualización del DAG.
 
 ## 3. DAG: quién puede importar a quién
     core → html, css, net, js, image, fonts
-    css + fonts → layout → paint → raster → render → webview → browser; browser → sandbox (hoja), ui (ver docs/architecture-deps.toml), rune (shell temporal)
+    css + fonts → layout → paint → raster → render → webview → browser; browser → sandbox (hoja), ui (ver docs/architecture-deps.toml)
     image + fonts → svg → render
     display (core + fonts) es el contrato de paint y raster.
     ui (core + css + display + fonts + layout + paint) es el framework de UI del shell (archivos blood/src/ui*.blood).
-    rune era el shell temporal del árbol Rust (retirado).
     worker (core + js + render + sandbox + ui) es la capa IPC/renderer (blood/src/worker_*.blood; worker_framing.blood pendiente).
 Prohibiciones clave:
 - `net` NUNCA importa `js` (usa providers).
@@ -87,7 +87,8 @@ Prohibiciones clave:
 - Modificar un archivo > 500 líneas: divide primero la sección que tocas en un
   submódulo (`# ARCH-EXCEPTION(#issue): motivo; plan de reducción en <issue>`
   solo si está documentado en un issue).
-- Directorio de `blood/src`: objetivo ≤ 12.000 líneas; > 20.000 requiere plan de escisión.
+- Carpeta de capa (tras `docs/STRUCTURE-PLAN.md`; hoy `blood/src` es plano), sin
+  contar tests: objetivo ≤ 15.000 líneas; > 25.000 requiere plan de escisión.
 - Un módulo público expone uno o pocos tipos relacionados.
 - Contratos entre capas: tipos owned y `Copy` cuando sea posible, sin `Rc`/
   `RefCell`/préstamos con lifetime ni estado global. Las interfaces se congelan
@@ -175,9 +176,6 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
   placeholder por la ruta local del wrapper):
   `BLOOD_CC="${BLOOD_CC:-/ruta/al/clang-wrap}" tools/blood1 build`.
 - **Almacenes bajo `/home`** (`~/.cache/blood`), nunca en `/tmp` (tmpfs de RAM).
-- **Subagentes**: todos usan exactamente `openkodo/deepseek-v4.1-flash-1214`
-  (DeepSeek V4.1 Flash 1214 vía OpenKodo), sin fallback; si no está disponible
-  o da rate-limit, el orquestador se detiene y pregunta al dueño. El
-  orquestador solo orquesta y verifica `session_v2.model` de cada sesión hija:
-  `{"id":"deepseek-v4.1-flash-1214","providerID":"openkodo"}`; otro modelo se descarta.
+- **Subagentes**: El modelo de los subagentes lo fija el dueño en su
+  configuración; el orquestador verifica `session_v2.model`.
 

@@ -1,7 +1,7 @@
 # Auditoría comparativa: Blood Browser vs Cruor (2026-12-26)
 
 > Objeto: <https://github.com/context-dot-dev/blood-browser> clonado en solo
-> lectura en `/home/jp/.cache/blood-browser-audit` (HEAD `4d93131`, 2026-12-26).
+> lectura en `$HOME/.cache/blood-browser-audit` (HEAD `4d93131`, 2026-12-26).
 > Licencia **MIT** (© 2026 Context.dev y contribuidores); Cruor es
 > **MIT OR Apache-2.0**. Compatible con atribución, pero se mantiene la política
 > *clean-room*: solo ideas/patrones y algoritmos desde WHATWG/W3C/ECMA/RFC/MCP;

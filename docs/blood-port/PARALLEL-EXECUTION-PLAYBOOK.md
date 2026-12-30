@@ -17,7 +17,7 @@
    exista.
 3. **Los subagentes nunca compilan ni ejecutan Blood.** Solo el orquestador
    ejecuta `tools/blood1 check|test|build` (un build a la vez, cgroup 5 GB,
-   `BLOOD_TOOLCHAIN=0.0.19`, `BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap`).
+   `BLOOD_TOOLCHAIN=0.0.19`, `BLOOD_CC=$HOME/.cache/cruor-deps/clang-wrap`).
 4. **Un batch = una compilación base + como máximo 2 recompilaciones de
    arreglo.** Si tras 2 rondas de fixes no está verde, se divide o revierte el
    WP y se replanifica.
@@ -29,7 +29,7 @@
    integrador añade el call-site de una línea cuando el dueño termina.
 6. **Licencia:** clean-room. Se leen los informes de auditoría y specs; nunca
    se copia código/comentarios/docs/tests/datos de
-   `/home/jp/.cache/blood-browser-audit` ni de Hemoglobin. Cada archivo `.blood`
+   `$HOME/.cache/blood-browser-audit` ni de Hemoglobin. Cada archivo `.blood`
    ≤500 líneas (objetivo 400). Cada límite deliberado lleva
    `// shortcut: <límite>, <cuándo subir>` + test.
 7. **TDD en cada stream:** test mínimo que falla + implementación mínima +
@@ -93,12 +93,12 @@ se pausa el carril de edición y se prioriza resolver.
 ## 4. Plantilla de prompt (implementador)
 
 ```
-Trabaja en Cruor (/home/jp/Escritorio/Proyectos/Cruor). NO compiles ni ejecutes
+Trabaja en Cruor (<repo>). NO compiles ni ejecutes
 Blood/ blood1. Edita EXCLUSIVAMENTE: <lista exacta de archivos>.
 NO edites ningún otro archivo; si necesitas un cambio fuera, repórtalo.
 
 WP <id> — <objetivo>. Specs: <WHATWG/W3C/ECMA/RFC §>. Clean-room: no copies
-de /home/jp/.cache/blood-browser-audit ni Hemoglobin.
+de $HOME/.cache/blood-browser-audit ni Hemoglobin.
 Interfaces que consumes: <firmas>/archivos existentes>.
 Interfaces que produces: <firmas pub exactas>.
 Tests obligatorios: <nombres de test y asserts concretos>.

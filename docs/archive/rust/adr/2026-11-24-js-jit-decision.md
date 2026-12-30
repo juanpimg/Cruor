@@ -56,8 +56,8 @@ Se adopta la **rama (a)**: **contribuir/actualizar el motor mientras sirva**, y 
 
 ```bash
 nice -n 19 env CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp \
-  CARGO_TARGET_DIR=/home/jp/.cache/cruor-target-jsbench \
-  PATH=/home/jp/.cargo/bin:$PATH \
+  CARGO_TARGET_DIR=$HOME/.cache/cruor-target-jsbench \
+  PATH=$HOME/.cargo/bin:$PATH \
   cargo +1.99.1 run --release -p cruor-bench -- --filter js --iterations 5 --warmup 1 --json
 
 python3 tools/update_bench_baseline.py --check --id js-r37 \

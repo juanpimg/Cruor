@@ -403,9 +403,9 @@ continuo.
 
 ```
 cd blood
-BLOOD_TOOLCHAIN=0.0.19 BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 check
-BLOOD_TOOLCHAIN=0.0.19 BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 test
-BLOOD_TOOLCHAIN=0.0.19 BLOOD_CC=/home/jp/.cache/cruor-deps/clang-wrap tools/blood1 build -o out
+BLOOD_TOOLCHAIN=0.0.19 BLOOD_CC=$HOME/.cache/cruor-deps/clang-wrap tools/blood1 check
+BLOOD_TOOLCHAIN=0.0.19 BLOOD_CC=$HOME/.cache/cruor-deps/clang-wrap tools/blood1 test
+BLOOD_TOOLCHAIN=0.0.19 BLOOD_CC=$HOME/.cache/cruor-deps/clang-wrap tools/blood1 build -o out
 bash tools/check_sizes.sh ../blood/src
 cd .. && python3 tools/check_docs_links.py && python3 tools/check_no_compile_gates.py
 python3 tools/measure_h5.py
@@ -444,7 +444,7 @@ subagentes editan solo archivos disjuntos de la ola N+1).
 5. **Revisión:** revisor solo lectura contra la puerta de aceptación de la ola
    y `deslop-please --allow .deslop-please.allow`; cero hallazgos nuevos.
 6. **Licencia:** cada WP cita solo especificaciones (WHATWG/W3C/ECMA/RFC/
-   OpenType/MCP); prohibido copiar de `/home/jp/.cache/blood-browser-audit` o
+   OpenType/MCP); prohibido copiar de `$HOME/.cache/blood-browser-audit` o
    Hemoglobin; nota de clean-room en el commit cuando aplique.
 
 ## 8. Presupuesto de esfuerzo relativo y crítica
@@ -476,7 +476,7 @@ brecha arquitectónica. Si hay que recortar, W20 (WebGL/AVIF/media) y W17
 | Seccomp/Landlock en hijos rompen IPC/fuentes | allowlist probada en CI, `--no-sandbox` solo en tests, probe C obligatorio |
 | Fuentes vectoriales rompen goldens/layout | mantener `FONT_ADV_UNITS`; H5 por fixture; commit con md5 viejo/nuevo |
 | VM bytecode regresa JS | flag `--vm`, test262+suite actual antes de default; tree-walking fallback |
-| Copiar sin querer código/datos no-MIT | revisión de licencia por WP; `/home/jp/.cache/blood-browser-audit` solo lectura |
+| Copiar sin querer código/datos no-MIT | revisión de licencia por WP; `$HOME/.cache/blood-browser-audit` solo lectura |
 | Explosión de alcance | no-objetivos §2; WPs ≤500 líneas; una feature por WP |
 | Sin auditoría de seguridad externa | no anunciar producción; `SECURITY.md` honesto y auditoría externa antes de release |
 | Disco/RAM | `BLOOD_JOBS=1`, un build por ola, cgroup 5 GB, limpiar `out` |

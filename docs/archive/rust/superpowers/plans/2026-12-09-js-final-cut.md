@@ -280,7 +280,7 @@ Run the recorded A/B from `docs/PERF-INVESTIGATION-2026-12-09.md` against the pr
 
 - [ ] **Step 5: Commit, rebase, push**
 
-`git commit -s -m "feat(js): remove el motor anterior engine and finish ADR-002 F4"`; then `git fetch origin && git rebase origin/main && git push origin HEAD:main`; finally `git -C /home/jp/Escritorio/Proyectos/Cruor fetch origin && git -C /home/jp/Escritorio/Proyectos/Cruor pull --ff-only origin main`.
+`git commit -s -m "feat(js): remove el motor anterior engine and finish ADR-002 F4"`; then `git fetch origin && git rebase origin/main && git push origin HEAD:main`; finally `git -C <repo> fetch origin && git -C <repo> pull --ff-only origin main`.
 Expected: local `main`, worktree and `origin/main` at the same hash; push output shows `main -> main`.
 
 ---

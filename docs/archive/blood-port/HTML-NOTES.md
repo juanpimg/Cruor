@@ -150,8 +150,8 @@ the expected `#document` block (`#document-fragment` contexts use
 ## Commands
 
     cd blood/lanes/html-port
-    BLOOD_DB=/home/jp/.cache/blood/db-html-port BLOOD_JOBS=1 blood load .
-    BLOOD_DB=/home/jp/.cache/blood/db-html-port BLOOD_JOBS=1 blood test
+    BLOOD_DB=$HOME/.cache/blood/db-html-port BLOOD_JOBS=1 blood load .
+    BLOOD_DB=$HOME/.cache/blood/db-html-port BLOOD_JOBS=1 blood test
 
 `db-html` was already bound to `../core-port`'s workspace by an earlier
 invocation, so this lane uses `db-html-port` in the same approved cache

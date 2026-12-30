@@ -46,14 +46,14 @@ Se adopta la **rama (a): rasterizador software en Rust puro**, dentro de `Canvas
 ## Reproducción
 
 ```bash
-PATH=/home/jp/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
+PATH=$HOME/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
   CARGO_BUILD_JOBS=1 nice -n 19 cargo +1.99.1 test -p cruor-js --test webgl_tests
-PATH=/home/jp/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
+PATH=$HOME/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
   CARGO_BUILD_JOBS=1 nice -n 19 cargo +1.99.1 run --release -p cruor-test-harness -- --summary
 python3 tools/vendor_wpt.py --check
 python3 tools/wpt_gate.py --check
 python3 tools/wpt_report.py --check
-PATH=/home/jp/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
+PATH=$HOME/.cargo/bin:$PATH TMPDIR=/var/tmp CARGO_FORK_AUTO_UPDATE=0 \
   CARGO_BUILD_JOBS=1 nice -n 19 bash tools/render_fixture.sh
 python3 tools/check_milestone.py M6 --match 'WebGL 1 por software'
 ```

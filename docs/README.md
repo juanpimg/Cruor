@@ -14,11 +14,11 @@
 - [Auditoría con deslop-please](DESLOP-AUDIT.md)
 
 ## Medidas
-- [Paridad H5](blood-port/H5-PARITY.md)
+- [Paridad H5](blood-port/H5-PARITY.md) · [Baseline de paridad visual](VISUAL-PARITY.md)
 - [Compatibilidad de sitios](blood-port/SITE-COMPAT.md)
 - [Caché, cookies y frames](blood-port/H6-CACHE-COOKIES-FRAMES.md)
 - [Aislamiento de la UI](blood-port/UI-ISOLATION.md)
-- [Conformidad JS](blood-port/JS-CONFORMANCE.md)
+- [Conformidad JS](blood-port/JS-CONFORMANCE.md) · [Estado de WPT](WPT.md)
 
 ## Planes y auditorías
 - [Remediación](blood-port/REMEDIATION-PLAN.md) · [Catch-up](blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md)

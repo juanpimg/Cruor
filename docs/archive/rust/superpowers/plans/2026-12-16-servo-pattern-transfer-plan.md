@@ -21,7 +21,7 @@ Copiadas literalmente de `AGENTS.md` (se aplican a todas las tareas):
 - Cero dependencias que implementen parseo HTML/CSS, layout o pintado.
 - TDD: escribir un test mínimo de comportamiento observable antes del código. **El usuario ha prohibido compilar**: los tests se escriben pero no se ejecutan; se marcan como pendientes de verificación.
 - **No ejecutar `cargo` / `git commit` / `git push` desde los subagentes.** Solo editar archivos.
-- Worktree: `/home/jp/opencode-worktrees/no-boa-media`, rama `roadmap/no-boa`, HEAD `2254c3f2` sincronizado con `origin/main`.
+- Worktree: `<repo>`, rama `roadmap/no-boa`, HEAD `2254c3f2` sincronizado con `origin/main`.
 - No editar artefactos generados: `PROGRESS.md`, `docs/status/*`, `docs/work-packages/BOARD.md`.
 - Antes de tocar Rust, invocar la skill `rust-skills` (AGENTS.md §9) y aplicar sus reglas.
 - Citar la norma o patrón en comentarios cuando aporte contexto (p. ej. `// WHATWG HTML §4.11.3`, `// Servo Book: MicrotaskQueue`).
