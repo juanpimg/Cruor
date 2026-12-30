@@ -83,7 +83,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # Counts come from the manifest so the test survives growing the list to 100 sites.
         manifest = tomllib.loads(
-            (Path(__file__).resolve().parent.parent / "docs/status/real_sites.toml").read_text(
+            (Path(__file__).resolve().parent.parent / "tests/fixtures/real-sites/real_sites.toml").read_text(
                 encoding="utf-8"
             )
         )

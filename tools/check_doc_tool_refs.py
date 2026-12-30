@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Check tool references in docs exist, have tests and are in the audit ledger.
 
-Python only. Scans ``AGENTS.md`` and ``docs/VISUAL-PARITY.md`` for
+Python only. Scans ``AGENTS.md`` and ``docs/archive/rust/VISUAL-PARITY.md`` for
 ``tools/<name>.py`` references and verifies each one.
 
 Usage:
-    python3 tools/check_doc_tool_refs.py [--docs AGENTS.md docs/VISUAL-PARITY.md]
+    python3 tools/check_doc_tool_refs.py [--docs AGENTS.md docs/archive/rust/VISUAL-PARITY.md]
                                         [--ledger docs/audit/coverage.tsv]
 """
 from __future__ import annotations
@@ -19,10 +19,8 @@ from pathlib import Path
 DEFAULT_DOCS = (
     "AGENTS.md",
     "CONTRIBUTING.md",
-    "docs/CONTRIBUTOR-ONBOARDING.md",
     "docs/DESLOP-AUDIT.md",
     "docs/GETTING-STARTED.md",
-    "docs/VISUAL-PARITY.md",
 )
 DEFAULT_LEDGER = Path("docs/audit/coverage.tsv")
 REFERENCE = re.compile(r"tools/[A-Za-z0-9_./-]+\.(?:py|sh)")

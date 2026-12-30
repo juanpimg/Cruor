@@ -46,7 +46,7 @@ except ModuleNotFoundError:  # imported as tools.live_parity from the repo root
     from visual_parity import compare_images, side_by_side
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST = ROOT / "docs/status/real_sites.toml"
+MANIFEST = ROOT / "tests/fixtures/real-sites/real_sites.toml"
 RENDER = ROOT / "target/release/render"
 WIDTH, HEIGHT = 1024, 768
 TILE_COLUMNS, TILE_ROWS = 8, 6
@@ -248,7 +248,7 @@ def measure(site: dict, out: Path, chrome: str, threshold: int, system_fonts: bo
 
 
 def markdown(report: dict) -> str:
-    """Render the report as the Markdown table published in docs/VISUAL-PARITY.md."""
+    """Render the report as the Markdown table published in docs/archive/rust/VISUAL-PARITY.md."""
     lines = [
         "| id | Píxeles cambiados | % | Diff media | Peor zona (x,y) |",
         "|---|---:|---:|---:|---|",
