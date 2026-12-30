@@ -1,8 +1,8 @@
 # Plan de catching-up y superación de Blood Browser (2026-12-26)
 
-> Fuente: [`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md),
-> [`MASTER-IMPROVEMENT-PLAN-2026-12-25.md`](MASTER-IMPROVEMENT-PLAN-2026-12-25.md),
-> [`H5-PARITY.md`](H5-PARITY.md), [`ENGINEERING-ROADMAP.md`](../ENGINEERING-ROADMAP.md),
+> Fuente: [`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](../archive/blood-port/COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md),
+> [`MASTER-IMPROVEMENT-PLAN-2026-12-25.md`](../archive/blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md),
+> [`H5-PARITY.md`](H5-PARITY.md), [`ENGINEERING-ROADMAP.md`](../archive/rust/ENGINEERING-ROADMAP.md),
 > y el diseño operativo [`PARALLEL-EXECUTION-PLAYBOOK.md`](PARALLEL-EXECUTION-PLAYBOOK.md).
 > Sin fechas: cada ola se cierra cuando su puerta de aceptación está verde.
 > **Regla de oro**: Blood Browser es MIT; se adoptan **ideas, patrones y

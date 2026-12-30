@@ -1,13 +1,13 @@
 # Cruor Pre-Release Security & Architecture Audit Dossier
 
-This dossier aggregates every reproducible security, memory-safety, conformance, and process-isolation artifact in the repository for independent third-party review (milestone M9#2, [../../GOVERNANCE.md](../../GOVERNANCE.md)).
+This dossier aggregates every reproducible security, memory-safety, conformance, and process-isolation artifact in the repository for independent third-party review (milestone M9#2, [../../GOVERNANCE.md](../../../../GOVERNANCE.md)).
 
 ## 1. Scope & Reproducible Evidence Summary
 
 | Domain | Verified Invariant | Verification Command / Source |
 |---|---|---|
 | **Memory Safety** | `#![forbid(unsafe_code)]` enforced across all 19/19 workspace crates (`0` unsafe blocks) | `python3 tools/update_progress.py --check`, `python3 tools/check_arch.py` |
-| **Dependency Discipline** | Zero external HTML, CSS, layout, paint, or image-layout engine dependencies | [../../ARCHITECTURE.md](../../ARCHITECTURE.md), `deny.toml` |
+| **Dependency Discipline** | Zero external HTML, CSS, layout, paint, or image-layout engine dependencies | [../../ARCHITECTURE.md](../../../../ARCHITECTURE.md), `deny.toml` |
 | **Renderer Process Sandbox** | Multi-tier isolation (`Linux` Landlock/no-new-privs live E2E; `macOS` Seatbelt SBPL; `Windows` Low-Integrity/Job policy + CI matrix) | `cargo test -p cruor-sandbox`, `cargo test -p cruor-browser --test sandbox_e2e_tests`, [../negative-matrix.toml](../negative-matrix.toml) |
 | **Fuzzing Surface** | 35 libFuzzer/cargo-fuzz harnesses covering HTML, CSS, HTTP/2, H3, URL, PNG, JPEG, GIF, WebP, FLAC, WebM, SDP/RTC | `fuzz/fuzz_targets/*.rs` (validated by `tools/check_fuzz_manifest.py`) |
 | **Zero-Allowlist Conformance** | HTML5 Tokenizer `7050/7050`, WPT adopted subset `596/596` (`allowlist = 0`), Test262 subset `13/13` (`allowlist = 0`) | `cargo run --release -p cruor-test-harness -- --summary`, `tools/production_gate.py --check-allowlists` |

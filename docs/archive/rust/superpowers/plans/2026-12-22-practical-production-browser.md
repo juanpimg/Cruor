@@ -4,7 +4,7 @@
 > Blood (`blood/src`); el árbol Rust está retirado. Este plan se conserva como
 > registro de la estrategia de producción de aquella etapa. Los comandos `cargo`
 > y las rutas `crates/*` que aparecen abajo ya no existen; la hoja de ruta
-> vigente es [`docs/blood-port/BROWSER-ROADMAP.md`](../../blood-port/BROWSER-ROADMAP.md).
+> vigente es [`docs/blood-port/BROWSER-ROADMAP.md`](../../../../blood-port/BROWSER-ROADMAP.md).
 
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

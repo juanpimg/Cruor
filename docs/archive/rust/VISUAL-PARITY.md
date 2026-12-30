@@ -346,7 +346,7 @@ python3 -m unittest tools.test_live_parity        # tests del propio medidor
 ```
 
 Los resultados de la primera pasada live están en
-[`REAL-SITE-VISUAL-AUDIT.md`](REAL-SITE-VISUAL-AUDIT.md#paridad-live-cruor-vs-chrome),
+[`REAL-SITE-VISUAL-AUDIT.md`](archive/rust/REAL-SITE-VISUAL-AUDIT.md#paridad-live-cruor-vs-chrome),
 ordenados del sitio que más diverge al que menos, con el PNG lado a lado de cada
 uno en `/tmp/live-parity/<id>-side.png`.
 

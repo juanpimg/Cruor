@@ -21,7 +21,7 @@
 - **Rama / HEAD**: `main` (HEAD vigente y métricas en `PROGRESS.md`)
 - **Ámbito**: motor JavaScript de la Fase 6, bindings DOM↔JS, ejecución de `<script>`/`document.write` y event loop mínimo.
 - **No es**: una implementación; este documento no contiene código ni cambia `Cargo.toml`.
-- **Documentos relacionados**: [`ARCHITECTURE.md`](ARCHITECTURE.md) §2.1 (arena DOM e identidad), §3.1 (política de dependencias); [`PROGRESS.md`](../PROGRESS.md); [`docs/AGENT-INDEX.md`](AGENT-INDEX.md); [`FUZZING.md`](FUZZING.md); [`SECURITY.md`](../SECURITY.md).
+- **Documentos relacionados**: [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §2.1 (arena DOM e identidad), §3.1 (política de dependencias); [`PROGRESS.md`](PROGRESS.md); [`docs/AGENT-INDEX.md`](AGENT-INDEX.md); [`FUZZING.md`](FUZZING.md); [`SECURITY.md`](../../../SECURITY.md).
 
 ---
 
@@ -48,13 +48,13 @@ Cruor ha cerrado funcionalmente la Fase 4 (renderizado) y tiene un pipeline de n
 - **Esfuerzo**: un motor ECMAScript completo es un proyecto de años; el objetivo es integrar uno existente, no reimplementarlo.
 - **Licencias**: Cruor se distribuye como `MIT OR Apache-2.0`; el motor elegido debe ser compatible y declarado.
 - **Tamaño y compilación**: afecta al build por defecto, al MSRV (1.91, exigido por el motor anterior 0.22) y al CI (el proyecto exige `cargo +1.91 check --workspace --all-targets`; el antiguo job `+1.88` ya no compila, ver `CONTRIBUTING.md`).
-- **Política del repo** ([`ARCHITECTURE.md`](ARCHITECTURE.md) §3): prohibido delegar el **núcleo** (HTML/CSS/layout/pintado) a motores de terceros; un motor JS es un **componente** distinto y puede ser delegado, pero la decisión debe ser explícita.
+- **Política del repo** ([`ARCHITECTURE.md`](../../ARCHITECTURE.md) §3): prohibido delegar el **núcleo** (HTML/CSS/layout/pintado) a motores de terceros; un motor JS es un **componente** distinto y puede ser delegado, pero la decisión debe ser explícita.
 - **Seguridad**: ejecutar JS no confiable es la mayor superficie de ataque del navegador; requiere frontera, presupuestos y fuzzing desde el primer WP.
 - **Compatibilidad**: el objetivo no es pasar Test262 completo, sino renderizar páginas reales y cerrar los tests `scripted_*` del corpus; hay que decidir cuánto ES/DOM se exige.
 
 **Estado real verificado en la decisión (ronda 7)**: **602 tests, 0 fallos**; gate de 4 suites PASS (tokenizer 7.050/7.050, árbol 3.898/3.904, serializador 230/230, CSS 30/30); Fase 6 con **decisión ACEPTADA el 2026-11-10**, implementación arrancando por `WP-6.1`.
 
-**Estado actual (`main`, post-v0.1.0)**: tests y líneas en [`PROGRESS.md`](../PROGRESS.md) / `docs/status/badge-tests.svg`; gate PASS; **175+ tests js**; **el motor anterior 0.22.x** embebido con **TLA real y live bindings** (`eval_module_async` con `ModuleLoader`, await Promise/fetch/timer, orden topológico, ciclos nativos), **`fetch()` + `AbortController`/`AbortSignal`**, **Web Workers cooperativos deterministas** (`with_document_realm(..., is_worker)` con realm aislado sin DOM), **`localStorage`/`sessionStorage`** (orden de inserción + WebIDL index/boolean conformance), `MutationObserver` y reutilización acotada de slots de listeners (`MAX_EVENT_LISTENERS = 16_384`). Todos los crates con `#![forbid(unsafe_code)]`; MSRV Rust 1.91+ (1.88 fue el MSRV histórico con el motor anterior 0.21).
+**Estado actual (`main`, post-v0.1.0)**: tests y líneas en [`PROGRESS.md`](PROGRESS.md) / `docs/status/badge-tests.svg`; gate PASS; **175+ tests js**; **el motor anterior 0.22.x** embebido con **TLA real y live bindings** (`eval_module_async` con `ModuleLoader`, await Promise/fetch/timer, orden topológico, ciclos nativos), **`fetch()` + `AbortController`/`AbortSignal`**, **Web Workers cooperativos deterministas** (`with_document_realm(..., is_worker)` con realm aislado sin DOM), **`localStorage`/`sessionStorage`** (orden de inserción + WebIDL index/boolean conformance), `MutationObserver` y reutilización acotada de slots de listeners (`MAX_EVENT_LISTENERS = 16_384`). Todos los crates con `#![forbid(unsafe_code)]`; MSRV Rust 1.91+ (1.88 fue el MSRV histórico con el motor anterior 0.21).
 
 ---
 
@@ -183,7 +183,7 @@ Fundamento (contexto de la recomendación original):
 
 ### 5.1 Mundos/realm y tabla lateral
 
-- Cada **realm** (mundo) de ejecución tiene su propio `Context` del motor anterior y una **tabla lateral `HashMap<NodeId, JsValue>`** (wrapper de objeto JS), tal y como anticipa [`ARCHITECTURE.md`](ARCHITECTURE.md) §2.1 («tabla lateral asociará `NodeId <-> JSWrapper` por mundo de ejecución»).
+- Cada **realm** (mundo) de ejecución tiene su propio `Context` del motor anterior y una **tabla lateral `HashMap<NodeId, JsValue>`** (wrapper de objeto JS), tal y como anticipa [`ARCHITECTURE.md`](../../ARCHITECTURE.md) §2.1 («tabla lateral asociará `NodeId <-> JSWrapper` por mundo de ejecución»).
 - Los wrappers se crean *lazy* al primer acceso desde JS y se cachean; el DOM no contiene estado JS (mantiene el desacoplamiento arena/JS).
 - El **invariante de generación** se comprueba en cada *entry point*: si un `NodeId` fue eliminado y el slot reutilizado, el wrapper se invalida (`DomError::StaleHandle`-equivalente a nivel JS) y la propiedad lanza/retorna el error correspondiente; nunca se accede a un nodo ajeno.
 - Los objetos JS mantienen un `NodeId` **con generación** (no un puntero), por lo que un wrapper huérfano no puede corromper la arena.

@@ -7,7 +7,7 @@ a la página, o solo hay cajas?**
 
 Cada veredicto se apoya en números de la display list o del DOM, no en
 impresiones. Los PNG citados están versionados en
-[docs/status/real-sites/](status/real-sites/) y se regeneran con la herramienta.
+[docs/status/real-sites/](status/real-sites) y se regeneran con la herramienta.
 
 ## Método
 
@@ -496,7 +496,7 @@ pasa a exigir que el control no baje de su ancho intrínseco.
 ## Paridad live Cruor vs Chrome
 
 Medición del **2026-12-02** con `tools/live_parity.py` (ver
-[VISUAL-PARITY.md](VISUAL-PARITY.md#por-qué-las-instantáneas-no-pueden-medir-paridad-real)
+[VISUAL-PARITY.md](../../VISUAL-PARITY.md#por-qué-las-instantáneas-no-pueden-medir-paridad-real)
 para por qué las instantáneas versionadas no sirven para esto): 26 URLs del
 manifiesto, viewport 1024×768, factor de escala 1, 3 s de tiempo virtual en Chrome,
 binario release de Cruor (fuentes del sistema, como Chrome), criterio de píxel

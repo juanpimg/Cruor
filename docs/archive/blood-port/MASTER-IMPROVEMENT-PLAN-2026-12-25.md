@@ -2,8 +2,8 @@
 
 > Base: [`COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md`](COMPARATIVE-AUDIT-HEMOGLOBIN-2026-12-25.md),
 > [`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md),
-> [`AUDIT-2026-12-24-R2.md`](AUDIT-2026-12-24-R2.md),
-> [`H5-PARITY.md`](H5-PARITY.md) y [`REMEDIATION-PLAN.md`](REMEDIATION-PLAN.md).
+> [`AUDIT-2026-12-24-R2.md`](../../blood-port/AUDIT-2026-12-24-R2.md),
+> [`H5-PARITY.md`](../../blood-port/H5-PARITY.md) y [`REMEDIATION-PLAN.md`](../../blood-port/REMEDIATION-PLAN.md).
 > Sin fechas: cada ola se cierra cuando su puerta de aceptación está verde.
 > **Regla de oro**: Hemoglobin es GPLv3; solo se adoptan **ideas y patrones**,
 > toda implementación es *clean-room* desde WHATWG/W3C/ECMA/OpenType.
@@ -167,7 +167,7 @@ Batch B **DONE** (verificado en local, 2184/2184 tests, build ok, 43/43 gates):
 | **P1.4** | Hecho | Auditoría de accesibilidad (`audit.blood`: unnamed, missing_alt, dead_link, hard_to_read, small_target, truncated; caps + tests) |
 | **P3.2** | Hecho | `Accept-Encoding: gzip` + decode con `gzip.blood` (CRC32/ISIZE, cap 64 MiB, unsupported passthrough); `nav.blood`, `remote.blood`, `p3_gzip_tests.blood` |
 | **P4.3** | Hecho | `toolchain: "0.0.19"` en `blood/workspace.blood`, CI deriva pin, corrección «14 históricos» → 17 en docs propios |
-| **P4.9** | Hecho | [`ENGINEERING-ROADMAP.md`](../ENGINEERING-ROADMAP.md) creado (charter, baseline, deuda, presupuestos, P0–P4, ADRs, licencia) |
+| **P4.9** | Hecho | [`ENGINEERING-ROADMAP.md`](../rust/ENGINEERING-ROADMAP.md) creado (charter, baseline, deuda, presupuestos, P0–P4, ADRs, licencia) |
 | **P4.4** | Hecho | Convención `// shortcut: <límite>, <cuándo subir>` en AGENTS.md §5 |
 
 Batch C **DONE** (verificado en local, 2256/2256 tests, build ok, 43/43 gates):
@@ -190,7 +190,7 @@ Pendientes documentales y de medición: **script de paridad versionado** en
 Informe completo en
 [`COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md`](COMPARATIVE-AUDIT-BLOOD-BROWSER-2026-12-26.md)
 y plan ejecutable de catching-up/superación en
-[`CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md`](CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md).
+[`CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md`](../../blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md).
 Blood Browser (MIT, ~352k líneas, Blood 0.0.21) es la referencia de alcance y
 producto; Cruor conserva ventaja en aislamiento OS (Landlock+seccomp
 fail-closed) y paridad visual medida (93,57/83,32). Adopciones prioritarias

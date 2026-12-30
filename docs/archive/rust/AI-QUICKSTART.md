@@ -5,7 +5,7 @@ OpenCode o cualquier harness de agentes. No asume conocimiento previo del repo y
 evita los errores más comunes: editar artefactos generados, citar cifras de la
 etapa Rust o inventar números de issue.
 
-**Reglas de arquitectura obligatorias:** lee también [`AGENTS.md`](../AGENTS.md)
+**Reglas de arquitectura obligatorias:** lee también [`AGENTS.md`](../../../AGENTS.md)
 (DAG de módulos, tamaño máximo de archivos, vetos y gates). Si este prompt y
 `AGENTS.md` difieren, prevalece `AGENTS.md`.
 

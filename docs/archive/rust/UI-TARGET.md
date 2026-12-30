@@ -1,6 +1,6 @@
 # Referencia visual de la UI del shell (objetivo)
 
-![UI objetivo](images/ui-target.jpg)
+![UI objetivo](../../images/ui-target.jpg)
 
 Imagen de referencia aportada por el dueño del proyecto: `docs/images/ui-target.jpg`
 (md5 `e145dca139302d79764a35d64ad20916`, 1920×1200). **Toda la UI del shell debe

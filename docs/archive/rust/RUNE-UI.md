@@ -4,7 +4,7 @@
 Rune sobre el motor propio (`cruor-webview`). Es el único shell gráfico que se distribuye; el
 antiguo `cruor-browser` queda como biblioteca headless y `cruor-native` como CLI sin ventana.
 
-![La ventana de Rune mostrando la página de inicio](images/rune-shell.png)
+![La ventana de Rune mostrando la página de inicio](../../images/rune-shell.png)
 
 ## Arrancar
 

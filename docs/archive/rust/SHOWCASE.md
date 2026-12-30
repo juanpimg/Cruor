@@ -6,7 +6,7 @@ Esta galería documenta los resultados visuales deterministas producidos por los
 
 ## 1. Navegador de Escritorio Interactivo (`crates/browser`)
 
-![Cruor Desktop Showcase](images/showcase.png)
+![Cruor Desktop Showcase](../../images/showcase.png)
 
 Render determinista (1024×768) de una página compleja de prueba que combina:
 - Pestañas dinámicas y barra de navegación (`chrome`).
@@ -26,7 +26,7 @@ cargo run --release -p cruor-native -- tests/fixtures/render/showcase/index.html
 
 ## 2. Pipeline de Navegación con Resolución Externa (`crates/render`)
 
-![Render fixture base](images/render-fixture.png)
+![Render fixture base](../../images/render-fixture.png)
 
 Prueba del pipeline completo de Fase 5 resolviendo `<base href="...">` y hojas de estilo externas:
 - Hoja externa cargada y aplicada deterministamente sobre el canvas.
@@ -41,7 +41,7 @@ cargo run --release -p cruor-render -- tests/fixtures/render/basic.html docs/ima
 
 ## 3. Decodificación y Escalado de Imágenes Multiformato (`crates/image`)
 
-![Render imágenes E2E](images/images-e2e.png)
+![Render imágenes E2E](../../images/images-e2e.png)
 
 Demostración del subsistema gráfico multiformato:
 - Escalado bilineal con técnica *clamp-to-edge* desde un PNG de 4×4 a 40×40.
@@ -56,7 +56,7 @@ cargo run --release -p cruor-render -- tests/fixtures/render/images.html docs/im
 
 ## 4. Tipografía Real y Rasterizado 2D (`crates/paint` + `crates/fonts`)
 
-![Render básico Fase 4](images/phase4-basic.png)
+![Render básico Fase 4](../../images/phase4-basic.png)
 
 Render determinista a 800×600 validando las capacidades fundamentales de rasterizado:
 - Tipografía real con *shaping* y máscaras analíticas de glifos (fuentes Liberation Sans/Serif y DejaVu Sans Mono empaquetadas, y soporte WOFF2).

@@ -5,13 +5,13 @@
 > `crates/_retired/`. **Todo este índice y los documentos que cita son el registro
 > histórico de la etapa Rust**; no uses sus cifras ni comandos `cargo` como estado
 > vigente. Fuente de verdad actual:
-> [`docs/blood-port/AUDIT-2026-12-24.md`](blood-port/AUDIT-2026-12-24.md),
-> [`REMEDIATION-PLAN.md`](blood-port/REMEDIATION-PLAN.md),
-> [`BROWSER-ROADMAP.md`](blood-port/BROWSER-ROADMAP.md),
-> [`H5-PARITY.md`](blood-port/H5-PARITY.md) (93.57 fixtures, 83.32 sitios; H5
+> [`docs/blood-port/AUDIT-2026-12-24.md`](../../blood-port/AUDIT-2026-12-24.md),
+> [`REMEDIATION-PLAN.md`](../../blood-port/REMEDIATION-PLAN.md),
+> [`BROWSER-ROADMAP.md`](../../blood-port/BROWSER-ROADMAP.md),
+> [`H5-PARITY.md`](../../blood-port/H5-PARITY.md) (93.57 fixtures, 83.32 sitios; H5
 > cerrado con re-escopo ≥ 93 / ≥ 83, H6 cerrado),
-> [`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md) y
-> [`README.md`](../README.md) (**Landlock enforced en el renderer headless**,
+> [`H6-CACHE-COOKIES-FRAMES.md`](../../blood-port/H6-CACHE-COOKIES-FRAMES.md) y
+> [`README.md`](../../../README.md) (**Landlock enforced en el renderer headless**,
 > `--ui` sin sandbox, #33).
 > Gates vigentes: `cd blood && tools/blood1 check|test|build` y
 > `tools/check_sizes.sh ../blood/src`.
@@ -32,8 +32,8 @@
 ## Estado real verificado (2026-12-01) — HISTÓRICO (etapa Rust)
 
 > No es estado vigente ni una meta: son cifras del motor Rust retirado. Para el
-> estado medido de Blood, lee [`H5-PARITY.md`](blood-port/H5-PARITY.md) y
-> [`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md).
+> estado medido de Blood, lee [`H5-PARITY.md`](../../blood-port/H5-PARITY.md) y
+> [`H6-CACHE-COOKIES-FRAMES.md`](../../blood-port/H6-CACHE-COOKIES-FRAMES.md).
 
 - **13/13** hitos cerrados · **64/64** criterios verificados (**100 %**) · **4.889** tests · **20** crates (`PROGRESS.md:7`). Shell por defecto: `cruor-rune` (dependencia externa temporal; ver excepción en `AGENTS.md` §2 y §3).
 - Gate html5lib PASS (7.050 + 3.904 + 230) y CSS 30/30; **WPT 596/596 en 18 fixtures/6 dirs** (106 archivos vendored omitidos, 88 en directorios de deuda; no es conformidad WPT completa) — `docs/status/wpt.md`.
@@ -72,7 +72,7 @@
 ## Planes históricos (etapa Rust)
 
 Todos en `docs/superpowers/plans/`; el plan activo de Blood es
-[`docs/blood-port/REMEDIATION-PLAN.md`](blood-port/REMEDIATION-PLAN.md):
+[`docs/blood-port/REMEDIATION-PLAN.md`](../../blood-port/REMEDIATION-PLAN.md):
 
 - `2026-11-24-cruor-ambition-master-plan.md` — índice histórico de los hitos M0–M12 (cerrados)
 - `2026-12-01-ui-framework-plan.md` — framework de UI propio `cruor-ui` (reutiliza layout/paint)

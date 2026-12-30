@@ -25,4 +25,4 @@ New maintainers onboard using only committed, reproducible artifacts:
 
 - Security reports are triaged privately with coordinated patch releases before public advisory disclosure.
 - All tagged releases are built deterministically in CI across Linux, macOS, and Windows, verified with SHA-256 checksums + SPDX/CycloneDX SBOMs, and signed via Sigstore Cosign keyless attestation (see `.github/workflows/release.yml`).
-- The reproducible security and architecture dossier prepared for third-party auditing lives in [audit/external/report.md](audit/external/report.md).
+- The reproducible security and architecture dossier prepared for third-party auditing lives in [audit/external/report.md](archive/rust/audit/external/report.md).

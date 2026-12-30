@@ -4,7 +4,7 @@ Cruor's parsers process **untrusted input** (HTML, CSS, URL strings), so they ar
 with [libFuzzer](https://llvm.org/docs/LibFuzzer.html) through
 [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz). This document covers the offline
 local workflow, the targets, the corpus and the crash-triage policy. The security policy
-itself (how to report a vulnerability) lives in [`SECURITY.md`](../SECURITY.md).
+itself (how to report a vulnerability) lives in [`SECURITY.md`](../../../SECURITY.md).
 
 > **Status**: the harness is wired into CI via
 > `tests/fixtures` (fuzz targets retirados con el árbol Rust). The
@@ -207,7 +207,7 @@ When libFuzzer finds a crash it writes the reproducer to
 
 3. **Classify**:
    - memory-safety (ASan use-after-free, heap overflow, ...) or reachable panic/abort/stack
-     overflow in a parser → **security-relevant**, follow [`SECURITY.md`](../SECURITY.md)
+     overflow in a parser → **security-relevant**, follow [`SECURITY.md`](../../../SECURITY.md)
      (private report; do not open a public issue);
    - resource exhaustion already bounded by parser/runtime limits → document as expected
      behaviour (fuzzers use default/reduced limits on purpose);

@@ -65,7 +65,7 @@ Estado: **100 %** (20 de 20 piezas cerradas). El motor Blood es el único motor;
 el árbol Rust se ha retirado a `crates/_retired/`. Verificación: `blood check` +
 `blood build` + `blood test` (**2119/2119**) verdes; paridad medida frente a
 Chrome **93.57 fixtures / 83.32 sitios reales** (H5 cerrado con re-escopo, H6
-cerrado), detalle en [`H5-PARITY.md`](H5-PARITY.md).
+cerrado), detalle en [`H5-PARITY.md`](../../blood-port/H5-PARITY.md).
 
 ## Documentos
 
