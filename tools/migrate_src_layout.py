@@ -41,7 +41,7 @@ TEST_FOLDER = (
       "phase3_layout", "w10_layout"), "layout"),
     (("jpeg_",), "image"),
     (("font_",), "fonts"),
-    (("background", "display_", "effects", "render_visibility", "parity_fix"), "paint"),
+    (("background", "display_", "effects", "paint_effects", "render_visibility", "parity_fix"), "paint"),
     (("net_", "p0_", "p3_", "nav_tls", "charset_header", "gzip_", "resource_", "w3_cache",
       "w7_disk"), "net"),
     (("w1_security",), "isolation"),

@@ -20,6 +20,10 @@ pub struct TabSnapshot {
     pub hit_boxes: Vec<HitBox>,
     pub history: History,
     pub script_host: Option<ScriptHost>,
+    pub runs: Vec<TextRun> = [],
+    /// Parked renderer of an inactive tab; the active one lives in `State`.
+    pub iso: Option<IsolationSession> = .None,
+    pub iso_timers: bool = false,
 }
 
 fn tab_pad_slots(mut s: State, want: u64) {
@@ -51,7 +55,41 @@ pub fn tab_save_active(mut s: State) {
         hit_boxes: s.hit_boxes.clone(),
         history: s.history.clone(),
         script_host: s.script_host.clone(),
+        runs: s.extras.runs.clone(),
     })
+}
+
+/// Moves the active renderer into slot `at` before another tab takes over, so
+/// input never reaches another tab's document.
+pub fn tab_park_iso(mut s: State, at: u64) {
+    if at >= s.tab_pages.len() { return }
+    match s.tab_pages[at].clone() {
+        .Some(snap) => {
+            snap.iso = s.iso.clone()
+            snap.iso_timers = s.iso_has_timers
+            s.tab_pages[at] = .Some(snap)
+        }
+        .None => {
+            match s.iso.clone() {
+                .Some(x) => { s.extras.dead.push(x) }
+                .None => {},
+            }
+        }
+    }
+    s.iso = .None
+    s.iso_has_timers = false
+}
+
+/// Queues the renderer of a tab that is going away.
+pub fn tab_drop_iso(mut s: State, at: u64) {
+    if at >= s.tab_pages.len() { return }
+    let snap = match s.tab_pages[at].clone() { .Some(v) => v, .None => return }
+    match snap.iso.clone() {
+        .Some(x) => { s.extras.dead.push(x) }
+        .None => {},
+    }
+    snap.iso = .None
+    s.tab_pages[at] = .Some(snap)
 }
 
 /// Inserts an empty slot at `at` in `s.tab_pages` (for NewTab / ReopenTab).
@@ -131,6 +169,8 @@ pub fn tab_render_home(mut s: State) {
     s.hit_boxes = r.hit_boxes
     s.focused_control = .None
     s.script_host = .None
+    extras_page_changed(mut s, r.runs)
+    s.extras.typing = false
     s.history = History.new()
     s.pending = .None
     s.revision += 1
@@ -149,6 +189,12 @@ pub fn tab_activate_current(mut s: State) {
     if active < s.tab_pages.len() {
         match s.tab_pages[active].clone() {
             .Some(snap) => {
+                // The renderer moves to the active tab: one owner at a time.
+                s.iso = snap.iso.clone()
+                s.iso_has_timers = snap.iso_timers
+                let kept = snap.clone()
+                kept.iso = .None
+                s.tab_pages[active] = .Some(kept)
                 s.page_url = if snap.page_url.len() > 0 { snap.page_url.clone() } else { snap.url.clone() }
                 s.url = snap.url
                 s.doc_url = snap.doc_url
@@ -164,7 +210,9 @@ pub fn tab_activate_current(mut s: State) {
                 s.hit_boxes = snap.hit_boxes
                 s.focused_control = .None
                 s.history = snap.history
-                s.script_host = snap.script_host
+                s.script_host = snap.script_host.clone()
+                extras_page_changed(mut s, snap.runs)
+                s.extras.typing = false
                 s.pending = .None
                 s.revision += 1
                 s.needs_upload = true

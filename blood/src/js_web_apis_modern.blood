@@ -74,8 +74,14 @@ if (typeof window !== 'undefined') {
 }
 // --- history with entry stack, replaceState and popstate ------------------
 function __cruor_apply_location(url) {
+  var u = new URL(String(url), location.href);
+  // WHATWG HTML §7.2.3 pushState/replaceState: same origin required.
+  if (u.origin !== location.origin) {
+    var err = new Error('SecurityError: cross-origin history update');
+    err.name = 'SecurityError';
+    throw err;
+  }
   try {
-    var u = new URL(String(url), location.href);
     location.protocol = u.protocol;
     location.host = u.host;
     location.hostname = u.hostname;
@@ -162,6 +168,72 @@ function File(parts, name, options) {
 }
 File.prototype = Object.create(Blob.prototype);
 File.prototype.constructor = File;
+// shortcut: FileReader completes synchronously in the isolated interpreter;
+// raise with a task-queued progress pump when Web Workers land.
+var __cruor_file_map = {};
+function __cruor_hex_bytes(hex) {
+  var out = '';
+  for (var i = 0; i + 1 < hex.length; i += 2) {
+    out += String.fromCharCode(parseInt(hex.substr(i, 2), 16));
+  }
+  return out;
+}
+function __cruor_set_input_file(name, hex) {
+  __cruor_file_map[String(name)] = new File([__cruor_hex_bytes(String(hex))], String(name));
+}
+// WHATWG File API §8 FileReader
+function FileReader() {
+  this.readyState = 0;
+  this.result = null;
+  this.error = null;
+  this.onloadstart = null;
+  this.onprogress = null;
+  this.onload = null;
+  this.onabort = null;
+  this.onerror = null;
+  this.onloadend = null;
+}
+FileReader.EMPTY = 0;
+FileReader.LOADING = 1;
+FileReader.DONE = 2;
+FileReader.prototype._fire = function (prop) {
+  var fn = this[prop];
+  if (typeof fn === 'function') { fn.call(this, { type: prop.slice(2), target: this }); }
+};
+FileReader.prototype._read = function (blob, format) {
+  if (this.readyState === 1) { var busy = new Error('InvalidStateError'); busy.name = 'InvalidStateError'; throw busy; }
+  this.readyState = 1;
+  this.result = null;
+  this.error = null;
+  this._fire('onloadstart');
+  if (!(blob instanceof Blob)) {
+    var bad = new TypeError('Not a Blob or File'); bad.name = 'TypeError';
+    this.error = bad; this.readyState = 2;
+    this._fire('onerror'); this._fire('onloadend');
+    return;
+  }
+  var text = blob._text();
+  if (format === 'text') { this.result = text; }
+  else if (format === 'dataurl') {
+    this.result = 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + btoa(text);
+  } else {
+    var out = [];
+    for (var i = 0; i < text.length; i++) { out.push(text.charCodeAt(i) & 255); }
+    this.result = out;
+  }
+  this.readyState = 2;
+  this._fire('onprogress');
+  this._fire('onload');
+  this._fire('onloadend');
+};
+FileReader.prototype.readAsText = function (blob) { this._read(blob, 'text'); };
+FileReader.prototype.readAsDataURL = function (blob) { this._read(blob, 'dataurl'); };
+FileReader.prototype.readAsArrayBuffer = function (blob) { this._read(blob, 'bytes'); };
+FileReader.prototype.abort = function () {
+  if (this.readyState !== 1) { return; }
+  this.readyState = 2; this.result = null;
+  this._fire('onabort'); this._fire('onloadend');
+};
 function FormData(form) {
   this._entries = [];
   if (form && typeof form.querySelectorAll === 'function') {
@@ -357,7 +429,9 @@ fn web_apis_modern_present(ix: Interp) -> bool {
 }
 
 /// Installs modern platform globals (history stack, Blob/FormData,
-/// structuredClone, crypto, WebSocket, matchMedia).
+/// structuredClone, crypto, WebSocket, matchMedia, FileReader).
+// shortcut: FileReader completes synchronously in the sandboxed interpreter;
+// raise with a task-queued progress pump when Web Workers land.
 pub fn Interp.install_web_apis_modern(mut ix: Interp) {
     if web_apis_modern_present(ix) { return }
     let _ = ix.run_source(WEB_APIS_MODERN_BOOTSTRAP)

@@ -1,0 +1,240 @@
+namespace cruor
+
+// Chrome-side state of the daily shell features (pointer/selection, downloads,
+// address bar security, settings/private mode, file picker, page dialogs).
+// Everything lives in the unsandboxed parent; web content never reaches it.
+
+pub const PANEL_NONE: u8 = 0u8
+pub const PANEL_DOWNLOADS: u8 = 1u8
+pub const PANEL_SETTINGS: u8 = 2u8
+pub const PANEL_FILES: u8 = 3u8
+pub const PANEL_DIALOGS: u8 = 4u8
+
+/// Pointer travel (points) below which press+release counts as a click.
+pub const CLICK_SLOP: f32 = 4.0
+
+@derive(Eq)
+pub enum ExtraMsg {
+    Press(f32, f32, bool),
+    Drag(f32, f32),
+    Release(f32, f32),
+    Middle(f32, f32),
+    Right(f32, f32),
+    LinkNewTab,
+    LinkCopy,
+    LinkDownload,
+    Show(u8),
+    Home,
+    Open(str),
+    CancelDownload(u64),
+    OpenDownloadsFolder,
+    CycleSearch,
+    HomeInput(str),
+    DownloadDirInput(str),
+    SaveSettings,
+    ClearData,
+    TogglePrivate,
+    ChooseDir(str),
+    ChooseFile(str),
+    DialogInput(str),
+    DialogAnswer(bool),
+}
+
+pub struct Extras {
+    pub panel: u8 = 0u8,
+    // pointer and selection (page coordinates)
+    pub runs: Vec<TextRun> = [],
+    pub dragging: bool = false,
+    pub moved: bool = false,
+    pub press_x: f32 = 0.0,
+    pub press_y: f32 = 0.0,
+    pub press_new_tab: bool = false,
+    pub selection: Option<Selection> = .None,
+    pub menu_link: str = "",
+    /// Text queued for the clipboard by a chrome action.
+    pub copy_text: Option<str> = .None,
+    // address bar
+    pub typing: bool = false,
+    pub marks: Vec<SecurityMark> = [],
+    // downloads
+    pub downloads: Vec<Download> = [],
+    pub next_download: u64 = 1u64,
+    pub open_folder: bool = false,
+    // settings / private mode
+    pub settings: Settings = Settings {},
+    pub home_draft: str = "",
+    pub dir_draft: str = "",
+    pub confirm_clear: bool = false,
+    pub private_saved: Option<PrivateSaved> = .None,
+    pub private: bool = false,
+    // file picker
+    pub picker: Option<Picker> = .None,
+    pub uploads: Vec<Upload> = [],
+    pub submit_form: u64 = 0u64,
+    // page dialogs
+    pub prompt_draft: str = "",
+    /// Renderers of closed tabs, reaped by the window loop.
+    pub dead: Vec<IsolationSession> = [],
+    /// `$HOME/.cruor-data`, known even when nothing is written there.
+    pub app_dir: str = "",
+}
+
+pub fn Extras.new() -> Extras {
+    Extras {}
+}
+
+/// Applies one chrome message. Runs in `browser_update`, which holds the
+/// capabilities needed by clicks, the isolated child and settings files.
+pub fn extra_update(mut s: State, move msg: ExtraMsg) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    match move msg {
+        .Press(x, y, new_tab) => pointer_press(mut s, x, y, new_tab),
+        .Drag(x, y) => pointer_drag(mut s, x, y),
+        .Release(x, y) => pointer_release(mut s, x, y),
+        .Middle(x, y) => { let _ = open_link_in_new_tab(mut s, x, y) }
+        .Right(x, y) => {
+            s.extras.menu_link = link_under(s, x, y)
+            shell_open_context_menu(mut s, x, y)
+        }
+        .LinkNewTab => {
+            let url = s.extras.menu_link.clone()
+            shell_close_context_menu(mut s)
+            open_background_tab(mut s, url)
+        }
+        .LinkCopy => {
+            s.extras.copy_text = .Some(s.extras.menu_link.clone())
+            let sh = match s.shell.clone() { .Some(v) => v, .None => return }
+            sh.clipboard_copy = true
+            sh.context_menu = false
+            s.shell = .Some(sh)
+        }
+        .LinkDownload => {
+            let url = s.extras.menu_link.clone()
+            shell_close_context_menu(mut s)
+            download_start(mut s, url)
+        }
+        .Show(panel) => show_panel(mut s, panel),
+        .Home => {
+            let home = s.extras.settings.home_url.clone()
+            show_panel(mut s, PANEL_NONE)
+            if home.len() > 0 { queue_navigation(mut s, home) }
+            else { tab_render_home(mut s) }
+        }
+        .Open(url) => {
+            show_panel(mut s, PANEL_NONE)
+            s.extras.typing = false
+            queue_navigation(mut s, url)
+        }
+        .CancelDownload(id) => download_cancel(mut s, id),
+        .OpenDownloadsFolder => { s.extras.open_folder = true }
+        .CycleSearch => {
+            s.extras.settings.engine = (s.extras.settings.engine + 1u64) % SEARCH_ENGINES
+            settings_persist(mut s)
+        }
+        .HomeInput(v) => { s.extras.home_draft = v }
+        .DownloadDirInput(v) => { s.extras.dir_draft = v }
+        .SaveSettings => settings_apply_drafts(mut s),
+        .ClearData => {
+            if s.extras.confirm_clear { clear_browsing_data(mut s) }
+            else { s.extras.confirm_clear = true }
+        }
+        .TogglePrivate => private_toggle(mut s),
+        .ChooseDir(dir) => picker_open_dir(mut s, dir),
+        .ChooseFile(path) => picker_choose(mut s, path),
+        .DialogInput(v) => { s.extras.prompt_draft = v }
+        .DialogAnswer(ok) => iso_dialog_answer(mut s, ok),
+    }
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+}
+
+pub fn show_panel(mut s: State, panel: u8) {
+    s.extras.panel = panel
+    s.extras.confirm_clear = false
+    if panel != PANEL_FILES { s.extras.picker = .None }
+    if panel == PANEL_SETTINGS {
+        s.extras.home_draft = s.extras.settings.home_url.clone()
+        s.extras.dir_draft = s.extras.settings.download_dir.clone()
+    }
+    s.needs_upload = true
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+}
+
+pub fn queue_navigation(mut s: State, move url: str) {
+    s.url = url.clone()
+    s.history_before_pending = s.history.clone()
+    s.pending = .Some(url)
+}
+
+/// New page content on screen: the old selection and menu no longer apply.
+pub fn extras_page_changed(mut s: State, move runs: Vec<TextRun>) {
+    s.extras.runs = runs
+    s.extras.selection = .None
+    s.extras.dragging = false
+}
+
+/// Per-turn work that needs capabilities held only by the window loop.
+pub fn extras_tick(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, http.Client, WorkerProcess } {
+    iso_reap(mut s)
+    downloads_step(mut s)
+    if s.extras.open_folder {
+        s.extras.open_folder = false
+        open_folder(downloads_dir_for(s))
+    }
+    let asking = iso_pending_ask(s) is .Some(_)
+    if asking && s.extras.panel == PANEL_NONE { show_panel(mut s, PANEL_DIALOGS) }
+    else if !asking && s.extras.panel == PANEL_DIALOGS { show_panel(mut s, PANEL_NONE) }
+}
+
+/// Settings and private-mode setup before the first navigation.
+pub fn extras_init(mut s: State, private: bool) needs { std.sys.Fs, std.sys.Env } {
+    let dir = disk_user_app_dir()
+    s.extras.app_dir = dir.clone()
+    s.extras.settings = settings_load(dir)
+    if private {
+        s.extras.private = true
+        s.data_dir = "".clone()
+        s.cache = []
+        s.jar = CookieJar.new()
+        s.bookmarks = []
+    } else {
+        s.bookmarks = bookmarks_load(s.data_dir.clone())
+    }
+}
+
+/// Bookkeeping for a freshly loaded document.
+pub fn extras_loaded(mut s: State, move runs: Vec<TextRun>, mixed: bool, failed: bool) {
+    extras_page_changed(mut s, runs)
+    let page = s.page_url.clone()
+    security_mark(mut s, page, if failed { MARK_BAD } else if mixed { MARK_MIXED } else { 0u8 })
+    s.extras.uploads = []
+    s.extras.typing = false
+    s.extras.picker = .None
+    if s.extras.panel == PANEL_FILES || s.extras.panel == PANEL_DIALOGS { s.extras.panel = PANEL_NONE }
+}
+
+/// Performs a queued navigation. Runs in the loop body, which holds `Fs`,
+/// `http.Client` and `std.sys.Clock`; the message handlers cannot, so they
+/// only set `pending`.
+fn flush_pending(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, WorkerProcess } {
+    if s.iso is .Some(_) {
+        let ap = agent_args_allow_private(std.os.args())
+        let ao = agent_collect_allowed_origins(std.os.args())
+        if iso_flush_pending_post(mut s, ap, ao) { return }
+    }
+    if flush_pending_post(mut s) { return }
+    let target = match s.pending.clone() {
+        .Some(t) => t,
+        .None => return,
+    }
+    s.pending = .None
+    if target.starts_with("#") {
+        jump_to_fragment(mut s, target)
+        return
+    }
+    if download_url_candidate(target.clone()) {
+        s.history = s.history_before_pending.clone()
+        if s.page_url.len() > 0u64 { s.url = s.page_url.clone() }
+        download_start(mut s, target)
+        return
+    }
+    navigate(mut s, target)
+}
