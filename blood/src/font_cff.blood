@@ -1,0 +1,266 @@
+namespace cruor
+
+// Clean-room OpenType CFF (CFF 1) outline reader: INDEX/DICT parser, Type 2
+// charstring interpreter and cubic flattening into GlyphOutline points.
+// Bounds-checked and recursion-limited for hostile font input.
+
+struct CffIndex {
+    count: u64 = 0
+    end: u64 = 0
+    offsets: Vec<u64> = []
+}
+
+struct CffDict {
+    charstrings: u64 = 0
+    has_charstrings: bool = false
+    private_size: u64 = 0
+    private_offset: u64 = 0
+    has_private: bool = false
+    subrs: u64 = 0
+    has_subrs: bool = false
+    fdarray: u64 = 0
+    has_fdarray: bool = false
+    fdselect: u64 = 0
+    has_fdselect: bool = false
+}
+
+struct CffExec {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    stack: Vec<f64> = []
+    points: Vec<GlyphPoint> = []
+    contour_ends: Vec<u16> = []
+    n_stems: u64 = 0
+    have_width: bool = false
+    contour_open: bool = false
+    done: bool = false
+}
+
+fn cff_read_off(bytes: [u8], at: u64, n: u64) -> Option<u64> {
+    if n == 0 || n > 4 || at + n > bytes.len() { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        v = (v << 8) | bytes[at + i].to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+fn cff_parse_index(bytes: [u8], pos: u64) -> Option<CffIndex> {
+    if pos + 2 > bytes.len() { return .None }
+    let count = match sfnt_read_u16(bytes, pos) { .Some(v) => v.to_u64(), .None => return .None }
+    if count == 0 { return .Some(CffIndex { count: 0, end: pos + 2, offsets: [] }) }
+    if pos + 3 > bytes.len() { return .None }
+    let off_size = bytes[pos + 2].to_u64()
+    if off_size == 0 || off_size > 4 { return .None }
+    let total = (count + 1) * off_size
+    if pos + 3 + total > bytes.len() { return .None }
+    let raw: Vec<u64> = []
+    let i: u64 = 0
+    while i <= count {
+        let v = match cff_read_off(bytes, pos + 3 + i * off_size, off_size) { .Some(x) => x, .None => return .None }
+        raw.push(v)
+        i += 1
+    }
+    if raw[0] != 1 { return .None }
+    let data_start = pos + 3 + total
+    let data_len = raw[count] - 1
+    if data_start + data_len > bytes.len() { return .None }
+    let offs: Vec<u64> = []
+    let j: u64 = 0
+    while j <= count {
+        if raw[j] < 1 || raw[j] > raw[count] { return .None }
+        offs.push(data_start + raw[j] - 1)
+        j += 1
+    }
+    .Some(CffIndex { count: count, end: data_start + data_len, offsets: offs })
+}
+
+fn cff_dict_real(bytes: [u8], ip_in: u64, end: u64) -> u64 {
+    let ip = ip_in
+    let done = false
+    while ip < end && !done {
+        let b = bytes[ip]
+        ip += 1
+        if (b >> 4) == 0xF || (b & 0x0F) == 0xF { done = true }
+    }
+    ip
+}
+
+fn cff_parse_dict(bytes: [u8], start: u64, end: u64) -> Option<CffDict> {
+    if end > bytes.len() || start > end { return .None }
+    let d = CffDict {}
+    let ops: Vec<f64> = []
+    let ip = start
+    while ip < end {
+        let b = bytes[ip]
+        ip += 1
+        if b <= 21 {
+            let op: u64 = if b == 12 {
+                if ip >= end { return .None }
+                let b2 = bytes[ip]
+                ip += 1
+                1200u64 + b2.to_u64()
+            } else {
+                b.to_u64()
+            }
+            let n = ops.len()
+            if op == 17 && n >= 1 {
+                d.charstrings = cff_round_i64(ops[n - 1])
+                d.has_charstrings = true
+            } else if op == 18 && n >= 2 {
+                d.private_size = cff_round_i64(ops[n - 2])
+                d.private_offset = cff_round_i64(ops[n - 1])
+                d.has_private = true
+            } else if op == 19 && n >= 1 {
+                d.subrs = cff_round_i64(ops[n - 1])
+                d.has_subrs = true
+            } else if op == 1236 && n >= 1 {
+                d.fdarray = cff_round_i64(ops[n - 1])
+                d.has_fdarray = true
+            } else if op == 1237 && n >= 1 {
+                d.fdselect = cff_round_i64(ops[n - 1])
+                d.has_fdselect = true
+            }
+            ops.clear()
+        } else if b == 28 {
+            if ip + 2 > end { return .None }
+            let v = match sfnt_read_i16(bytes, ip) { .Some(x) => x.to_i64(), .None => return .None }
+            ip += 2
+            ops.push(v.to_f64())
+        } else if b == 29 {
+            if ip + 4 > end { return .None }
+            let v = match sfnt_read_i32(bytes, ip) { .Some(x) => x.to_i64(), .None => return .None }
+            ip += 4
+            ops.push(v.to_f64())
+        } else if b == 30 {
+            ip = cff_dict_real(bytes, ip, end)
+            ops.push(0.0)
+        } else if b == 255 {
+            if ip + 4 > end { return .None }
+            let v = match sfnt_read_i32(bytes, ip) { .Some(x) => x.to_i64(), .None => return .None }
+            ip += 4
+            ops.push(v.to_f64() / 65536.0)
+        } else if b >= 32 && b <= 246 {
+            ops.push((b.to_i64() - 139).to_f64())
+        } else if b >= 247 && b <= 250 {
+            if ip >= end { return .None }
+            let b1 = bytes[ip].to_i64()
+            ip += 1
+            ops.push(((b.to_i64() - 247) * 256 + b1 + 108).to_f64())
+        } else if b >= 251 && b <= 254 {
+            if ip >= end { return .None }
+            let b1 = bytes[ip].to_i64()
+            ip += 1
+            ops.push(((0 - (b.to_i64() - 251)) * 256 - b1 - 108).to_f64())
+        } else {
+            return .None
+        }
+    }
+    .Some(d)
+}
+
+fn cff_round_i64(v: f64) -> u64 {
+    if v < 0.0 { 0u64 } else { v.to_i64().to_u64() }
+}
+
+fn cff_local_subrs(bytes: [u8], cff_base: u64, priv_off: u64, priv_size: u64) -> CffIndex {
+    let empty = CffIndex {}
+    if priv_size == 0 || priv_off < cff_base { return empty }
+    let start = cff_base + priv_off
+    let end = start + priv_size
+    if end > bytes.len() { return empty }
+    let d = match cff_parse_dict(bytes, start, end) { .Some(x) => x, .None => return empty }
+    if !d.has_subrs { return empty }
+    match cff_parse_index(bytes, start + d.subrs) {
+        .Some(idx) => idx,
+        .None => empty,
+    }
+}
+
+fn cff_fd_index(bytes: [u8], fdselect_off: u64, glyph_id: u64, num_glyphs: u64) -> Option<u64> {
+    if fdselect_off >= bytes.len() { return .None }
+    let fmt = bytes[fdselect_off]
+    if fmt == 0 {
+        if fdselect_off + 1 + glyph_id >= bytes.len() { return .None }
+        return .Some(bytes[fdselect_off + 1 + glyph_id].to_u64())
+    }
+    if fmt == 3 {
+        if fdselect_off + 3 > bytes.len() { return .None }
+        let nr = match sfnt_read_u16(bytes, fdselect_off + 1) { .Some(v) => v.to_u64(), .None => return .None }
+        if nr == 0 || fdselect_off + 3 + nr * 3 + 2 > bytes.len() { return .None }
+        let sentinel_off = fdselect_off + 3 + nr * 3
+        let sentinel = match sfnt_read_u16(bytes, sentinel_off) { .Some(v) => v.to_u64(), .None => return .None }
+        if glyph_id >= sentinel || glyph_id >= num_glyphs { return .None }
+        let i: u64 = 0
+        let chosen: u64 = 0
+        while i < nr {
+            let at = fdselect_off + 3 + i * 3
+            let first = match sfnt_read_u16(bytes, at) { .Some(v) => v.to_u64(), .None => return .None }
+            if first <= glyph_id {
+                chosen = bytes[at + 2].to_u64()
+            }
+            i += 1
+        }
+        return .Some(chosen)
+    }
+    .None
+}
+
+/// Returns the outline of a CFF glyph (cubic segments flattened to lines).
+pub fn cff_glyph_outline(bytes: [u8], tables: SfntTables, glyph_id: u64) -> Option<GlyphOutline> {
+    let sp = tables.cff
+    if sp.length < 4 || sp.offset + sp.length > bytes.len() { return .None }
+    let table_end = sp.offset + sp.length
+    let hdr_size = bytes[sp.offset + 2].to_u64()
+    if hdr_size < 4 || sp.offset + hdr_size > table_end { return .None }
+    let name_idx = match cff_parse_index(bytes, sp.offset + hdr_size) { .Some(x) => x, .None => return .None }
+    let top_idx = match cff_parse_index(bytes, name_idx.end) { .Some(x) => x, .None => return .None }
+    let string_idx = match cff_parse_index(bytes, top_idx.end) { .Some(x) => x, .None => return .None }
+    let gsubrs = match cff_parse_index(bytes, string_idx.end) { .Some(x) => x, .None => return .None }
+    if top_idx.count == 0 || top_idx.end > table_end { return .None }
+    let top = match cff_parse_dict(bytes, top_idx.offsets[0], top_idx.offsets[1]) { .Some(x) => x, .None => return .None }
+    if !top.has_charstrings { return .None }
+    let cs_off = sp.offset + top.charstrings
+    if cs_off >= table_end { return .None }
+    let char_idx = match cff_parse_index(bytes, cs_off) { .Some(x) => x, .None => return .None }
+    if glyph_id >= char_idx.count || char_idx.end > table_end { return .None }
+
+    let lsubrs = if top.has_fdarray && top.has_fdselect {
+        let fd_idx = match cff_parse_index(bytes, sp.offset + top.fdarray) { .Some(x) => x, .None => return .None }
+        let fd = match cff_fd_index(bytes, sp.offset + top.fdselect, glyph_id, char_idx.count) { .Some(x) => x, .None => return .None }
+        if fd >= fd_idx.count { return .None }
+        let fdict = match cff_parse_dict(bytes, fd_idx.offsets[fd], fd_idx.offsets[fd + 1]) { .Some(x) => x, .None => return .None }
+        if fdict.has_private { cff_local_subrs(bytes, sp.offset, fdict.private_offset, fdict.private_size) } else { CffIndex {} }
+    } else if top.has_private {
+        cff_local_subrs(bytes, sp.offset, top.private_offset, top.private_size)
+    } else {
+        CffIndex {}
+    }
+
+    let e = CffExec {}
+    let start = char_idx.offsets[glyph_id]
+    let end = char_idx.offsets[glyph_id + 1]
+    cff_exec_range(bytes, start, end, mut e, gsubrs, lsubrs, 0)
+    cff_close_contour(mut e)
+    if e.points.len() == 0 { return .None }
+    let xmin = e.points[0].x
+    let ymin = e.points[0].y
+    let xmax = xmin
+    let ymax = ymin
+    for p in e.points.clone() {
+        if p.x < xmin { xmin = p.x }
+        if p.x > xmax { xmax = p.x }
+        if p.y < ymin { ymin = p.y }
+        if p.y > ymax { ymax = p.y }
+    }
+    .Some(GlyphOutline {
+        num_contours: e.contour_ends.len().to_i16(),
+        x_min: xmin, y_min: ymin, x_max: xmax, y_max: ymax,
+        points: e.points.clone(),
+        contour_ends: e.contour_ends.clone(),
+        components: [],
+        is_composite: false,
+    })
+}
