@@ -39,6 +39,116 @@ pub fn iso_find_control(controls: Vec<PageControl>, node: u64) -> Option<PageCon
     Option.None
 }
 
+/// The form's `onsubmit` attribute may cancel the submission.
+fn iso_onsubmit_allows(mut sh: ScriptHost, form_id: u64) -> bool {
+    if form_id >= sh.ix.dom.len() { return true }
+    let code = (sh.ix.dom.attr(form_id, "onsubmit") ?? "").trim().clone()
+    let csp = Csp { policies: sh.ix.csp_policies.clone() }
+    if code.len() == 0u64 || !csp_event_handler_allowed(csp, code.clone()) { return true }
+    !sh.ix.run_inline_handler(code)
+}
+
+/// Applies one event to `sh`. Returns whether the kind is known and whether a
+/// handler cancelled the default action.
+fn iso_event_apply(mut sh: ScriptHost, mut doc: IsoWorkerDoc, kind: str, x: i64, y: i64, value: str, now_ms: u64) -> (bool, bool) {
+    let prevented = false
+    if kind == "tick" {
+        let _ = sh.ix.timers_run_due(now_ms)
+    } else if kind == "click" {
+        let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+        let (_, cancelled) = sh.ix.dispatch_node_click(node)
+        prevented = cancelled
+        if !prevented {
+            let _ = toggle_details_at(mut sh.ix.dom, node)
+            match iso_find_control(doc.controls.clone(), node) {
+                .Some(ctrl) => {
+                    if ctrl.tag == "input" && ctrl.kind == "checkbox" {
+                        let _ = form_toggle_checkbox(mut sh.ix.dom, node)
+                    } else if ctrl.tag == "select" {
+                        let _ = cycle_select_option(mut sh.ix.dom, node)
+                    } else {
+                        match form_submit_for_control(sh.ix.dom.clone(), ctrl.clone(), doc.url.clone()) {
+                            .Some(req) => {
+                                if iso_onsubmit_allows(mut sh, ctrl.form_id) { doc.form = Option.Some(req) }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+                .None => {},
+            }
+        }
+    } else if kind == "key" {
+        let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+        let form_id = if y >= 0i64 { y.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+        match iso_find_control(doc.controls.clone(), node) {
+            .Some(ctrl) => {
+                if ctrl.tag == "input" || ctrl.tag == "textarea" {
+                    let cur = iso_read_control_value(sh.ix.dom.clone(), node, ctrl.tag.clone())
+                    if value == "enter" {
+                        if form_id != NO_PARENT && form_id < sh.ix.dom.len() {
+                            match form_submit_request(sh.ix.dom.clone(), form_id, doc.url.clone()) {
+                                .Some(req) => {
+                                    if iso_onsubmit_allows(mut sh, form_id) { doc.form = Option.Some(req) }
+                                },
+                                .None => {},
+                            }
+                        }
+                    } else if value == "backspace" {
+                        let next = iso_pop_last_char(cur)
+                        let _ = form_set_input_value(mut sh.ix.dom, node, next)
+                    } else if value == "space" {
+                        let next = "${cur} "
+                        let _ = form_set_input_value(mut sh.ix.dom, node, next)
+                    } else {
+                        let next = "${cur}${value}"
+                        let _ = form_set_input_value(mut sh.ix.dom, node, next)
+                    }
+                }
+            }
+            .None => {},
+        }
+    } else if kind == "paste" {
+        let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+        match iso_find_control(doc.controls.clone(), node) {
+            .Some(ctrl) => {
+                if ctrl.tag == "input" || ctrl.tag == "textarea" {
+                    let cur = iso_read_control_value(sh.ix.dom.clone(), node, ctrl.tag.clone())
+                    let next = "${cur}${value}"
+                    let _ = form_set_input_value(mut sh.ix.dom, node, next)
+                }
+            }
+            .None => {},
+        }
+    } else if kind == "file" {
+        let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
+        match iso_find_control(doc.controls.clone(), node) {
+            .Some(ctrl) => {
+                if ctrl.tag == "input" && ctrl.kind == "file" && node < sh.ix.dom.len() {
+                    let sep = value.find("\u{1}") ?? value.len()
+                    let name = value[0u64..sep].clone()
+                    dom_replace_attr(mut sh.ix.dom, node, "value", "C:\\fakepath\\${name}")
+                    if sep < value.len() {
+                        let hex = value[sep + 1u64..value.len()].clone()
+                        if hex.len() > 0u64 && hex.len() <= UPLOAD_PREVIEW_MAX * 2u64 {
+                            let script = "__cruor_set_input_file(${iso_json_quote(name)}, ${iso_json_quote(hex)});"
+                            let _ = sh.ix.run_source(script)
+                        }
+                    }
+                }
+            }
+            .None => {},
+        }
+    } else if kind == "resize" {
+        doc.width = x.to_u64()
+        doc.view_h = y.to_u64()
+        script_resize(mut sh, doc.width, doc.view_h)
+    } else {
+        return (false, false)
+    }
+    (true, prevented)
+}
+
 pub fn iso_worker_event(
     id: u64,
     kind: str,
@@ -48,7 +158,11 @@ pub fn iso_worker_event(
     now_ms: u64,
     mut st: RendererWorkerState,
 ) -> Vec<SandboxFrame> needs { WorkerProcess, std.sys.Fs, std.sys.Net } {
-    if value.len() > 4096u64 { return iso_error_frames(id, 5u32, "event value too large".clone()) }
+    let max_value = if kind == "file" { UPLOAD_PREVIEW_MAX * 2u64 + 256u64 } else { 4096u64 }
+    if value.len() > max_value { return iso_error_frames(id, 5u32, "event value too large".clone()) }
+    if kind == "resize" && (x <= 0i64 || y <= 0i64 || x.to_u64() > ISO_MAX_WIDTH || y.to_u64() > ISO_MAX_HEIGHT) {
+        return iso_error_frames(id, 5u32, "resize out of range".clone())
+    }
     let doc_opt = match st.iso.clone() {
         .Some(d) => d,
         .None => return iso_error_frames(id, 5u32, "no document loaded".clone()),
@@ -66,80 +180,19 @@ pub fn iso_worker_event(
         doc.now_ms = now_ms
         let sh2 = sh
         let sh = sh2
-        if kind == "tick" {
-            let (next_sh, _fired) = sh.run_due(now_ms)
-            sh = next_sh
-        } else if kind == "click" {
-            let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
-            let (ran, prevented) = sh.ix.dispatch_node_click(node)
-            let _ = ran
-            if !prevented {
-                let _ = toggle_details_at(mut sh.ix.dom, node)
-                match iso_find_control(doc.controls.clone(), node) {
-                    .Some(ctrl) => {
-                        if ctrl.tag == "input" && ctrl.kind == "checkbox" {
-                            let _ = form_toggle_checkbox(mut sh.ix.dom, node)
-                        } else if ctrl.tag == "select" {
-                            let _ = cycle_select_option(mut sh.ix.dom, node)
-                        } else {
-                            match form_submit_for_control(sh.ix.dom.clone(), ctrl.clone(), doc.url.clone()) {
-                                .Some(req) => { doc.form = Option.Some(req) },
-                                .None => {},
-                            }
-                        }
-                    }
-                    .None => {},
-                }
-            }
-        } else if kind == "key" {
-            let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
-            let form_id = if y >= 0i64 { y.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
-            match iso_find_control(doc.controls.clone(), node) {
-                .Some(ctrl) => {
-                    if ctrl.tag == "input" || ctrl.tag == "textarea" {
-                        let cur = iso_read_control_value(sh.ix.dom.clone(), node, ctrl.tag.clone())
-                        if value == "enter" {
-                            if form_id != NO_PARENT && form_id < sh.ix.dom.len() {
-                                match form_submit_request(sh.ix.dom.clone(), form_id, doc.url.clone()) {
-                                    .Some(req) => { doc.form = Option.Some(req) },
-                                    .None => {},
-                                }
-                            }
-                        } else if value == "backspace" {
-                            let next = iso_pop_last_char(cur)
-                            let _ = form_set_input_value(mut sh.ix.dom, node, next)
-                        } else if value == "space" {
-                            let next = "${cur} "
-                            let _ = form_set_input_value(mut sh.ix.dom, node, next)
-                        } else {
-                            let next = "${cur}${value}"
-                            let _ = form_set_input_value(mut sh.ix.dom, node, next)
-                        }
-                    }
-                }
-                .None => {},
-            }
-        } else if kind == "paste" {
-            let node = if x >= 0i64 { x.to_u64() } else { 0xFFFFFFFFFFFFFFFFu64 }
-            match iso_find_control(doc.controls.clone(), node) {
-                .Some(ctrl) => {
-                    if ctrl.tag == "input" || ctrl.tag == "textarea" {
-                        let cur = iso_read_control_value(sh.ix.dom.clone(), node, ctrl.tag.clone())
-                        let next = "${cur}${value}"
-                        let _ = form_set_input_value(mut sh.ix.dom, node, next)
-                    }
-                }
-                .None => {},
-            }
-        } else if kind == "resize" {
-            if x <= 0i64 || y <= 0i64 || x.to_u64() > ISO_MAX_WIDTH || y.to_u64() > ISO_MAX_HEIGHT {
-                return iso_error_frames(id, 5u32, "resize out of range".clone())
-            }
-            doc.width = x.to_u64()
-            doc.view_h = y.to_u64()
-            script_resize(mut sh, doc.width, doc.view_h)
-        } else {
-            return iso_error_frames(id, 5u32, "unknown event kind".clone())
+        let base = sh.clone()
+        let gate = DialogGate {}
+        let again = true
+        let prevented = false
+        while again {
+            let attempt = base.clone()
+            let _ = attempt.ix.run_source(iso_dialog_arm(gate))
+            doc.form = Option.None
+            let (known, cancelled) = iso_event_apply(mut attempt, mut doc, kind.clone(), x, y, value.clone(), now_ms)
+            if !known { return iso_error_frames(id, 5u32, "unknown event kind".clone()) }
+            prevented = cancelled
+            again = iso_dialog_resolve(mut attempt, mut gate)
+            if !again { sh = attempt }
         }
         let _ = iso_worker_fetch_pump(mut sh, doc.url.clone())
         let ws_frames = iso_worker_ws_pump(mut sh)
@@ -155,6 +208,7 @@ pub fn iso_worker_event(
         let form_out = doc.form.clone()
         doc.form = Option.None
         let timers = sh.has_timers()
+        rendered.prevented = prevented
         let meta = iso_meta_encode_full(rendered.clone(), form_out, timers)
         out.push(SandboxFrame.Out { id, msg: WorkerOut.Doc { meta } })
         let storage_out = iso_storage_export(mut sh)

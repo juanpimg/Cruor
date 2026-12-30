@@ -25,6 +25,8 @@ pub enum Msg {
     ContextMenu(f32, f32),
     ContextClose,
     Tick,
+    /// Daily shell features (shell_extras.blood).
+    Extra(ExtraMsg),
 }
 pub const VIEW_H: u64 = 560
 pub struct State {
@@ -83,6 +85,7 @@ pub struct State {
     pub iso_last_tick_ms: u64 = 0,
     /// Incremental UI-loop fetch streams (slow responses read in bounded slices).
     pub live_streams: Vec<LiveFetchStream> = [],
+    pub extras: Extras = Extras.new(),
     /// Byte cap of the on-disk HTTP cache (0 disables it).
     pub disk_cache_max: u64 = DISK_CACHE_DEFAULT_BYTES,
     pub blocked_hosts: Vec<str> = [],
@@ -128,6 +131,8 @@ pub struct Rendered {
     pub script_error: str,
     pub controls: Vec<PageControl> = [],
     pub hit_boxes: Vec<HitBox> = [],
+    pub runs: Vec<TextRun> = [],
+    pub prevented: bool = false,
 }
 /// Lays out and paints `html` at `width` with its own stylesheets and images;
 /// the shell uses `render_document_hosted` to keep the interpreter alive.
@@ -168,6 +173,7 @@ pub fn finish_render(d: Dom, width: u64, base: str, scripts_run: u64, script_err
         script_error: script_error.clone(),
         controls: page_controls(d, tree),
         hit_boxes: page_hit_boxes(d, tree),
+        runs: page_text_runs(tree),
     }
 }
 
@@ -196,7 +202,6 @@ pub fn document_has_scripts(d: Dom) -> bool {
 }
 
 // --- view ---
-
 pub fn ui_draw(s: State, mut v: ui.View<Msg>) {
     // P1.5: tabs, find, zoom/theme and key replies live in shell_view.blood.
     shell_ui_view(s, mut v)
@@ -206,10 +211,12 @@ pub fn ui_draw(s: State, mut v: ui.View<Msg>) {
 fn page_input(s: State, move e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
         .Down { button, .. } => {
-            if button is .Left { .Send(Msg.Click(e.x, e.y)) }
-            else if button is .Right { .Send(Msg.ContextMenu(e.x, e.y)) }
-            else { .Pass }
+            if button is .Left { .Send(Msg.Extra(.Press(e.x, e.y, e.mods.cmd || e.mods.ctrl))) }
+            else if button is .Right { .Send(Msg.Extra(.Right(e.x, e.y))) }
+            else { .Send(Msg.Extra(.Middle(e.x, e.y))) }
         }
+        .Move => if s.extras.dragging { .Send(Msg.Extra(.Drag(e.x, e.y))) } else { .Pass },
+        .Up { button } => if button is .Left { .Send(Msg.Extra(.Release(e.x, e.y))) } else { .Take },
         .Wheel { dy, .. } => .Send(Msg.Wheel(dy)),
         _ => shell_key_reply(e),
     }
@@ -221,7 +228,6 @@ pub fn State.status_line(s: State) -> str {
     "ready".clone()
 }
 
-/// Page coordinate of a viewport click and the link under it, if any.
 pub fn State.link_at_point(s: State, x: f32, y: f32) -> Option<str> {
     let (px, py) = page_point(x, y, s.scroll)
     link_at(s.links.clone(), px, py)
@@ -241,6 +247,7 @@ pub fn sync_page_image(mut s: State, mut w: ui.Window) -> () needs { ui.WindowHo
         s.needs_upload = false
         return
     }
+    extras_tint(s, mut band)
     s.page_image = w.replace_image(s.page_image, band.view_of(), s.width, rows)
     s.needs_upload = false
 }
@@ -449,24 +456,5 @@ fn show_action(a: FrameAction) -> str {
     match a {
         .Repaint => "repaint".clone(),
         .Skipped => "skipped".clone(),
-    }
-}
-/// Same-document `#fragment` jump: keeps the loaded page and history intact,
-/// scrolling to a known anchor or reporting it gracefully (audit R2 #10).
-pub fn jump_to_fragment(mut s: State, href: str) {
-    let frag = href[1..href.len()].clone()
-    match fragment_y(s.links.clone(), frag.clone()) {
-        .Some(y) => {
-            let vh = if s.view_h > 0 { s.view_h } else { VIEW_H }
-            let next = clamp_scroll(s.height, vh, y.to_i64())
-            if next != s.scroll {
-                s.budget = FrameBudget.invalidate(s.budget.clone())
-                s.needs_upload = true
-            }
-            s.scroll = next
-            s.dy_carry = 0.0
-            s.status = "jumped to #${frag}".clone()
-        }
-        .None => { s.status = "anchor #${frag} not found".clone() }
     }
 }
