@@ -128,6 +128,59 @@ test "multipart body carries fields and the chosen file" {
     assert text.contains("DATA\r\n--B--")
 }
 
+test "renderer error page never inherits the Secure indicator of the old page" {
+    let s = State.empty()
+    s.page_url = "https://bank.test/".clone()
+    s.url = "https://bank.test/".clone()
+    assert security_indicator(s) == "Secure"
+    iso_fail_page(mut s, "renderer crashed".clone())
+    assert security_indicator(s) == "Not secure: error"
+    assert s.status == "renderer crashed"
+}
+
+test "private mode writes no cache, jar or download files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig.empty()), WorkerProcess } {
+        let s = State.empty()
+        s.extras.private = true
+        s.data_dir = "".clone()
+        s.cache.push(CacheEntry {
+            url: "https://a.test/f.zip".clone(), etag: "".clone(), last_modified: "".clone(),
+            body: std.bytes.of_str("PAYLOAD"), stored_at: 1u64, max_age: 0u64,
+            no_store: false, no_cache: false, csp: "".clone(),
+        })
+        disk_persist_state(s.clone())
+        download_start(mut s, "https://a.test/f.zip".clone())
+        assert s.extras.downloads.len() == 0u64
+        let d = Download { id: 1u64, url: "https://a.test/f.zip".clone(), name: "f.zip".clone(), state: DL_RUNNING }
+        s.extras.downloads.push(d)
+        downloads_step(mut s)
+        assert s.extras.downloads[0].state == DL_FAILED
+        let dl = downloads_dir_from_home("")
+        assert !try { std.sys.Fs.exists("${dl}/f.zip")? } catch { _ => true }
+        assert !try { std.sys.Fs.exists("${dl}")? } catch { _ => true }
+        assert !try { std.sys.Fs.exists("pdata/cookie-jar.tsv")? } catch { _ => true }
+    }
+}
+
+test "attachment without extension records its saved byte count" {
+    provide { std.sys.MemFs } {
+        let s = State.empty()
+        let path = "dl/attachment"
+        let _ = try { std.sys.Fs.make_dir_all("dl")?; std.sys.Fs.write(path, std.bytes.of_str("BINARY"))?; true } catch { _ => false }
+        download_note_saved(mut s, "https://a.test/get".clone(), path.clone())
+        let d = s.extras.downloads[0].clone()
+        assert d.name == "attachment" && d.received == 6u64 && d.total == 6u64
+        assert download_progress_label(d) == "done, 6 bytes"
+    }
+}
+
+test "picker file event carries the filename and a hex preview" {
+    let encoded = picker_file_event_value("notes.txt".clone(), std.bytes.of_str("AB"))
+    assert encoded == "notes.txt\u{1}4142"
+    let big = picker_file_event_value("big.bin".clone(), std.bytes.of_str("A"))
+    assert big.len() <= 65_536u64
+}
+
 test "text runs and prevented cross the renderer metadata boundary" {
     let r = render_document_pure("<p>hola</p>".clone(), 300u64, "".clone())
     assert r.runs.len() > 0u64
