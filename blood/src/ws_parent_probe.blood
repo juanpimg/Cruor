@@ -1,0 +1,135 @@
+namespace cruor
+
+// Real-process RFC 6455 WebSocket probe: drives the sandboxed renderer and the
+// parent-owned WebSocket hub against a live ws:// server, measuring the maximum
+// parent-loop stall while the page exchanges messages with the server.
+
+const ISO_WS_PROBE_HTML: str = r#"
+<html><head><title>WS-INIT</title><script>
+var ws = new WebSocket('__WS_URL__', ['echo']);
+var log = [];
+ws.onopen = function () { log.push('open:' + ws.protocol); ws.send('hello'); };
+ws.onmessage = function (e) { log.push('msg:' + e.data); document.title = 'WS:' + e.data; if (e.data === 'hello') { ws.close(1000, 'done'); } };
+ws.onclose = function (e) { log.push('close:' + e.code + ':' + e.wasClean + ':' + e.reason); document.title = 'WS:' + log.join('|'); localStorage.setItem('wslog', log.join('|')); };
+ws.onerror = function (e) { localStorage.setItem('wserr', String(e.message)); };
+</script></head><body><h1>WebSocket probe</h1></body></html>
+"#
+
+pub fn iso_ws_probe_cli(url: str, allow_private: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    std.sys.Random, std.sys.TlsRoots, http.Client, http.HostLookup, WorkerProcess,
+} {
+    if url.len() == 0u64 || !iso_ws_policy_ok("http://probe.local/".clone(), url.clone(), allow_private, [], csp_from_header_and_dom("", Dom.new())).is_some() {
+        std.sys.Stdio.eprintln("ws-probe: FAIL url blocked or missing: ${url}")
+        return 1u8
+    }
+    let session = match iso_session_spawn(allow_private, []) {
+        .Ok(x) => x,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("ws-probe: FAIL spawn: ${e}")
+            return 1u8
+        },
+    }
+    let html = ISO_WS_PROBE_HTML.replace("__WS_URL__", url.clone())
+    let page_url = "http://probe.local/ws.html".clone()
+    let (il, err) = iso_load_document(move session, html, page_url.clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), allow_private, [], "", [])
+    if err.len() > 0u64 {
+        std.sys.Stdio.eprintln("ws-probe: FAIL load: ${err}")
+        return 1u8
+    }
+    let s0 = State {
+        url: page_url.clone(), history: History.new(), status: "".clone(),
+        title: il.title.clone(), loading: false, doc_url: ".".clone(),
+        width: il.width, height: il.height, pixels: il.pixels.clone(),
+        links: il.links.clone(), page_image: ui.ImageId.none(), needs_upload: false,
+        pending: Option.None, scroll: 0, budget: FrameBudget.new(),
+        cache: [], jar: CookieJar.new(), revision: 1, dy_carry: 0.0,
+        history_before_pending: History.new(), data_dir: "".clone(),
+        script_host: Option.None, shell: Option.None, controls: il.controls.clone(),
+        hit_boxes: il.hit_boxes.clone(), page_url: page_url.clone(),
+        iso: il.session.clone(), iso_has_timers: true,
+    }
+    let s = s0
+    let ws_hub = IsoWsHub.new()
+    let max_stall: u64 = 0u64
+    let i: u64 = 0u64
+    let ok = false
+    let title = "".clone()
+    while i < 400u64 && !ok {
+        let t0 = std.sys.Clock.now()
+        iso_ws_tick(mut ws_hub, mut s, allow_private, [])
+        iso_tick(mut s)
+        let elapsed = (std.sys.Clock.now() - t0) / 1_000_000u64
+        if elapsed > max_stall { max_stall = elapsed }
+        // Read the rendered title through a light event round-trip.
+        let sess_opt: Option<IsolationSession> = s.iso.clone()
+        match sess_opt {
+            .Some(sess) => {
+                let (ev, ev_err) = iso_send_event(mut sess, "tick".clone(), 0i64, 0i64, "".clone(), 1000u64 + i * 10u64, s.jar.clone())
+                if ev_err.len() == 0u64 {
+                    title = ev.title.clone()
+                    if title.starts_with("WS:open:echo|msg:hello|close:1000:true") { ok = true }
+                }
+                s.iso = Option.Some(sess)
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    iso_ws_close_all(move ws_hub)
+    iso_close_state(mut s)
+    // // shortcut: probe max stall includes one IPC tick round-trip per iteration.
+    std.sys.Stdio.eprintln("ws-probe: ok=${ok} title=${title} max_stall_ms=${max_stall} frames=${i}")
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// Hostile-child probe: spawns a real sandboxed child that writes forged
+/// `WorkerOut.Ws*` frames (ws_id=0, 3 KiB URL, 2 MiB payload) to fd 3.
+/// The parent must reject every frame, kill the child and report a protocol
+/// error rather than opening a socket.
+pub fn iso_ws_hostile_probe_cli(allow_private: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, WorkerProcess,
+} {
+    let exe = "/proc/self/exe".clone()
+    let argv: Vec<str> = [exe.clone(), "--ws-hostile-worker".clone()]
+    let env: Vec<(str, str)> = []
+    let h = match worker_spawn_validated(exe, argv, env) {
+        .Ok(x) => x,
+        .Err(code) => {
+            std.sys.Stdio.eprintln("ws-hostile: FAIL spawn ${code}")
+            return 1u8
+        },
+    }
+    let session = IsolationSession {
+        handle: h, client: WorkerClient.new(), next_id: 2u64,
+        page_url: "hostile.html".clone(), base_dir: ".".clone(), doc_base_url: "".clone(),
+        allow_private, allowed_origins: [], req_count: 0u64, req_bytes: 0u64,
+    }
+    let (_, err) = iso_collect_response(mut session, 1u64, "hostile.html".clone(), ".".clone(), CookieJar.new(), 1000u64)
+    let ok = err == "renderer protocol error: websocket"
+    std.sys.Stdio.eprintln("ws-hostile: ok=${ok} err=${err}")
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// Dispatches the live-IO probes (`--ws-probe`, `--ws-hostile-probe`,
+/// `--stream-probe`) from the CLI entrypoint.
+pub fn iso_probe_cli_dispatch(pos: Vec<str>, allow_private: bool) -> Option<u8> needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client, http.HostLookup, WorkerProcess,
+} {
+    if pos.len() == 0u64 { return .None }
+    if pos[0] == "--ws-probe" {
+        let url: str = if pos.len() > 1 { pos[1].clone() } else { "".clone() }
+        .Some(iso_ws_probe_cli(url, allow_private))
+    } else if pos[0] == "--ws-hostile-probe" {
+        .Some(iso_ws_hostile_probe_cli(allow_private))
+    } else if pos[0] == "--ws-hostile-worker" {
+        .Some(iso_ws_hostile_worker())
+    } else if pos[0] == "--stream-probe" {
+        let target: str = if pos.len() > 1 { pos[1].clone() } else { "".clone() }
+        let slice: u64 = if pos.len() > 2 { std.num.parse_u64(pos[2].clone()) ?? 120u64 } else { 120u64 }
+        .Some(stream_probe_cli(target, slice, allow_private))
+    } else {
+        .None
+    }
+}

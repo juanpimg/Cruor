@@ -1,0 +1,467 @@
+namespace cruor
+
+// Parent-owned live RFC 6455 WebSocket manager. The sandboxed renderer holds
+// no socket and no disk: every `ws://`/`wss://` connection is dialed here under
+// the parent's IP, mixed-content, CSP connect-src, cookie and Origin policy,
+// with short per-frame deadlines so slow peers never freeze the UI loop.
+//
+// Transport: `http.WsConn` (Blood std RFC 6455 client: 101 handshake with
+// Sec-WebSocket-Accept, system-RNG masking, fragmentation, ping/pong, close
+// handshake and frame/message size caps). Clean-room policies follow
+// RFC 6455 §4.1/§7.4, WHATWG CSP3 §6.1, W3C Mixed Content §4 and RFC 6265.
+
+// // shortcut: 8 fixed live socket slots per document, raise with a connection pool.
+pub const ISO_WS_SLOTS: u64 = 8u64
+// // shortcut: 4 ms read slice and 12 ms dial per UI frame (~16 ms budget).
+pub const ISO_WS_TICK_MS: u64 = 4u64
+pub const ISO_WS_CONNECT_MS: u64 = 40u64
+
+@derive(Eq)
+pub enum WsIpcCommand {
+    Connect { ws_id: u64, url: str, protocols: str },
+    Send { ws_id: u64, is_text: bool, data: Vec<u8> },
+    Close { ws_id: u64, code: u16, reason: str },
+}
+
+pub struct IsoWsSocket {
+    pub ws_id: u64,
+    pub url: str,
+    pub protocol: str,
+    pub conn: http.WsConn,
+    pub opening: bool = true,
+}
+
+// Linear `http.WsConn` fields are explicit so every slot is consumed exactly
+// once on navigation, tab close or child death.
+pub struct IsoWsHub {
+    pub s0: Option<IsoWsSocket> = Option.None,
+    pub s1: Option<IsoWsSocket> = Option.None,
+    pub s2: Option<IsoWsSocket> = Option.None,
+    pub s3: Option<IsoWsSocket> = Option.None,
+    pub s4: Option<IsoWsSocket> = Option.None,
+    pub s5: Option<IsoWsSocket> = Option.None,
+    pub s6: Option<IsoWsSocket> = Option.None,
+    pub s7: Option<IsoWsSocket> = Option.None,
+}
+
+pub fn IsoWsHub.new() -> IsoWsHub {
+    IsoWsHub { s0: Option.None, s1: Option.None, s2: Option.None, s3: Option.None,
+        s4: Option.None, s5: Option.None, s6: Option.None, s7: Option.None }
+}
+
+fn iso_ws_take(mut hub: IsoWsHub, i: u64) -> Option<IsoWsSocket> {
+    if i == 0u64 { return std.mem.replace(mut hub.s0, Option.None) }
+    if i == 1u64 { return std.mem.replace(mut hub.s1, Option.None) }
+    if i == 2u64 { return std.mem.replace(mut hub.s2, Option.None) }
+    if i == 3u64 { return std.mem.replace(mut hub.s3, Option.None) }
+    if i == 4u64 { return std.mem.replace(mut hub.s4, Option.None) }
+    if i == 5u64 { return std.mem.replace(mut hub.s5, Option.None) }
+    if i == 6u64 { return std.mem.replace(mut hub.s6, Option.None) }
+    if i == 7u64 { return std.mem.replace(mut hub.s7, Option.None) }
+    Option.None
+}
+
+fn iso_ws_put(mut hub: IsoWsHub, i: u64, move slot: Option<IsoWsSocket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let old = if i == 0u64 { std.mem.replace(mut hub.s0, move slot) }
+        else if i == 1u64 { std.mem.replace(mut hub.s1, move slot) }
+        else if i == 2u64 { std.mem.replace(mut hub.s2, move slot) }
+        else if i == 3u64 { std.mem.replace(mut hub.s3, move slot) }
+        else if i == 4u64 { std.mem.replace(mut hub.s4, move slot) }
+        else if i == 5u64 { std.mem.replace(mut hub.s5, move slot) }
+        else if i == 6u64 { std.mem.replace(mut hub.s6, move slot) }
+        else if i == 7u64 { std.mem.replace(mut hub.s7, move slot) }
+        else { move slot }
+    iso_ws_abort_slot(move old)
+}
+
+fn iso_ws_abort_slot(move slot: Option<IsoWsSocket>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match move slot {
+        .Some(s) => {
+            let IsoWsSocket { ws_id: _, url: _, protocol: _, conn, opening: _ } = move s
+            http.WsConn.abort(move conn)
+        },
+        .None => {},
+    }
+}
+
+/// Closes every live socket on navigation, tab close or child death (RFC 6455 §7.1.2).
+pub fn iso_ws_close_all(move hub: IsoWsHub) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let IsoWsHub { s0, s1, s2, s3, s4, s5, s6, s7 } = move hub
+    iso_ws_abort_slot(move s0)
+    iso_ws_abort_slot(move s1)
+    iso_ws_abort_slot(move s2)
+    iso_ws_abort_slot(move s3)
+    iso_ws_abort_slot(move s4)
+    iso_ws_abort_slot(move s5)
+    iso_ws_abort_slot(move s6)
+    iso_ws_abort_slot(move s7)
+}
+
+/// Validates and queues one `WorkerOut.Ws*` frame from the sandboxed child.
+/// Returns false on any illegal id, URL, protocol list or payload size so the
+/// caller fails closed and kills the child.
+pub fn iso_collect_ws_frame(mut session: IsolationSession, move msg: WorkerOut) -> bool {
+    match move msg {
+        WorkerOut.WsConnect { ws_id, url, protocols } => {
+            if ws_id == 0u64 || ws_id > ISO_WS_MAX_ID || url.len() > ISO_WS_MAX_URL
+                || protocols.len() > 4096u64 { return false }
+            session.ws_events.push(WsIpcCommand.Connect { ws_id, url: url.clone(), protocols: protocols.clone() })
+            true
+        },
+        WorkerOut.WsSend { ws_id, is_text, data } => {
+            if ws_id == 0u64 || ws_id > ISO_WS_MAX_ID || data.len() > ISO_WS_MAX_MESSAGE { return false }
+            session.ws_events.push(WsIpcCommand.Send { ws_id, is_text, data: data.clone() })
+            true
+        },
+        WorkerOut.WsClose { ws_id, code, reason } => {
+            if ws_id == 0u64 || ws_id > ISO_WS_MAX_ID || reason.len() > 123u64 { return false }
+            session.ws_events.push(WsIpcCommand.Close { ws_id, code, reason: reason.clone() })
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Validates the child-supplied WebSocket descriptor against the parent's
+/// authority (IP, egress allowlist, mixed content, CSP connect-src, URL).
+/// Returns the normalized http(s) URL for cookie/CSP checks.
+pub fn iso_ws_policy_ok(
+    page_url: str,
+    target: str,
+    allow_private: bool,
+    allowed_origins: Vec<str>,
+    csp: Csp,
+) -> Option<str> {
+    let u = target.trim().clone()
+    let low = iso_lower_ascii(u.clone())
+    if !low.starts_with("ws://") && !low.starts_with("wss://") { return .None }
+    if u.len() > ISO_WS_MAX_URL || u.contains("\0") || u.contains("\n") || u.contains("\r") { return .None }
+    let parsed = match (try http.ws_parse_url(u.clone())) { .Ok(x) => x, .Err(_) => return .None }
+    if parsed.host.len() == 0u64 { return .None }
+    if !agent_origin_allowed(agent_host_from_url(u.clone()), allowed_origins) { return .None }
+    if mixed_content_blocks(page_url.clone(), u.clone(), "websocket") { return .None }
+    let http_url = if low.starts_with("wss://") {
+        "https://${u[6..u.len()]}".clone()
+    } else {
+        "http://${u[5..u.len()]}".clone()
+    }
+    if !iso_ip_policy_ok(http_url.clone(), allow_private) { return .None }
+    if !csp_connect_allowed(csp.clone(), page_url.clone(), http_url.clone()) { return .None }
+    .Some(http_url)
+}
+
+fn iso_ws_headers(page_url: str, http_url: str, jar: CookieJar, now: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let origin = origin_from_url(page_url.clone())
+    if origin.len() > 0u64 {
+        // RFC 6455 §4.1 / WHATWG WebSocket: browser clients send Origin.
+        out.push(("Origin".clone(), origin.clone()))
+    }
+    let cookie = cookie_header_for_request(jar, http_url.clone(), page_url.clone(), "GET".clone(), now, false)
+    if cookie.len() > 0u64 {
+        // RFC 6265 §5.4: HttpOnly cookies travel on the wire but never reach JS.
+        out.push(("Cookie".clone(), cookie))
+    }
+    out
+}
+
+fn iso_ws_first_protocol(protocols_json: str) -> Option<str> {
+    if protocols_json.len() == 0u64 { return .None }
+    match json_parse(protocols_json) {
+        .Some(JsonVal.Arr(items)) => {
+            if items.len() == 0u64 { return .None }
+            match items[0u64] {
+                .Str(s) => if s.len() > 0u64 && s.len() <= 256u64 { .Some(s.clone()) } else { .None },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn iso_ws_dial(
+    url: str,
+    protocol: Option<str>,
+    headers: Vec<(str, str)>,
+    allow_private: bool,
+) -> Result<http.WsConn, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let cfg = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: allow_private,
+        connect_timeout_ms: ISO_WS_CONNECT_MS,
+        client: http.WsClientConfig {
+            max_frame_bytes: ISO_WS_MAX_MESSAGE,
+            max_message_bytes: 4u64 * ISO_WS_MAX_MESSAGE,
+            max_header_bytes: 16_384u64,
+            auto_pong: true,
+        },
+    }
+    try {
+        Result<http.WsConn, str>.Ok(http.WsConn.connect(url.clone(), headers, protocol, cfg)?)
+    } catch {
+        e => Result<http.WsConn, str>.Err("${e}")
+    }
+}
+
+fn iso_ws_close_code(c: http.WsClosed) -> (u16, str, bool) {
+    match c {
+        .Clean(.NoStatus) => (1005u16, "".clone(), true),
+        .Clean(.Status { code, reason }) => (code, reason.clone(), true),
+        .Abnormal => (1006u16, "".clone(), false),
+    }
+}
+
+/// Steps one live socket with a bounded `next_event` deadline, appending any
+/// IPC frames for the child. Returns false when the slot becomes free.
+fn iso_ws_step_slot(
+    mut hub: IsoWsHub,
+    i: u64,
+    deadline: u64,
+    mut to_child: Vec<WorkerIn>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let slot = iso_ws_take(mut hub, i)
+    let s = match move slot {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let IsoWsSocket { ws_id, url, protocol, conn, opening } = move s
+    let res = try {
+        Result<Option<http.WsEvent>, str>.Ok(http.WsConn.next_event(mut conn, deadline)?)
+    } catch {
+        http.WsConnError.Transport(.Timeout) => Result<Option<http.WsEvent>, str>.Err("__timeout__".clone()),
+        e => Result<Option<http.WsEvent>, str>.Err("${e}")
+    }
+    // Short read deadline: a Timeout just yields the UI loop, never kills the
+    // socket (RFC 6455 §5.1 keeps the connection open while idle).
+    let next: Option<IsoWsSocket> = match move res {
+        .Err(e) if e == "__timeout__" => {
+            Option.Some(IsoWsSocket { ws_id, url, protocol, conn: move conn, opening })
+        },
+        .Err(e) => {
+            http.WsConn.abort(move conn)
+            to_child.push(WorkerIn.WsError { ws_id, message: e.clone() })
+            to_child.push(WorkerIn.WsClose { ws_id, code: 1006u16, reason: e, was_clean: false })
+            Option.None
+        },
+        .Ok(.None) => {
+            http.WsConn.abort(move conn)
+            to_child.push(WorkerIn.WsClose { ws_id, code: 1006u16, reason: "".clone(), was_clean: false })
+            Option.None
+        },
+        .Ok(.Some(ev)) => {
+            match ev {
+                .Opened { protocol: sel } => {
+                    let chosen = match sel { .Some(p) => p.clone(), .None => protocol.clone() }
+                    to_child.push(WorkerIn.WsOpen { ws_id, protocol: chosen.clone() })
+                    Option.Some(IsoWsSocket { ws_id, url, protocol: chosen, conn: move conn, opening: false })
+                },
+                .Message(.Text(t)) => {
+                    to_child.push(WorkerIn.WsMessage { ws_id, is_text: true, data: std.bytes.of_str(t) })
+                    Option.Some(IsoWsSocket { ws_id, url, protocol, conn: move conn, opening })
+                },
+                .Message(.Binary(b)) => {
+                    to_child.push(WorkerIn.WsMessage { ws_id, is_text: false, data: b })
+                    Option.Some(IsoWsSocket { ws_id, url, protocol, conn: move conn, opening })
+                },
+                .Ping(_) | .Pong(_) => {
+                    Option.Some(IsoWsSocket { ws_id, url, protocol, conn: move conn, opening })
+                },
+                .Closed(c) => {
+                    let (code, reason, clean) = iso_ws_close_code(c)
+                    http.WsConn.abort(move conn)
+                    to_child.push(WorkerIn.WsClose { ws_id, code, reason, was_clean: clean })
+                    Option.None
+                },
+            }
+        },
+    }
+    let alive = next is .Some(_)
+    iso_ws_put(mut hub, i, move next)
+    alive
+}
+
+fn iso_ws_handle_one(
+    cmd: WsIpcCommand,
+    mut hub: IsoWsHub,
+    page_url: str,
+    jar: CookieJar,
+    allow_private: bool,
+    allowed_origins: Vec<str>,
+    csp: Csp,
+    now: u64,
+    mut to_child: Vec<WorkerIn>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    match cmd {
+        .Connect { ws_id, url, protocols } => {
+            if ws_id == 0u64 || ws_id > ISO_WS_MAX_ID {
+                to_child.push(WorkerIn.WsError { ws_id, message: "WebSocket id".clone() })
+                return
+            }
+            let csp_url = match iso_ws_policy_ok(page_url.clone(), url.clone(), allow_private, allowed_origins.clone(), csp.clone()) {
+                .Some(x) => x,
+                .None => {
+                    to_child.push(WorkerIn.WsError { ws_id, message: "WebSocket blocked by policy".clone() })
+                    to_child.push(WorkerIn.WsClose { ws_id, code: 1006u16, reason: "".clone(), was_clean: false })
+                    return
+                },
+            }
+            let i: u64 = 0u64
+            let dup = false
+            while i < ISO_WS_SLOTS {
+                match iso_ws_take(mut hub, i) {
+                    .Some(s) => {
+                        let IsoWsSocket { ws_id: wid, url: _, protocol: _, conn, opening: _ } = move s
+                        if wid == ws_id {
+                            http.WsConn.abort(move conn)
+                            dup = true
+                        } else {
+                            iso_ws_put(mut hub, i, Option.Some(IsoWsSocket { ws_id: wid, url: "".clone(), protocol: "".clone(), conn: move conn, opening: false }))
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+            if dup { return }
+            let slot: u64 = 0u64
+            let k: u64 = 0u64
+            while k < ISO_WS_SLOTS {
+                if !hub_has(mut hub, k) { slot = k; break }
+                k += 1u64
+            }
+            if slot >= ISO_WS_SLOTS {
+                to_child.push(WorkerIn.WsError { ws_id, message: "WebSocket limit".clone() })
+                return
+            }
+            let proto = iso_ws_first_protocol(protocols.clone())
+            let headers = iso_ws_headers(page_url.clone(), csp_url.clone(), jar.clone(), now)
+            match move iso_ws_dial(url.clone(), proto, headers, allow_private) {
+                .Ok(c) => {
+                    // `WsConn.from_socket` consumes `WsEvent.Opened` during the
+                    // handshake; the chosen subprotocol is available directly.
+                    let chosen = match http.WsConn.protocol_cloned(c) {
+                        .Some(p) => p.clone(),
+                        .None => "".clone(),
+                    }
+                    to_child.push(WorkerIn.WsOpen { ws_id, protocol: chosen.clone() })
+                    iso_ws_put(mut hub, slot, Option.Some(IsoWsSocket { ws_id, url: url.clone(), protocol: chosen, conn: move c, opening: false }))
+                },
+                .Err(e) => {
+                    to_child.push(WorkerIn.WsError { ws_id, message: e.clone() })
+                    to_child.push(WorkerIn.WsClose { ws_id, code: 1006u16, reason: e, was_clean: false })
+                },
+            }
+        },
+        .Send { ws_id, is_text, data } => {
+            if data.len() > ISO_WS_MAX_MESSAGE {
+                to_child.push(WorkerIn.WsError { ws_id, message: "WebSocket message too big".clone() })
+                return
+            }
+            let deadline = std.sys.Clock.now() + ISO_WS_TICK_MS * 1_000_000u64
+            let i: u64 = 0u64
+            while i < ISO_WS_SLOTS {
+                match iso_ws_take(mut hub, i) {
+                    .Some(s) => {
+                        let IsoWsSocket { ws_id: wid, url, protocol, conn, opening } = move s
+                        let conn = move conn
+                        if wid != ws_id {
+                            iso_ws_put(mut hub, i, Option.Some(IsoWsSocket { ws_id: wid, url, protocol, conn: move conn, opening }))
+                        } else {
+                            let res = if is_text {
+                                let text = match frame_try_from_utf8(data.clone()) {
+                                    .Some(t) => t,
+                                    .None => { to_child.push(WorkerIn.WsError { ws_id, message: "invalid utf-8".clone() }); "".clone() }
+                                }
+                                try { Result<(), str>.Ok(http.WsConn.send_text(mut conn, text, deadline)?) }
+                                catch { e => Result<(), str>.Err("${e}") }
+                            } else {
+                                try { Result<(), str>.Ok(http.WsConn.send_binary(mut conn, data.view_of(), deadline)?) }
+                                catch { e => Result<(), str>.Err("${e}") }
+                            }
+                            if res.is_err() {
+                                http.WsConn.abort(move conn)
+                                to_child.push(WorkerIn.WsError { ws_id, message: "WebSocket send failed".clone() })
+                                to_child.push(WorkerIn.WsClose { ws_id, code: 1006u16, reason: "".clone(), was_clean: false })
+                            } else {
+                                iso_ws_put(mut hub, i, Option.Some(IsoWsSocket { ws_id: wid, url, protocol, conn: move conn, opening }))
+                            }
+                            return
+                        }
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+        },
+        .Close { ws_id, code, reason } => {
+            let close = try {
+                Result<http.WsClose, str>.Ok(http.WsClose.try_new(code, reason.clone())?)
+            } catch {
+                _ => Result<http.WsClose, str>.Ok(http.WsClose.normal())
+            }
+            let close = match move close { .Ok(c) => c, .Err(_) => http.WsClose.normal() }
+            let i: u64 = 0u64
+            while i < ISO_WS_SLOTS {
+                match iso_ws_take(mut hub, i) {
+                    .Some(s) => {
+                        let IsoWsSocket { ws_id: wid, url, protocol, conn, opening: _ } = move s
+                        if wid == ws_id {
+                            http.WsConn.close(move conn, close.clone(), 40u64)
+                            to_child.push(WorkerIn.WsClose { ws_id, code, reason: reason.clone(), was_clean: true })
+                            return
+                        }
+                        iso_ws_put(mut hub, i, Option.Some(IsoWsSocket { ws_id: wid, url, protocol, conn: move conn, opening: false }))
+                    },
+                    .None => {},
+                }
+                i += 1u64
+            }
+        },
+    }
+}
+
+fn hub_has(mut hub: IsoWsHub, i: u64) -> bool {
+    if i == 0u64 { return hub.s0 is .Some(_) }
+    if i == 1u64 { return hub.s1 is .Some(_) }
+    if i == 2u64 { return hub.s2 is .Some(_) }
+    if i == 3u64 { return hub.s3 is .Some(_) }
+    if i == 4u64 { return hub.s4 is .Some(_) }
+    if i == 5u64 { return hub.s5 is .Some(_) }
+    if i == 6u64 { return hub.s6 is .Some(_) }
+    if i == 7u64 { return hub.s7 is .Some(_) }
+    false
+}
+
+/// One bounded parent-loop tick: drains child WebSocket commands, steps every
+/// live socket and sends the resulting IPC frames to the sandboxed child.
+pub fn iso_ws_tick(
+    mut hub: IsoWsHub,
+    mut s: State,
+    allow_private: bool,
+    allowed_origins: Vec<str>,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, WorkerProcess } {
+    let session = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return,
+    }
+    let h = session.handle
+    let cmds = session.ws_events.clone()
+    session.ws_events = []
+    let csp = csp_from_header_and_dom(session.csp_header.clone(), Dom.new())
+    s.iso = Option.Some(session)
+    let to_child: Vec<WorkerIn> = []
+    for cmd in cmds {
+        iso_ws_handle_one(cmd, mut hub, s.page_url.clone(), s.jar.clone(), allow_private, allowed_origins.clone(), csp.clone(), wall_secs(), mut to_child)
+    }
+    let deadline = std.sys.Clock.now() + ISO_WS_TICK_MS * 1_000_000u64
+    let i: u64 = 0u64
+    while i < ISO_WS_SLOTS {
+        if hub_has(mut hub, i) {
+            let _ = iso_ws_step_slot(mut hub, i, deadline, mut to_child)
+        }
+        i += 1u64
+    }
+    for msg in to_child {
+        let _ = worker_client_send(h, 0x80000000u64 + s.revision, msg.clone())
+    }
+}
