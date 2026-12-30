@@ -1,5 +1,5 @@
 /* C prototypes for the Cruor Linux sandbox FFI backend
- * (linux/sandbox_linux.c, #33, WP P0.1 + WP P0.5 + WP P0.7d).
+ * (linux/sandbox_linux.c, linux/sandbox_seccomp.c, #33, WP P0.1 + WP P0.5 + WP P0.7d).
  *
  * `blood_cruor_landlock_version` returns the kernel Landlock ABI version, or 0
  * when Landlock is unavailable.
@@ -65,6 +65,11 @@ int64_t blood_cruor_landlock_apply(
     uint64_t len,
     uint64_t allow_network
 );
+
+/* Installs the SIGSYS logger and the deny-by-default seccomp-BPF allowlist in
+ * sandbox_seccomp.c. Denied syscalls trap with SIGSYS and log only their number
+ * to stderr. Returns CRUOR_HARDEN_OK or a negative CRUOR_HARDEN_ERR_* code. */
+int64_t blood_cruor_install_sandbox_seccomp(uint64_t allow_network);
 
 /* Installs dumpable=0, pdeathsig=SIGKILL, RLIMIT_CORE=0, RLIMIT_NOFILE,
  * RLIMIT_AS, no_new_privs and a seccomp-BPF allowlist. `as_limit_bytes == 0`
