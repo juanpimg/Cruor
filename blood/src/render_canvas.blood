@@ -1,0 +1,209 @@
+namespace cruor
+
+// Native bridge for the JS Canvas 2D RGBA buffer: reads the exported canvases
+// from the live `ScriptHost`, maps them to `<canvas>` layout boxes and paints
+// them (including text with real vector fonts) onto the page canvas.
+
+pub struct CanvasTextOp {
+    pub text: str,
+    pub x: i64,
+    pub y: i64,
+    pub size: u64,
+    pub color: str,
+    pub bold: bool,
+    pub align: str = "start",
+}
+
+pub struct CanvasBitmap {
+    pub id: u64,
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub pixels: Vec<u8>,
+    pub texts: Vec<CanvasTextOp> = [],
+}
+
+fn rc_json_str(v: JsonVal, key: str) -> str {
+    match json_get(v, key) {
+        .Some(JsonVal.Str(s)) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn rc_json_u64(v: JsonVal, key: str) -> u64 {
+    match json_get(v, key) {
+        .Some(JsonVal.Num(n)) => if n.is_finite() && n >= 0.0 { n.to_u64() } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+fn rc_parse_color(s: str) -> Color {
+    let v = s.trim().clone()
+    let low = std.text.ascii_lower_str(v.clone())
+    if low == "red" { return Color.rgba(255u8, 0u8, 0u8, 255u8) }
+    if low == "green" { return Color.rgba(0u8, 128u8, 0u8, 255u8) }
+    if low == "blue" { return Color.rgba(0u8, 0u8, 255u8, 255u8) }
+    if low == "white" { return Color.rgba(255u8, 255u8, 255u8, 255u8) }
+    if low == "transparent" { return Color.rgba(0u8, 0u8, 0u8, 0u8) }
+    if low.starts_with("#") && low.len() >= 7u64 {
+        let r = std.num.parse_u64(low[1..3].clone()) ?? 0u64
+        let g = std.num.parse_u64(low[3..5].clone()) ?? 0u64
+        let b = std.num.parse_u64(low[5..7].clone()) ?? 0u64
+        return Color.rgba(r.to_u8(), g.to_u8(), b.to_u8(), 255u8)
+    }
+    if low.starts_with("rgb") {
+        let open = low.find("(") ?? low.len()
+        let close = low.find_from(")", open) ?? low.len()
+        let parts = low[open + 1u64..close].clone().split(",")
+        if parts.len() >= 3u64 {
+            let r = std.num.parse_f64(parts[0u64].trim().clone()) ?? 0.0
+            let g = std.num.parse_f64(parts[1u64].trim().clone()) ?? 0.0
+            let b = std.num.parse_f64(parts[2u64].trim().clone()) ?? 0.0
+            let a = if parts.len() >= 4u64 { std.num.parse_f64(parts[3u64].trim().clone()) ?? 1.0 } else { 1.0 }
+            return Color.rgba(r.to_u8(), g.to_u8(), b.to_u8(), (a * 255.0).to_u8())
+        }
+    }
+    Color.rgba(0u8, 0u8, 0u8, 255u8)
+}
+
+fn rc_text_ops(items: Vec<JsonVal>) -> Vec<CanvasTextOp> {
+    let out: Vec<CanvasTextOp> = []
+    for item in items {
+        let num = match json_get(item.clone(), "x") { .Some(JsonVal.Num(n)) => n, _ => continue }
+        let numy = match json_get(item.clone(), "y") { .Some(JsonVal.Num(n)) => n, _ => continue }
+        let bold = match json_get(item.clone(), "bold") { .Some(JsonVal.Bool(b)) => b, _ => false }
+        out.push(CanvasTextOp {
+            text: rc_json_str(item.clone(), "text"),
+            x: num.to_i64(),
+            y: numy.to_i64(),
+            size: rc_json_u64(item.clone(), "size"),
+            color: rc_json_str(item.clone(), "color"),
+            bold,
+            align: rc_json_str(item.clone(), "align"),
+        })
+    }
+    out
+}
+
+fn rc_canvas_node(d: Dom, id: u64) -> u64 {
+    let want = "${id}"
+    let i: u64 = 0u64
+    while i < d.len() {
+        if d.kind(i) == .Element {
+            match d.attr(i, "data-cruor-canvas") {
+                .Some(v) => if v.trim() == want { return i },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+    NO_PARENT
+}
+
+fn rc_box_of(tree: Layout, node: u64) -> (u64, u64, u64, u64) {
+    let i: u64 = 0u64
+    while i < Layout.box_count(tree) {
+        if Layout.node_at(tree, i) == node {
+            return (Layout.x(tree, i), Layout.y(tree, i), Layout.width(tree, i), Layout.height_at(tree, i))
+        }
+        i += 1u64
+    }
+    (0u64, 0u64, 0u64, 0u64)
+}
+
+/// Extracts live canvas bitmaps and their text ops from the page's ScriptHost.
+pub fn canvas_bitmaps_from_host(sh: Option<ScriptHost>, d: Dom, tree: Layout) -> Vec<CanvasBitmap> {
+    let host = match sh.clone() {
+        .Some(h) => h,
+        .None => return [],
+    }
+    let raw = host.ix.eval_str_expr("__cruor_export_canvases_json()")
+    let items = match json_parse(raw) {
+        .Some(JsonVal.Arr(a)) => a,
+        _ => return [],
+    }
+    let out: Vec<CanvasBitmap> = []
+    for item in items {
+        let id = rc_json_u64(item.clone(), "id")
+        let w = rc_json_u64(item.clone(), "w")
+        let h = rc_json_u64(item.clone(), "h")
+        if id == 0u64 || id > 10_000u64 || w == 0u64 || h == 0u64 || w > 2048u64 || h > 2048u64 { continue }
+        let b64 = rc_json_str(item.clone(), "b64")
+        let pixels: Vec<u8> = try {
+            std.enc.base64_decode_vec(std.bytes.of_str(b64), std.enc.Base64.Standard)?
+        } catch {
+            _ => []
+        }
+        if pixels.len() != w * h * 4u64 { continue }
+        let node = rc_canvas_node(d.clone(), id)
+        if node == NO_PARENT { continue }
+        let (bx, by, bw, bh) = rc_box_of(tree, node)
+        if bw == 0u64 || bh == 0u64 { continue }
+        let texts: Vec<CanvasTextOp> = match json_get(item.clone(), "texts") {
+            .Some(JsonVal.Arr(arr)) => rc_text_ops(arr),
+            _ => [],
+        }
+        out.push(CanvasBitmap { id, x: bx, y: by, w: bw, h: bh, pixels, texts })
+    }
+    out
+}
+
+/// Paints every canvas bitmap over the page canvas. Returns the number of
+/// canvases composited.
+pub fn paint_canvas_bitmaps(mut c: Canvas, bitmaps: Vec<CanvasBitmap>, fonts: FontDb) -> u64 {
+    let count: u64 = 0u64
+    for bm in bitmaps {
+        let ctx = Canvas2D.new(bm.w, bm.h)
+        Canvas2D.blit_rgba(mut ctx, 0u64, 0u64, bm.w, bm.h, bm.pixels.view_of())
+        let cache = GlyphCache.new(FONT_GLYPH_CACHE_BYTES)
+        for op in bm.texts {
+            if op.text.len() == 0u64 || op.size == 0u64 { continue }
+            ctx.font_size = op.size
+            ctx.bold = op.bold
+            let color = rc_parse_color(op.color.clone())
+            let ox = if op.align == "center" { 0 - (op.text.len().to_i64() * op.size.to_i64()) / 2 }
+                else if op.align == "right" || op.align == "end" { 0 - op.text.len().to_i64() * op.size.to_i64() }
+                else { 0i64 }
+            let _ = Canvas2D.fill_text(mut ctx, op.x + ox, op.y, op.text.clone(), color, fonts, mut cache)
+        }
+        canvas_blit_rgba(mut c, bm.x, bm.y, bm.w, bm.h, ctx.canvas.view())
+        count += 1u64
+    }
+    count
+}
+
+/// Composites live Canvas 2D contexts onto the page canvas (WHATWG HTML §4.12.5).
+pub fn paint_live_canvases(mut c: Canvas, d: Dom, tree: Layout, fonts: FontDb, sh: Option<ScriptHost>) -> u64 {
+    paint_canvas_bitmaps(mut c, canvas_bitmaps_from_host(sh, d, tree), fonts)
+}
+
+///
+pub fn render_document_pure(html: str, width: u64, base: str) -> Rendered {
+    let d = parse(html)
+    let (d, scripts_run, script_error) = run_document_scripts(move d, html.clone())
+    let rules = parse_stylesheet(collect_inline_styles(d))
+    let styles = compute_all_vp(d, rules, Viewport.new(width, 600))
+    let tree = layout_vp(d, styles, Viewport.new(width, 600))
+    let height = Layout.height(tree)
+    let canvas = Canvas.new(width, height)
+    let height = Canvas.height(canvas)
+    canvas.clear(Color.hex(0xFFFFFF))
+    paint(tree, mut canvas)
+    paint_inline_svgs(d, tree, mut canvas)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(canvas.view())
+    Rendered {
+        width,
+        height,
+        pixels: std.bytes.Bytes.into_vec(move buf),
+        links: page_links(d, tree),
+        base: base.clone(),
+        title: document_title(d),
+        has_scripts: document_has_scripts(d),
+        scripts_run,
+        script_error: script_error.clone(),
+        controls: page_controls(d, tree),
+        hit_boxes: page_hit_boxes(d, tree),
+    }
+}
