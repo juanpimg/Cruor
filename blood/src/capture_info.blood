@@ -1,0 +1,130 @@
+namespace cruor
+
+// The `capture-info` step of the isolated renderer: the child describes its
+// live document; the parent treats the reply as hostile and bounds every field.
+//
+// shortcut: text capped at 300 kB, 32 errors and 200 references so the reply
+// fits one 512 KiB protocol string, subir with a chunked reply.
+
+const CAPTURE_INFO_TEXT: u64 = 300_000
+const CAPTURE_INFO_ERRORS: u64 = 32
+const CAPTURE_INFO_ERROR_BYTES: u64 = 300
+const CAPTURE_INFO_REFS: u64 = 200
+const CAPTURE_INFO_URL: u64 = 512
+
+pub struct CaptureInfo {
+    pub text: str = "",
+    pub errors: Vec<str> = [],
+    pub refs: Vec<(str, str)> = [],
+}
+
+fn capture_clip(s: str, max: u64) -> str {
+    if s.len() <= max { s.clone() } else { s[0..s.floor_char_boundary(max)].clone() }
+}
+
+fn capture_resource_ref(d: Dom, i: u64) -> Option<(str, str)> {
+    if d.kind(i) != .Element { return .None }
+    let tag = d.tag(i)
+    if tag == "script" { return .Some(("script".clone(), (d.attr(i, "src") ?? "").trim().clone())) }
+    if tag == "img" { return .Some(("img".clone(), (d.attr(i, "src") ?? "").trim().clone())) }
+    if tag == "link" && w3_rel_is_stylesheet(d.attr(i, "rel") ?? "") {
+        return .Some(("style".clone(), (d.attr(i, "href") ?? "").trim().clone()))
+    }
+    .None
+}
+
+/// Distinct http(s) stylesheet, script and image references of `d`.
+pub fn capture_refs(d: Dom, doc_url: str) -> Vec<(str, str)> {
+    let base = resolve_doc_base(doc_url, first_base_href(d))
+    let out: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    for i in 0..d.len() {
+        if out.len() >= CAPTURE_INFO_REFS { break }
+        let (kind, reference) = match capture_resource_ref(d, i) {
+            .Some(x) => x,
+            .None => continue,
+        }
+        if reference.len() == 0 || reference.starts_with("data:") { continue }
+        let url = match resolve_nav_strict(base.clone(), reference) { .Some(u) => u, .None => continue }
+        if !is_navigable_url(url.clone()) || url.len() > CAPTURE_INFO_URL || seen.contains(url.clone()) { continue }
+        seen.push(url.clone())
+        out.push((kind, url))
+    }
+    out
+}
+
+pub fn capture_info_encode(info: CaptureInfo) -> str {
+    let errors: Vec<str> = []
+    for i in 0..info.errors.len() {
+        if i >= CAPTURE_INFO_ERRORS { break }
+        errors.push(iso_json_quote(capture_clip(info.errors[i].clone(), CAPTURE_INFO_ERROR_BYTES)))
+    }
+    let refs: Vec<str> = []
+    for i in 0..info.refs.len() {
+        refs.push("[${iso_json_quote(info.refs[i].0.clone())},${iso_json_quote(info.refs[i].1.clone())}]".clone())
+    }
+    let out: str = "{\"text\":".clone()
+    out.push(iso_json_quote(capture_clip(info.text.clone(), CAPTURE_INFO_TEXT)))
+    out.push(",\"errors\":[${std.text.join(errors, ",")}],\"refs\":[${std.text.join(refs, ",")}]}")
+    out
+}
+
+fn capture_info_string(v: JsonVal, max: u64) -> Option<str> {
+    match v {
+        .Str(s) => if s.len() <= max { .Some(s.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Fails closed on any wrong type, length or count.
+pub fn capture_info_decode(raw: str) -> Option<CaptureInfo> {
+    let root = match json_parse(raw) { .Some(v) => v, .None => return .None }
+    let text = match capture_info_string(json_get(root.clone(), "text") ?? JsonVal.Null, CAPTURE_INFO_TEXT) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let errors: Vec<str> = []
+    match json_get(root.clone(), "errors") ?? JsonVal.Null {
+        .Arr(items) => {
+            if items.len() > CAPTURE_INFO_ERRORS { return .None }
+            for it in items {
+                match capture_info_string(it.clone(), CAPTURE_INFO_ERROR_BYTES) { .Some(e) => errors.push(e), .None => return .None }
+            }
+        }
+        _ => return .None,
+    }
+    let refs: Vec<(str, str)> = []
+    match json_get(root, "refs") ?? JsonVal.Null {
+        .Arr(items) => {
+            if items.len() > CAPTURE_INFO_REFS { return .None }
+            for it in items {
+                let pair = match it.clone() { .Arr(v) => v, _ => return .None }
+                if pair.len() != 2 { return .None }
+                let kind = match capture_info_string(pair[0].clone(), 8) { .Some(k) => k, .None => return .None }
+                let url = match capture_info_string(pair[1].clone(), CAPTURE_INFO_URL) { .Some(u) => u, .None => return .None }
+                refs.push((kind, url))
+            }
+        }
+        _ => return .None,
+    }
+    .Some(CaptureInfo { text, errors, refs })
+}
+
+/// Child side: describes the document the renderer currently holds.
+pub fn capture_info_reply(st: RendererWorkerState) -> str needs { std.sys.Fs } {
+    let doc = match st.iso.clone() {
+        .Some(x) => x,
+        .None => return capture_info_encode(CaptureInfo {}),
+    }
+    let errors: Vec<str> = []
+    let csp: str = "".clone()
+    match doc.sh.clone() {
+        .Some(sh) => {
+            errors = sh.errors.clone()
+            csp = sh.csp.clone()
+        }
+        .None => {},
+    }
+    let text = capture_visible_text(doc.dom.clone(), doc.width, doc.base.clone(), csp, doc.url.clone())
+    capture_info_encode(CaptureInfo { text, errors, refs: capture_refs(doc.dom.clone(), doc.url.clone()) })
+}

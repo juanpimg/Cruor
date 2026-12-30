@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """Fail when two *regular* fixture files share a SHA-256 (#1432).
 
-Render fixtures that mirror an `image`/`fonts` fixture are stored as symlinks to the
-canonical copy: every path keeps working, but the bytes exist only once. Symlinks are
-skipped here so the check enforces one canonical copy per byte sequence without
-flagging the aliases.
+One canonical copy per byte sequence; symlinks are skipped.
 """
 
 from __future__ import annotations
@@ -15,11 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SCAN_DIRS = (
-    ROOT / "crates" / "image" / "tests" / "fixtures",
-    ROOT / "crates" / "fonts" / "tests" / "fixtures",
-    ROOT / "tests" / "fixtures",
-)
+SCAN_DIRS = (ROOT / "tests" / "fixtures",)
 
 
 def main() -> int:

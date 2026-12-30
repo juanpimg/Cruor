@@ -120,29 +120,34 @@ fn db_advance_units(db: FontDb, face_idx: u64, gid: u64) -> u64 {
     advs[idx].to_u64()
 }
 
-fn db_adv1024(db: FontDb, face_idx: u64, gid: u64, size: u64) -> i64 {
+fn db_adv1024(db: FontDb, face_idx: u64, gid: u64, size_fp: u64) -> i64 {
     if face_idx >= db.faces.len() { return 0 }
     let upem = db.faces[face_idx].font.units_per_em
     if upem == 0 { return 0 }
     let adv = db_advance_units(db, face_idx, gid)
-    ((adv * size * 1024) / upem).to_i64()
+    ((adv * size_fp * 1024) / (upem * 100)).to_i64()
 }
 
-fn db_kern_pair(db: FontDb, face_idx: u64, left_gid: u64, right_gid: u64, size: u64) -> i64 {
+fn db_kern_pair(db: FontDb, face_idx: u64, left_gid: u64, right_gid: u64, size_fp: u64) -> i64 {
     if face_idx >= db.faces.len() { return 0 }
     let f = db.faces[face_idx]
     let k = kern_lookup(f.kern, left_gid, right_gid)
     if k == 0 { return 0 }
     let upem = f.font.units_per_em
     if upem == 0 { return 0 }
-    (k * size.to_i64() * 1024) / upem.to_i64()
+    (k * size_fp.to_i64() * 1024) / (upem.to_i64() * 100)
 }
 
 /// Total advance in 1/1024 px (the shared layout/paint metric).
 pub fn font_db_text_exact(db: FontDb, text: str, size_px: u64, family: u64, custom: u64, bold: bool, italic: bool) -> i64 {
-    if !db.is_loaded() || size_px == 0 { return 0 }
+    font_db_text_exact_fp(db, text, std.u64.saturating_mul(size_px, 100), family, custom, bold, italic)
+}
+
+/// Same, with the size in 1/100 px.
+pub fn font_db_text_exact_fp(db: FontDb, text: str, size_fp: u64, family: u64, custom: u64, bold: bool, italic: bool) -> i64 {
+    if !db.is_loaded() || size_fp == 0 { return 0 }
     let face_idx = match font_db_select(db, family, custom, bold, italic) { .Some(i) => i, .None => return 0 }
-    let sz = if size_px < 1 { 1 } else { size_px }
+    let sz = size_fp
     let total: i64 = 0
     let prev_face: u64 = 0xFFFFFFFFFFFFFFFF
     let prev_gid: u64 = 0
@@ -167,7 +172,11 @@ pub fn font_db_text_exact(db: FontDb, text: str, size_px: u64, family: u64, cust
 
 /// Advance width in whole px, rounded once per run like Chrome's fractional pen.
 pub fn font_db_text_width(db: FontDb, text: str, size_px: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
-    let exact = font_db_text_exact(db, text, size_px, family, custom, bold, italic)
+    font_db_text_width_fp(db, text, std.u64.saturating_mul(size_px, 100), family, custom, bold, italic)
+}
+
+pub fn font_db_text_width_fp(db: FontDb, text: str, size_fp: u64, family: u64, custom: u64, bold: bool, italic: bool) -> u64 {
+    let exact = font_db_text_exact_fp(db, text, size_fp, family, custom, bold, italic)
     if exact <= 0 { 0 } else { ((exact + 512) / 1024).to_u64() }
 }
 
@@ -274,10 +283,29 @@ pub fn font_db_draw_text(
     bold: bool,
     italic: bool,
 ) -> u64 {
-    if !db.is_loaded() || text.len() == 0 || size_px == 0 { return 0 }
+    font_db_draw_text_fp(db, mut cache, mut c, x * 1024, baseline, text, std.u64.saturating_mul(size_px, 100),
+        color, family, custom, bold, italic)
+}
+
+/// Same, with the size in 1/100 px and the pen start in 1/1024 px.
+pub fn font_db_draw_text_fp(
+    db: FontDb,
+    mut cache: GlyphCache,
+    mut c: Canvas,
+    x_fp: i64,
+    baseline: i64,
+    text: str,
+    size_fp: u64,
+    color: Color,
+    family: u64,
+    custom: u64,
+    bold: bool,
+    italic: bool,
+) -> u64 {
+    if !db.is_loaded() || text.len() == 0 || size_fp == 0 { return 0 }
     let face_idx = match font_db_select(db, family, custom, bold, italic) { .Some(i) => i, .None => return 0 }
-    let sz = if size_px < 1 { 1 } else { size_px }
-    let start = x * 1024
+    let sz = size_fp
+    let start = x_fp
     let pen: i64 = start
     let prev_face: u64 = 0xFFFFFFFFFFFFFFFF
     let prev_gid: u64 = 0
@@ -288,12 +316,13 @@ pub fn font_db_draw_text(
                 if fi == prev_face {
                     pen = pen.saturating_add(db_kern_pair(db, fi, prev_gid, gid, sz))
                 }
-                let pen_px = fd_floor_div(pen, 1024).to_i32()
-                let frac = pen - fd_floor_div(pen, 1024) * 1024
+                let snapped = pen + 128
+                let pen_px = fd_floor_div(snapped, 1024).to_i32()
+                let frac = snapped - fd_floor_div(snapped, 1024) * 1024
                 let qpx: u8 = (frac / 256).to_u8()
                 let f = db.faces[fi].font
                 match vector_face_mask_parts(mut cache, f.bytes, f.tables, f.loca, f.units_per_em,
-                    f.num_glyphs, f.face_id, gid, sz.to_u32(), qpx, 0u8) {
+                    f.num_glyphs, f.face_id, gid, std.num.min(sz, 409600).to_u32(), qpx, 0u8) {
                     .Some(mask) => {
                         let gx = pen_px + mask.left
                         let gy = baseline.to_i32() + mask.top

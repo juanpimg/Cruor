@@ -1,0 +1,140 @@
+namespace cruor
+
+// `cruor --capture <http(s)-url> <out.png> <report.json> [wait-ms]`
+//
+// Loads one URL exactly as the `--ui` shell does (`load_target_cached_isolated`):
+// this process fetches under the egress and CSP policy, and scripts, layout and
+// paint run in the Landlock+seccomp renderer child with no network. Empty
+// cookie jar, no user profile. Writes the 1024x768 viewport PNG and a JSON
+// report. Exit status: 0 loaded, 1 load failed (report written), 2 usage.
+//
+// shortcut: layout viewport height is 600 (vh units), subir when finish_render
+// takes a viewport.
+
+/// Default virtual time granted to page timers after load.
+pub const CAPTURE_WAIT_MS: u64 = 5000
+const CAPTURE_STEP_MS: u64 = 500
+const CAPTURE_SETTLE_WALL_NS: u64 = 5_000_000_000
+const CAPTURE_INFO_TIMEOUT_MS: i64 = 10_000i64
+
+pub fn capture_cli(args: Vec<str>, allow_private: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client, WorkerProcess }
+    fails { std.sys.IoError } {
+    if args.len() < 4 || !is_navigable_url(args[1].clone()) {
+        std.sys.Stdio.eprintln("usage: cruor --capture <http(s)-url> <out.png> <report.json> [wait-ms]")
+        return 2u8
+    }
+    let wait_ms: u64 = if args.len() > 4 { std.num.parse_u64(args[4].clone()) ?? CAPTURE_WAIT_MS } else { CAPTURE_WAIT_MS }
+    let log = std.sync.Mutex.new<Vec<NetRecord>>([])
+    let outcome: Result<u8, std.sys.IoError> = try capture_recorded(log, args, wait_ms, allow_private)
+    let _rows = std.sync.Mutex.into_inner(move log)
+    outcome?
+}
+
+/// Runs the load with every request recorded into `log` (a view parameter, so
+/// the `CaptureNet` layer may borrow it).
+fn capture_recorded(log: std.sync.Mutex<Vec<NetRecord>>, args: Vec<str>, wait_ms: u64, allow_private: bool) -> u8
+    needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess }
+    fails { std.sys.IoError } {
+    let code: u8 = 2u8
+    provide { CaptureNet(log) } {
+        let (report, refs, rgba) = capture_load(args[1].clone(), wait_ms, allow_private)
+        report.requests = std.sync.Mutex.with<Vec<NetRecord>, Vec<NetRecord>>(log, |mut rows: Vec<NetRecord>| -> Vec<NetRecord> { rows.clone() })
+        report.status = capture_document_status(report.requests.clone(), report.final_url.clone())
+        report.skipped = capture_skipped(refs, report.final_url.clone(), csp_empty(), report.requests.clone())
+        code = capture_write(move report, rgba, args[2].clone(), args[3].clone())?
+    }
+    code
+}
+
+fn capture_write(move report: CaptureReport, rgba: Vec<u8>, out_png: str, out_json: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if rgba.len() > 0 {
+        let start = std.sys.Clock.now()
+        std.sys.Fs.write(out_png, encode_png(CAPTURE_WIDTH, CAPTURE_HEIGHT, rgba.view_of()))?
+        report.phases.push(CapturePhase { name: "png".clone(), ms: capture_elapsed_ms(start) })
+    }
+    report.peak_rss_kb = capture_proc_rss_kb("/proc/self/status")
+    std.sys.Fs.write(out_json, std.bytes.of_str(capture_report_json(report.clone())))?
+    if report.error.len() == 0 { 0u8 } else { 1u8 }
+}
+
+fn capture_proc_rss_kb(path: str) -> u64 needs { std.sys.Fs } {
+    let status: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    match status { .Some(s) => capture_peak_rss_kb(s), .None => 0 }
+}
+
+/// Asks the renderer child for the text, script errors and resource references
+/// of its live document.
+fn capture_ask_child(mut session: IsolationSession) -> Option<CaptureInfo> needs { WorkerProcess } {
+    let id = session.next_id
+    session.next_id += 1u64
+    if !worker_client_send(session.handle, id, WorkerIn.Step { cmd: "capture-info".clone(), target: "".clone(), value: "".clone() }) {
+        return .None
+    }
+    match worker_client_recv_with(session.handle, CAPTURE_INFO_TIMEOUT_MS, mut session.client) {
+        .Some((got, WorkerOut.Result { value })) => if got == id { capture_info_decode(value) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Returns the report (without requests), the referenced resources and the
+/// viewport RGBA ([] on failure).
+pub fn capture_load(url: str, wait_ms: u64, allow_private: bool) -> (CaptureReport, Vec<(str, str)>, Vec<u8>)
+    needs { std.sys.Fs, http.Client, std.sys.Clock, WorkerProcess } {
+    let report = CaptureReport { url: url.clone() }
+    let refs: Vec<(str, str)> = []
+    let none: Vec<u8> = []
+    let mark = std.sys.Clock.now()
+    let initial = State.empty()
+    initial.view_w = CAPTURE_WIDTH
+    let (_state, loaded) = load_target_cached_isolated(mut initial, url.clone(), allow_private, [], "Downloads".clone())
+    report.phases.push(CapturePhase { name: "load".clone(), ms: capture_elapsed_ms(mark) })
+    report.final_url = loaded.url.clone()
+    let session = match loaded.iso.clone() {
+        .Some(x) => x,
+        .None => {
+            // Network error page, renderer crash or download.
+            report.error = loaded.status.clone()
+            return (report, refs, none)
+        }
+    }
+    mark = std.sys.Clock.now()
+    let pixels = loaded.pixels.clone()
+    let width = loaded.width
+    let height = loaded.height
+    // Bounded wait: tick the child's virtual clock while it has timers.
+    let began = std.sys.Clock.now()
+    let now_ms = wall_secs() * 1000
+    let timers = loaded.has_timers
+    let waited: u64 = 0
+    let jar = CookieJar.new()
+    while timers && waited < wait_ms && std.u64.saturating_sub(std.sys.Clock.now(), began) < CAPTURE_SETTLE_WALL_NS {
+        waited += CAPTURE_STEP_MS
+        let (next, err) = iso_send_event(mut session, "tick".clone(), 0i64, 0i64, "".clone(), now_ms + waited, jar.clone())
+        if err.len() > 0 {
+            report.error = "timers: ${err}".clone()
+            return (report, refs, none)
+        }
+        jar = next.jar.clone()
+        timers = next.has_timers
+        width = next.width
+        height = next.height
+        pixels = next.pixels
+    }
+    report.phases.push(CapturePhase { name: "settle".clone(), ms: capture_elapsed_ms(mark) })
+    mark = std.sys.Clock.now()
+    report.page_height = height
+    match capture_ask_child(mut session) {
+        .Some(info) => {
+            report.text = info.text.clone()
+            report.js_errors = info.errors.clone()
+            refs = info.refs.clone()
+        }
+        .None => { report.error = "renderer did not return the document".clone() }
+    }
+    report.phases.push(CapturePhase { name: "text".clone(), ms: capture_elapsed_ms(mark) })
+    report.renderer_rss_kb = capture_proc_rss_kb("/proc/${session.handle.pid}/status")
+    iso_session_close(move session)
+    (report, refs, capture_viewport_rgba(pixels.view_of(), width, height))
+}

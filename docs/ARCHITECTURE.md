@@ -1,7 +1,7 @@
 # Arquitectura de Cruor
 
-> **Estado**: motor **100 % Blood**. El árbol Rust histórico vive archivado en
-> `crates/_retired/` y no se compila ni se distribuye; el registro histórico está en
+> **Estado**: motor **100 % Blood**. El árbol Rust histórico ya no está en el
+> repositorio (queda en el historial de git); el registro histórico está en
 > [`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md). Este documento describe
 > el diseño vigente y el objetivo de empaquetado. Paridad medida:
 > [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md). Soporte honesto:
@@ -10,8 +10,7 @@
 ## 1. Diseño vigente (Blood)
 
 El código vive en un paquete Blood (`blood/package.blood`, entry `cruor.main`) con
-módulos por capa en `blood/src`, y los ports completos por crate histórico en
-`blood/lanes/*-port`. Las reglas de importación están en [`../AGENTS.md`](../AGENTS.md) §3
+módulos por capa en `blood/src`. Las reglas de importación están en [`../AGENTS.md`](../AGENTS.md) §3
 y en [`architecture-deps.toml`](architecture-deps.toml).
 
 - **Motor**: HTML (tokenizador + tree builder), CSS (syntax, selectores, cascada,
@@ -64,9 +63,8 @@ nuevas o los archivos sin clasificar.
 ## 2. DAG y paquetes actuales
 
 El workspace es un DAG acíclico de paquetes Blood especializados. El código actual
-vive en `blood/src` (un solo paquete) y los ports por capa en `blood/lanes/*-port`.
-La migración a paquetes con frontera de capacidades es el objetivo de la ola W12
-(ver §4).
+vive en `blood/src` (un solo paquete). Su reorganización está diseñada en
+[`STRUCTURE-PLAN.md`](STRUCTURE-PLAN.md).
 
 Paquetes lógicos actuales (resumen):
 
@@ -127,7 +125,7 @@ blood/
   third_party/ui/linux/sandbox_linux.c   (C mínimo, auditable)
 ```
 
-Reglas duras (gate `tools/check_caps_boundary.py`, pendiente):
+Reglas duras del objetivo (sin gate todavía):
 
 - `pkg/engine` y todo `pkg/*` puro declaran `caps: []` y `allow_ffi` ausente/false.
 - Solo `netio` y `app` tienen caps/FFI.

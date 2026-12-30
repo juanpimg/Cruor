@@ -69,7 +69,9 @@ def make_root(
     write_baseline(root, baseline)
     (root / "blood" / "src").mkdir(parents=True)
     for name, body in sources.items():
-        (root / "blood" / "src" / name).write_text(body, encoding="utf-8")
+        target = root / "blood" / "src" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
     return td
 
 
@@ -154,6 +156,12 @@ class DetectionTests(unittest.TestCase):
         with td:
             violations, _ = check_arch.scan(Path(td.name))
         self.assertEqual(violations, [])
+
+    def test_files_in_layer_folders_are_scanned(self) -> None:
+        td = make_root({}, {"html/page.blood": "namespace cruor_html\n"})
+        with td:
+            violations, _ = check_arch.scan(Path(td.name))
+        self.assertIn("blood/src/html/page.blood: unclassified", " ".join(violations))
 
     def test_allowed_edge_and_comments_are_ignored(self) -> None:
         td = make_root(
