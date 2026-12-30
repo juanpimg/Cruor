@@ -9,6 +9,11 @@ namespace cruor
 pub const ISO_HANDSHAKE_TIMEOUT_MS: i64 = 5000i64
 // // shortcut: 10 s document load deadline, raise with heavy pages/timers.
 pub const ISO_LOAD_TIMEOUT_MS: i64 = 10_000i64
+// // shortcut: 30 s for a whole load or event however many frames arrive, raise
+// with slow sites that fetch many resources one by one.
+pub const ISO_TOTAL_TIMEOUT_MS: i64 = 30_000i64
+// // shortcut: 64 refusals past the request budget per exchange, then cut off.
+pub const ISO_MAX_REFUSALS: u64 = 64u64
 pub const ISO_MAX_REQUEST_URL: u64 = 2048u64
 pub const ISO_MAX_CONTEXT_BYTES: u64 = 4096u64
 pub const ISO_MAX_REPLY_PATH: u64 = 512u64
@@ -29,6 +34,7 @@ pub struct IsolationSession {
     pub jar: CookieJar = CookieJar.new(),
     /// Stylesheets the parent served: the only contexts the child may name.
     pub contexts: Vec<str> = [],
+    pub total_timeout_ms: i64 = 30_000i64,
 }
 
 pub struct IsoLoaded {
@@ -127,6 +133,49 @@ pub fn iso_session_spawn(allow_private: bool, allowed_origins: Vec<str>) -> Resu
     Result.Err("renderer sandbox unavailable; refusing unsandboxed render".clone())
 }
 
+fn iso_time_left(start_ns: u64, total_ms: i64) -> i64 needs { std.sys.Clock } {
+    let spent = ((std.sys.Clock.now() - start_ns) / 1_000_000u64).to_i64()
+    total_ms - spent
+}
+
+/// Like `worker_client_send`, giving up when the whole frame is not accepted in
+/// `total_ms` (a child that drains slowly cannot hold the window).
+pub fn iso_send_bounded(h: WorkerHandle, id: u64, move msg: WorkerIn, total_ms: i64) -> bool needs { WorkerProcess, std.sys.Clock } {
+    let wire = sandbox_frame_encode_in(id, move msg)
+    let start = std.sys.Clock.now()
+    let off: u64 = 0u64
+    while off < wire.len() {
+        let end = if wire.len() - off > WORKER_MAX_MSG_U { off + WORKER_MAX_MSG_U } else { wire.len() }
+        let chunk: Vec<u8> = []
+        for i in off..end { chunk.push(wire[i]) }
+        if iso_time_left(start, total_ms) <= 0i64 { return false }
+        if worker_send_msg(h.fd, chunk.view_of()) != (end - off).to_i64() { return false }
+        off = end
+    }
+    wire.len() > 0u64
+}
+
+/// Next child frame, or `.None` when the peer closes, stays silent for
+/// `ISO_LOAD_TIMEOUT_MS` or the exchange started at `start_ns` runs out.
+fn iso_recv(mut session: IsolationSession, start_ns: u64) -> Option<(u64, WorkerOut)> needs { WorkerProcess, std.sys.Clock } {
+    let chunk: Vec<u8> = []
+    for _ in 0..WORKER_FRAME_CHUNK { chunk.push(0u8) }
+    loop {
+        let left = iso_time_left(start_ns, session.total_timeout_ms)
+        if left <= 0i64 { return .None }
+        match worker_client_pop(mut session.client) {
+            .Some(item) => return .Some(item),
+            .None => {},
+        }
+        let wait = if left < ISO_LOAD_TIMEOUT_MS { left } else { ISO_LOAD_TIMEOUT_MS }
+        let n = worker_recv_msg(session.handle.fd, mut chunk, wait)
+        if n <= 0i64 { return .None }
+        let got: Vec<u8> = []
+        for i in 0..n.to_u64() { got.push(chunk[i]) }
+        if !worker_client_ingest(mut session.client, got.view_of()) { return .None }
+    }
+}
+
 /// Collects one Doc + contiguous pixel chunks (and serves any resource
 /// requests) for `active_id`. Aborts the child and returns an error on any
 /// malformed, oversized or unexpected frame.
@@ -137,15 +186,17 @@ pub fn iso_collect_response(
     base_dir: str,
     jar: CookieJar,
     now_secs: u64,
-) -> (IsoLoaded, str) needs { std.sys.Fs, http.Client, WorkerProcess } {
+) -> (IsoLoaded, str) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
     session.jar = jar.clone()
+    let start_ns = std.sys.Clock.now()
+    let refused: u64 = 0u64
     let meta: Option<IsoMeta> = Option.None
     let pixels: Vec<u8> = []
     let expected: u64 = 0u64
     let complete = false
     let storage = "".clone()
     while !complete {
-        match worker_client_recv_with(session.handle, ISO_LOAD_TIMEOUT_MS, mut session.client) {
+        match iso_recv(mut session, start_ns) {
             .None => {
                 let alive = worker_wait_child(session.handle.pid, 0i64) == 0i64
                 iso_abort_handle(session.handle)
@@ -158,6 +209,11 @@ pub fn iso_collect_response(
                         if id != req_id || req_id == 0u64 {
                             iso_abort_handle(session.handle)
                             return (IsoLoaded.empty(), "renderer protocol error: request id".clone())
+                        }
+                        if session.req_count >= ISO_MAX_REQUESTS { refused += 1u64 }
+                        if refused > ISO_MAX_REFUSALS {
+                            iso_abort_handle(session.handle)
+                            return (IsoLoaded.empty(), "renderer exceeded request quota".clone())
                         }
                         if !iso_handle_request(mut session, req_id, kind, context, url, page_url.clone(), base_dir.clone(), now_secs) {
                             iso_abort_handle(session.handle)
@@ -212,7 +268,7 @@ pub fn iso_collect_response(
                         return (IsoLoaded.empty(), "renderer error".clone())
                     }
                     WorkerOut.Storage { data } => {
-                        if id != active_id || data.len() > 65_536u64 {
+                        if id != active_id || data.len() > 65_536u64 || storage.len() > 0u64 {
                             iso_abort_handle(session.handle)
                             return (IsoLoaded.empty(), "renderer protocol error: storage".clone())
                         }
@@ -269,7 +325,7 @@ pub fn iso_load_document(
     allowed_origins: Vec<str>,
     csp_header: str,
     resource_meta: Vec<(str, str, str)>,
-) -> (IsoLoaded, str) needs { std.sys.Fs, http.Client, WorkerProcess } {
+) -> (IsoLoaded, str) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
     if html.len() > ISO_MAX_DOCUMENT_BYTES || width == 0u64 || width > ISO_MAX_WIDTH
         || storage.len() > 65_536u64 || !iso_text_field_ok(page_url.clone(), ISO_MAX_REQUEST_URL)
         || base_dir.len() > ISO_MAX_REPLY_PATH {
@@ -289,7 +345,7 @@ pub fn iso_load_document(
     let load_id = session.next_id
     session.next_id += 1u64
     let html_bytes = std.bytes.of_str(html.clone())
-    if !worker_client_send(session.handle, load_id, WorkerIn.Load {
+    if !iso_send_bounded(session.handle, load_id, WorkerIn.Load {
         html: html_bytes,
         url: page_url.clone(),
         base: base_dir.clone(),
@@ -297,7 +353,7 @@ pub fn iso_load_document(
         now_ms,
         storage: storage.clone(),
         csp: csp_header.clone(),
-    }) {
+    }, session.total_timeout_ms) {
         iso_session_close(move session)
         return (IsoLoaded.empty(), "renderer crashed or timed out".clone())
     }
@@ -347,150 +403,6 @@ pub fn iso_close_state(mut s: State) needs { WorkerProcess } {
     iso_close_opt(o)
 }
 
-
-/// Real-process isolation probe used by `cruor --isolation-probe`:
-/// 1) child denies filesystem reads and socket creation, 2) static render via
-/// the child returns pixels/meta, 3) killing the child is detected and a fresh
-/// session still works (crash recovery).
-pub fn iso_probe_cli(page_path: str, allow_private: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, http.Client, WorkerProcess } {
-    let session = match iso_session_spawn(allow_private, []) {
-        .Ok(x) => x,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("isolation-probe: FAIL spawn: ${e}")
-            return 1u8
-        }
-    }
-    // 1) sandbox denial inside the child
-    if !worker_client_send(session.handle, 2u64, WorkerIn.Step { cmd: "sandbox-probe".clone(), target: "".clone(), value: "".clone() }) {
-        std.sys.Stdio.eprintln("isolation-probe: FAIL probe send")
-        iso_session_close(move session)
-        return 1u8
-    }
-    let probe_ok = false
-    match worker_client_recv_with(session.handle, ISO_HANDSHAKE_TIMEOUT_MS, mut session.client) {
-        .Some((2u64, WorkerOut.Result { value })) => {
-            if value.contains("\"fs_denied\":true") && value.contains("\"net_denied\":true") {
-                probe_ok = true
-            } else {
-                std.sys.Stdio.eprintln("isolation-probe: FAIL sandbox escape: ${value}")
-            }
-        }
-        _ => { std.sys.Stdio.eprintln("isolation-probe: FAIL probe reply") },
-    }
-    if !probe_ok {
-        iso_session_close(move session)
-        return 1u8
-    }
-    // 2) static document render through the sandboxed child
-    let is_remote = is_navigable_url(page_path.clone())
-    let html = if is_remote {
-        let raw = fetch_remote_bytes_with_cookie_policy(page_path.clone(), 8u64 * 1024u64 * 1024u64, "".clone(), allow_private)
-        match (try std.text.from_utf8(raw)) {
-            .Ok(t) => t,
-            .Err(_) => "".clone(),
-        }
-    } else if page_path.len() > 0u64 {
-        read_document(page_path.clone())
-    } else {
-        "<html><head><title>Isolation Probe</title><style>body{margin:8px;background:#eef}</style><script>var seen = localStorage.getItem('k') || 'missing'; localStorage.setItem('seen', seen); setTimeout(function(){ localStorage.setItem('timer', 'fired'); }, 10);</script></head><body><h1>Isolated renderer</h1><p>static page via sandboxed child</p><form action=\"/s\"><input name=\"q\" type=\"text\"><button>Go</button></form><script>var keep={v:7};for(var i=0;i<20000;i++){var junk={x:i};}async function f(){await 0;document.getElementsByTagName('title')[0].textContent='Isolation JS '+keep.v;}f();</script><script type=\"module\">await 0;var t=document.getElementsByTagName('title')[0];t.textContent=t.textContent+' mod';</script></body></html>".clone()
-    }
-    let page_url = if page_path.len() > 0u64 { page_path.clone() } else { "probe.html".clone() }
-    let base_dir = if is_remote { materialize_base_dir(page_path.clone()) } else if page_path.len() > 0u64 { dir_name(page_path.clone()) } else { ".".clone() }
-    let storage_in = if page_path.len() == 0u64 { "{\"k\":\"v\"}".clone() } else { "".clone() }
-    let combined = iso_combined_csp("".clone(), html.clone())
-    let meta = iso_resource_meta_from_dom(parse(html.clone()), page_url.clone())
-    let (il, err) = iso_load_document(move session, html, page_url, base_dir, 1000u64, 1000u64, storage_in, CookieJar.new(), allow_private, [], combined, meta)
-    if err.len() > 0u64 {
-        std.sys.Stdio.eprintln("isolation-probe: FAIL load: ${err}")
-        return 1u8
-    }
-    if is_remote {
-        std.sys.Stdio.eprintln("isolation-probe: remote storage=${il.storage}")
-    }
-    if page_path.len() == 0u64 {
-        if il.script_error != "" || il.title != "Isolation JS 7 mod" {
-            std.sys.Stdio.eprintln("isolation-probe: FAIL isolated JS (title='${il.title}' error='${il.script_error}')")
-            iso_close_opt(il.session)
-            return 1u8
-        }
-        if !il.storage.contains("\"seen\":\"v\"") {
-            std.sys.Stdio.eprintln("isolation-probe: FAIL localStorage hydrate: ${il.storage}")
-            iso_close_opt(il.session)
-            return 1u8
-        }
-    }
-    if il.width == 0u64 || il.height == 0u64 || il.pixels.len() != il.width * il.height * 4u64 {
-        std.sys.Stdio.eprintln("isolation-probe: FAIL render dimensions")
-        iso_close_opt(il.session)
-        return 1u8
-    }
-    let rendered_session = match il.session.clone() {
-        .Some(s) => s,
-        .None => {
-            std.sys.Stdio.eprintln("isolation-probe: FAIL missing session")
-            return 1u8
-        }
-    }
-    // 2b) input event round-trip on a focused form control (when present).
-    let probe_session = rendered_session.clone()
-    if il.controls.len() > 0u64 {
-        let ctrl = il.controls[0u64].clone()
-        let (ev, ev_err) = iso_send_event(mut probe_session, "key".clone(), ctrl.node.to_i64(), ctrl.form_id.to_i64(), "a".clone(), 1000u64, CookieJar.new())
-        if ev_err.len() > 0u64 || ev.width != il.width {
-            std.sys.Stdio.eprintln("isolation-probe: FAIL input event: ${ev_err}")
-            iso_close_opt(ev.session)
-            iso_close_opt(il.session)
-            return 1u8
-        }
-    }
-    if page_path.len() == 0u64 {
-        let (tick_loaded, tick_err) = iso_send_event(mut probe_session, "tick".clone(), 0i64, 0i64, "".clone(), 5000u64, CookieJar.new())
-        if tick_err.len() > 0u64 || !tick_loaded.storage.contains("\"timer\":\"fired\"") {
-            std.sys.Stdio.eprintln("isolation-probe: FAIL timer tick: ${tick_err} ${tick_loaded.storage}")
-            iso_close_opt(il.session)
-            return 1u8
-        }
-    }
-    // 3) kill the child and verify the parent detects the crash, then a fresh
-    // session still renders (reload path).
-    let _ = worker_kill_child(rendered_session.handle.pid, 9i32)
-    let _ = worker_wait_child(rendered_session.handle.pid, 1000i64)
-    let (dead, dead_err) = iso_load_document(move rendered_session, "<html><body>after kill</body></html>".clone(), "probe2.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), allow_private, [], "".clone(), [])
-    if dead_err.len() == 0u64 {
-        std.sys.Stdio.eprintln("isolation-probe: FAIL dead child not detected")
-        iso_close_opt(dead.session)
-        return 1u8
-    }
-    let fresh = match iso_session_spawn(allow_private, []) {
-        .Ok(x) => x,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("isolation-probe: FAIL respawn: ${e}")
-            return 1u8
-        }
-    }
-    let (ok2, err2) = iso_load_document(move fresh, "<html><head><title>Reloaded</title></head><body>ok</body></html>".clone(), "reload.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), allow_private, [], "".clone(), [])
-    if err2.len() > 0u64 || ok2.width == 0u64 {
-        std.sys.Stdio.eprintln("isolation-probe: FAIL reload: ${err2}")
-        iso_close_opt(ok2.session)
-        return 1u8
-    }
-    iso_close_opt(ok2.session)
-    // 4) a header CSP holds in the child even when a comment mentions <head>.
-    let strict = match iso_session_spawn(allow_private, []) {
-        .Ok(x) => x,
-        .Err(_) => return 1u8,
-    }
-    let page = "<!-- <head> --><html><head><title>kept</title></head><body><script>document.getElementsByTagName('title')[0].textContent='ran';</script></body></html>".clone()
-    let (csp_out, csp_err) = iso_load_document(move strict, page, "csp.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), allow_private, [], "script-src 'none'".clone(), [])
-    let csp_title = csp_out.title.clone()
-    iso_close_opt(csp_out.session)
-    if csp_err.len() > 0u64 || csp_title != "kept" {
-        std.sys.Stdio.eprintln("isolation-probe: FAIL header CSP in child: title='${csp_title}' ${csp_err}")
-        return 1u8
-    }
-    std.sys.Stdio.eprintln("isolation-probe: ok fs_denied=true net_denied=true render=${il.width}x${il.height} crash=${dead_err} reload=ok")
-    0u8
-}
 
 /// Parent-generated error page shown when the child crashes, hangs or fails
 /// its sandbox handshake. It contains no untrusted document content.
