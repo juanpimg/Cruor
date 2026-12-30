@@ -29,49 +29,18 @@ fn w7_jar_cookie(name: str, value: str, domain: str, path: str, secure: bool, ht
     }
 }
 
-test "w7 disk: cache TSV round-trips url, validators, freshness and body" {
-    let entries: Vec<CacheEntry> = [
-        w7_entry("https://a.test/p", "\"v1\"", "Sun, 06 Nov 1994 08:49:37 GMT", 1000u64, 3600u64, false, false, "<h1>hello</h1>"),
-        w7_entry("https://b.test/q?x=1", "", "", 1001u64, 0u64, false, true, "body\twith\ttabs\nand\nnewlines"),
-    ]
-    let text = disk_encode_cache(entries.clone())
-    assert text.len() > 0
-    let back = disk_decode_cache(text)
-    assert back.len() == 2u64
-    assert back[0].url == "https://a.test/p"
-    assert back[0].etag == "\"v1\""
-    assert back[0].last_modified == "Sun, 06 Nov 1994 08:49:37 GMT"
-    assert back[0].stored_at == 1000u64
-    assert back[0].max_age == 3600u64
-    assert !back[0].no_store && !back[0].no_cache
-    assert (std.text.from_utf8(back[0].body.clone()) ?? "") == "<h1>hello</h1>"
-    assert back[1].url == "https://b.test/q?x=1"
-    assert back[1].no_cache
-    assert (std.text.from_utf8(back[1].body.clone()) ?? "") == "body\twith\ttabs\nand\nnewlines"
-}
-
-test "w7 disk: no-store and oversized bodies are not persisted" {
-    let secret = w7_entry("https://a.test/secret", "", "", 1000u64, 60u64, true, false, "secret")
-    let huge = w7_entry("https://a.test/huge", "", "", 1000u64, 60u64, false, false,
-        std.text.repeat("x", DISK_MAX_BODY_BYTES + 1u64))
-    let good = w7_entry("https://a.test/ok", "", "", 1000u64, 60u64, false, false, "ok")
-    let text = disk_encode_cache([secret, huge, good])
-    let back = disk_decode_cache(text)
-    assert back.len() == 1u64
-    assert back[0].url == "https://a.test/ok"
-}
-
-test "w7 disk: cache decoder ignores malformed lines and caps entry count" {
-    let bad = "not-a-tsv-line\nzzzz\t\t\t0\t0\t0\t0\tzz\n"
-    assert disk_decode_cache(bad).len() == 0u64
-    let many = ""
-    let i = 0u64
-    while i < DISK_MAX_CACHE_ENTRIES + 5u64 {
-        let key = disk_hex_str("https://a.test/${i}")
-        many.push("${key}\t\t\t1\t60\t0\t0\t6162\n")
-        i += 1u64
+test "w7 disk: cache entry round-trips url, validators, freshness and body" {
+    let e = w7_entry("https://b.test/q?x=1", "\"v1\"", "Sun, 06 Nov 1994 08:49:37 GMT", 1001u64, 3600u64, false, true, "body\twith\ttabs\nand\nnewlines")
+    match disk_entry_decode(disk_entry_encode(e)) {
+        .Some(back) => {
+            assert back.url == "https://b.test/q?x=1" && back.etag == "\"v1\""
+            assert back.last_modified == "Sun, 06 Nov 1994 08:49:37 GMT"
+            assert back.stored_at == 1001u64 && back.max_age == 3600u64 && back.no_cache
+            assert (std.text.from_utf8(back.body.clone()) ?? "") == "body\twith\ttabs\nand\nnewlines"
+        }
+        .None => assert false,
     }
-    assert disk_decode_cache(many).len() == DISK_MAX_CACHE_ENTRIES
+    assert disk_entry_decode(std.bytes.of_str("not-an-entry\n")) is .None
 }
 
 test "w7 disk: cookie jar TSV round-trips flags and hex expires_at" {
@@ -111,23 +80,14 @@ test "w7 disk: jar decoder ignores malformed lines and keeps bounds" {
     assert disk_decode_jar(many).cookies.len() <= DISK_MAX_JAR_ENTRIES
 }
 
-// Text-in / text-out round-trip helper: exercises the exact bytes that
-// save_cache_disk/save_jar_disk write without needing the Fs capability.
-fn w7_cache_text_roundtrip(text: str) -> str {
-    disk_encode_cache(disk_decode_cache(text))
-}
-
-fn w7_jar_text_roundtrip(text: str) -> str {
-    disk_encode_jar(disk_decode_jar(text))
-}
-
-test "w7 disk: text round-trip is stable for cache and jar" {
-    let cache_text = disk_encode_cache([w7_entry("https://a.test/p", "\"v1\"", "", 1000u64, 60u64, false, false, "hi")])
-    assert w7_cache_text_roundtrip(cache_text.clone()) == cache_text
-    let jar_text = disk_encode_jar(CookieJar { cookies: [
-        w7_jar_cookie("sid", "abc", "a.test", "/", true, false, 1_700_000_000u64),
-    ] })
-    assert w7_jar_text_roundtrip(jar_text.clone()) == jar_text
+test "w7 disk: jar round-trip is stable and keeps host-only and SameSite" {
+    let c = w7_jar_cookie("sid", "abc", "a.test", "/", true, false, 1_700_000_000u64)
+    c.host_only = true
+    c.same_site = "Strict"
+    let text = disk_encode_jar(CookieJar { cookies: [c] })
+    let back = disk_decode_jar(text.clone())
+    assert back.cookies[0].host_only && back.cookies[0].same_site == "Strict"
+    assert disk_encode_jar(back) == text
 }
 
 test "w7 disk: paths are confined to a sanitized relative directory" {
@@ -138,10 +98,9 @@ test "w7 disk: paths are confined to a sanitized relative directory" {
     assert disk_safe_dir("a/../b") == ""
     assert disk_safe_dir("/etc") == ""
     assert disk_safe_dir("a\\b") == ""
-    assert disk_cache_path("..") == ""
+    assert disk_data_path("..", "x") == ""
     assert disk_jar_path("/tmp") == "/tmp/cookie-jar.tsv"
     assert disk_safe_abs_dir("/tmp/../etc") == false
-    assert disk_cache_path(".cruor-data") == ".cruor-data/http-cache.tsv"
     assert disk_jar_path(".cruor-data") == ".cruor-data/cookie-jar.tsv"
 }
 

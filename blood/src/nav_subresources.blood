@@ -1,105 +1,21 @@
 namespace cruor
 
-// Budgeted real-web subresource loading and TLS 1.2 apex -> TLS 1.3 www fallback.
-// Keeps heavy production pages (News, Next.js, Wikipedia, etc.) responsive by
-// prioritizing stylesheets, bounding total wall-clock time, and skipping slow
-// third-party analytics/ad hosts during initial paint.
+// Budgeted real-web subresource loading: stylesheets first, then images, under
+// count, byte and wall-clock caps.
 
 pub const SUBRES_MAX_STYLESHEETS: u64 = 48
-pub const SUBRES_MAX_IMAGES: u64 = 24
+pub const SUBRES_MAX_IMAGES: u64 = 1000
+/// Images are fetched this many at a time; the deadline and the byte cap are
+/// checked between batches.
+pub const SUBRES_IMAGE_BATCH: u64 = 24
+pub const SUBRES_MAX_TOTAL_BYTES: u64 = 134_217_728
 pub const SUBRES_BUDGET_CSS_SECS: u64 = 10
-pub const SUBRES_BUDGET_TOTAL_SECS: u64 = 12
+pub const SUBRES_BUDGET_TOTAL_SECS: u64 = 20
 pub const SCRIPT_MAX_EXTERNAL: u64 = 8
 pub const SCRIPT_MAX_EACH_BYTES: u64 = 262_144
 pub const SCRIPT_MAX_TOTAL_BYTES: u64 = 524_288
 pub const SCRIPT_TIMEOUT_MS: u64 = 2_500
 pub const SCRIPT_BUDGET_SECS: u64 = 3
-
-/// When an apex `https://<host><rest>` fails TLS 1.3 handshake (common on
-/// legacy TLS 1.2 Apache redirectors like `hola.com` -> `www.hola.com`),
-/// returns `Some("https://www.<host><rest>")` for single-dot hosts without `www.`.
-pub fn nav_www_fallback_url(url: str) -> Option<str> {
-    let u = url.trim().clone()
-    if !u.starts_with("https://") { return .None }
-    let rest = u[8..u.len()].clone()
-    let cut = rest.len()
-    for i in 0..rest.len() {
-        let b = rest.byte(i)
-        if b == 47u8 || b == 63u8 || b == 35u8 { cut = i; break }
-    }
-    let host = rest[0..cut].clone()
-    let low = cruor_css.to_ascii_lowercase(host.clone())
-    if low.len() == 0 || low.starts_with("www.") || low.contains(":") { return .None }
-    let dots: u64 = 0
-    for i in 0..low.len() {
-        if low.byte(i) == 46u8 { dots += 1 }
-    }
-    if dots != 1 { return .None }
-    let tail = if cut < rest.len() { rest[cut..rest.len()].clone() } else { "".clone() }
-    .Some("https://www.${host}${tail}".clone())
-}
-
-/// Symmetric TLS fallback: when `https://www.<host>/...` fails the TLS 1.3
-/// handshake (legacy www-only TLS 1.2 endpoint), try the apex host instead.
-pub fn nav_www_strip_fallback_url(url: str) -> Option<str> {
-    let u = url.trim().clone()
-    if !u.starts_with("https://") { return .None }
-    let rest = u[8..u.len()].clone()
-    let cut = rest.len()
-    for i in 0..rest.len() {
-        let b = rest.byte(i)
-        if b == 47u8 || b == 63u8 || b == 35u8 { cut = i; break }
-    }
-    let host = rest[0..cut].clone()
-    let low = cruor_css.to_ascii_lowercase(host.clone())
-    if !low.starts_with("www.") || low.len() <= 4u64 { return .None }
-    let stripped = host[4..host.len()].clone()
-    let tail = if cut < rest.len() { rest[cut..rest.len()].clone() } else { "".clone() }
-    .Some("https://${stripped}${tail}".clone())
-}
-
-/// Tries the existing apex->www TLS fallback, then www->apex, rebuilding
-/// cookies and stripping credentials on the host change (RFC 9110 §15.4).
-pub fn nav_tls_fallback_request(cur: http.ClientRequest, jar: CookieJar, now: u64, allow_private: bool) -> Option<http.ClientRequest> {
-    match nav_www_fallback_request(cur.clone(), jar.clone(), now, allow_private) {
-        .Some(r) => return .Some(r),
-        .None => {},
-    }
-    let www_url = match nav_www_strip_fallback_url(cur.url.clone()) {
-        .Some(u) => u,
-        .None => return .None,
-    }
-    let host = match (try http.parse_url(www_url.clone())) { .Ok(u) => u.host, .Err(_) => "" }
-    if !net_host_literal_policy(host, allow_private, allow_private) { return .None }
-    let target = http.ClientRequest {
-        method: cur.method,
-        url: www_url,
-        headers: cur.headers.clone(),
-        body: cur.body.clone(),
-        timeout: cur.timeout,
-        max_response_bytes: cur.max_response_bytes,
-    }
-    let (req, _) = CookieJar.headers_for_request(jar, target, now, true)
-    .Some(req)
-}
-
-/// True for well-known third-party ad/analytics hosts that stall initial page load.
-pub fn nav_is_tracker_host(url: str) -> bool {
-    let low = cruor_css.to_ascii_lowercase(url.trim().clone())
-    low.contains("googletagmanager.com")
-        || low.contains("google-analytics.com")
-        || low.contains("doubleclick.net")
-        || low.contains("googlesyndication.com")
-        || low.contains("connect.facebook.net")
-        || low.contains("taboola.com")
-        || low.contains("outbrain.com")
-        || low.contains("chartbeat.com")
-        || low.contains("scorecardresearch.com")
-        || low.contains("hotjar.com")
-        || low.contains("clarity.ms")
-        || low.contains("amazon-adsystem.com")
-        || low.contains("criteo.com")
-}
 
 /// True when `base` is a Cruor web-navigation cache directory (`.cruor-nav-cache/...`).
 pub fn is_nav_cache_dir(base: str) -> bool {
@@ -169,6 +85,7 @@ pub fn materialize_page_remote_budgeted_policy(
     now: u64,
     allow_private: bool,
     csp_header: str = "",
+    blocked: Vec<str> = [],
 ) -> u64 needs { std.sys.Fs, http.Client, std.sys.Clock } {
     let base = resolve_doc_base(doc_url, base_href)
     let csp = csp_from_header_and_dom(csp_header, d.clone())
@@ -186,7 +103,7 @@ pub fn materialize_page_remote_budgeted_policy(
         seen.insert(reference.clone(), true)
         let nonce = (d.attr(i, "nonce") ?? "").trim().clone()
         let url = match resolve_nav_strict(base.clone(), reference.clone()) { .Some(u) => u, .None => continue }
-        if !is_navigable_url(url.clone()) || nav_is_tracker_host(url.clone()) { continue }
+        if !is_navigable_url(url.clone()) || blocklist_matches(blocked.clone(), url.clone()) { continue }
         if mixed_content_blocks(doc_url.clone(), url.clone(), "style") { continue }
         if !csp_style_allowed(csp.clone(), doc_url.clone(), url.clone(), nonce, "".clone(), false) { continue }
         let local = nav_subres_cache_path(base_dir.clone(), reference.clone())
@@ -195,23 +112,43 @@ pub fn materialize_page_remote_budgeted_policy(
         let cookie = cookie_header_for_request(jar.clone(), url.clone(), doc_url.clone(), "GET".clone(), now, false)
         writes.push(SubresWrite { job: SubresJob { url, max_bytes: REMOTE_MAX_STYLESHEET_BYTES, cookie, csp: csp.clone(), page_url: doc_url.clone(), directive: "style".clone(), jar: jar.clone(), now }, local })
     }
-    let img_count: u64 = 0
+    let total_bytes: u64 = 0
+    let saved = subres_fetch_and_write(writes, allow_private, now, mut total_bytes)
+    let images: Vec<SubresWrite> = []
     for i in 0..d.len() {
-        if img_count >= SUBRES_MAX_IMAGES { break }
-        if start_s > 0 && wall_secs() >= start_s + SUBRES_BUDGET_TOTAL_SECS { break }
+        if images.len() >= SUBRES_MAX_IMAGES { break }
         if d.kind(i) != .Element || d.tag(i) != "img" { continue }
         let reference = (d.attr(i, "src") ?? "").trim().clone()
         if reference.len() == 0 || reference.starts_with("data:") || seen.contains(reference) { continue }
         seen.insert(reference.clone(), true)
         let url = match resolve_nav_strict(base.clone(), reference.clone()) { .Some(u) => u, .None => continue }
-        if !is_navigable_url(url.clone()) || nav_is_tracker_host(url.clone()) { continue }
+        if !is_navigable_url(url.clone()) || blocklist_matches(blocked.clone(), url.clone()) { continue }
         if !csp_img_allowed(csp.clone(), doc_url.clone(), url.clone()) { continue }
         let local = nav_subres_cache_path(base_dir.clone(), reference.clone())
         if local.len() == 0 || subres_cache_fresh(local.clone(), now) { continue }
-        img_count += 1
-        let cookie = cookie_header_for_request(jar.clone(), url.clone(), doc_url.clone(), "GET".clone(), now, false)
-        writes.push(SubresWrite { job: SubresJob { url, max_bytes: REMOTE_MAX_IMAGE_BYTES, cookie, csp: csp.clone(), page_url: doc_url.clone(), directive: "img".clone(), jar: jar.clone(), now }, local })
+        // Cookie, CSP and jar are filled per batch so 1000 jobs never hold
+        // 1000 jar copies.
+        images.push(SubresWrite { job: SubresJob { url, max_bytes: REMOTE_MAX_IMAGE_BYTES, cookie: "", csp: csp.clone(), page_url: doc_url.clone(), directive: "img".clone(), now }, local })
     }
+    let next: u64 = 0
+    while next < images.len() {
+        if start_s > 0 && wall_secs() >= start_s + SUBRES_BUDGET_TOTAL_SECS { break }
+        if total_bytes >= SUBRES_MAX_TOTAL_BYTES { break }
+        let batch: Vec<SubresWrite> = []
+        while next < images.len() && batch.len() < SUBRES_IMAGE_BATCH {
+            let w = images[next].clone()
+            w.job.cookie = cookie_header_for_request(jar.clone(), w.job.url.clone(), doc_url.clone(), "GET".clone(), now, false)
+            w.job.jar = jar.clone()
+            batch.push(w)
+            next += 1
+        }
+        saved += subres_fetch_and_write(batch, allow_private, now, mut total_bytes)
+    }
+    saved
+}
+
+/// Fetches one batch and stores what fits under `SUBRES_MAX_TOTAL_BYTES`.
+fn subres_fetch_and_write(writes: Vec<SubresWrite>, allow_private: bool, now: u64, mut total_bytes: u64) -> u64 needs { std.sys.Fs, http.Client } {
     let jobs: Vec<SubresJob> = []
     for w in writes.clone() { jobs.push(w.job.clone()) }
     let fetched = subres_execute_batch(jobs, allow_private)
@@ -219,7 +156,12 @@ pub fn materialize_page_remote_budgeted_policy(
     for i in 0..fetched.len() {
         match fetched[i].clone() {
             Option.Some(bytes) => {
-                if subres_write_result(writes[i].clone(), bytes, now) { saved += 1 }
+                let size = bytes.len()
+                if total_bytes + size > SUBRES_MAX_TOTAL_BYTES { continue }
+                if subres_write_result(writes[i].clone(), bytes, now) {
+                    saved += 1
+                    total_bytes += size
+                }
             },
             Option.None => {},
         }
@@ -227,13 +169,14 @@ pub fn materialize_page_remote_budgeted_policy(
     saved
 }
 
-/// Budgeted external `<script src>` fetcher: skips ad/analytics trackers and
+/// Budgeted external `<script src>` fetcher: skips user-blocked hosts and
 /// bounds script count, byte size, per-script timeout, and total wall-clock time.
 pub fn fetch_external_scripts_budgeted(
     d: Dom,
     base_url: str,
     allow_private: bool,
     csp_header: str = "",
+    blocked: Vec<str> = [],
 ) -> Vec<(str, str)> needs { http.Client, std.sys.Clock } {
     let out: Vec<(str, str)> = []
     let metas = script_extract_external_srcs_meta(d.clone(), base_url.clone())
@@ -253,7 +196,7 @@ pub fn fetch_external_scripts_budgeted(
         for old in seen.clone() { if old == url { dup = true } }
         if dup { continue }
         seen.push(url.clone())
-        if nav_is_tracker_host(url.clone()) { continue }
+        if blocklist_matches(blocked.clone(), url.clone()) { continue }
         if mixed_content_blocks(base_url.clone(), url.clone(), "script") { continue }
         if !csp_script_allowed(csp.clone(), base_url.clone(), url.clone(), meta.2.clone(), "".clone(), false) { continue }
         fetched += 1

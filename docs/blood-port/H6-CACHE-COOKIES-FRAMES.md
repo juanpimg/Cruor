@@ -50,7 +50,7 @@ y por entradas).
 `src/cookie_jar.blood`: dominio con frontera de punto (`evil-example.com` **no**
 matchea `example.com`), alcance por path (`/admin` no aplica a `/public`),
 `secure` solo sobre https, expiración por epoch, reemplazo de nombre/dominio/path
-y tope de 180 cookies.
+y topes de 3000 cookies, 50 por dominio y 4096 bytes por cookie.
 
 Tests: 6, todos verdes. Uno de ellos destapó un bug real en mi primera versión
 (comparaba el último carácter del cookie-path en vez del siguiente del request);
