@@ -20,6 +20,10 @@ class MigrateSrcLayoutTests(unittest.TestCase):
         ):
             self.assertEqual(layout.folder_of(name, self.FILES), folder, name)
 
+    def test_a_new_test_follows_the_nearest_production_name(self) -> None:
+        self.assertEqual(layout.folder_of("paint_shadow_blur_tests.blood", self.FILES), "paint")
+        self.assertIsNone(layout.folder_of("zebra_tests.blood", self.FILES))
+
     def test_unknown_production_file_is_not_guessed(self) -> None:
         self.assertIsNone(layout.folder_of("brand_new.blood", self.FILES))
 
