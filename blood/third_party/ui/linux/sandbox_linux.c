@@ -264,7 +264,7 @@ static const struct cruor_nr_pair cruor_net_profile_nrs[] = {
  * the allowlist is killed with SECCOMP_RET_KILL_PROCESS (SIGSYS, uncatchable).
  * kill/tgkill/prlimit64 only reach the sandboxed process itself and fcntl may
  * not hand signal ownership to another process; both fail with EPERM.
- * // shortcut: ioctl(2) solo TCGETS/TIOCGWINSZ con argumento alto 0; subir si
+ * // shortcut: ioctl(2) solo TCGETS/TIOCGWINSZ (petición en args[1]); subir si
  * el headless necesita más ioctls.
  * // shortcut: x32 ABI queda fuera por comparación exacta de nr; subir si se
  * compila un binario x32.
@@ -278,7 +278,7 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
         net_n++;
     }
     uint32_t extra_n = allow_network != 0u ? (uint32_t)CRUOR_NR_LEN(cruor_net_profile_nrs) : 0u;
-    uint32_t fionread_n = allow_network != 0u ? 2u : 0u; /* load request, == */
+    uint32_t fionread_n = allow_network != 0u ? 1u : 0u;
     uint32_t allow_checks = base_n + (allow_network != 0u ? net_n + extra_n : 0u);
     uint32_t net_checks = allow_network == 0u ? net_n : 0u;
     uint32_t check0 = 4u;
@@ -332,8 +332,9 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
             CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), errno_idx, 0u);
         }
     }
-    /* ioctl(2): check the high half of args[2] is zero and the request is
-     * read-only terminal/winsize (TCGETS/TIOCGWINSZ, asm-generic/ioctls.h). */
+    /* ioctl(fd, request, arg): only the request, args[1], with a zero high
+     * half: read-only terminal/winsize (TCGETS/TIOCGWINSZ,
+     * asm-generic/ioctls.h), plus FIONREAD with network. */
     uint32_t self = (uint32_t)getpid();
     uint32_t args0 = (uint32_t)offsetof(struct seccomp_data, args);
     uint32_t args1 = args0 + sizeof(uint64_t);
@@ -347,15 +348,13 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     }
     /* Anything that is not ioctl(2) here is outside the allowlist. */
     CRUOR_EQ_TO(CRUOR_NR(16, 29), ioctl_block, deny_idx);
-    uint32_t args2 = (uint32_t)offsetof(struct seccomp_data, args) + 2u * sizeof(uint64_t);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1 + 4u);
+    CRUOR_EQ_TO(0u, 0u, deny_idx);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
+    CRUOR_EQ_TO((uint32_t)TCGETS, allow_idx, 0u);
     if (fionread_n != 0u) {
-        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
         CRUOR_EQ_TO((uint32_t)FIONREAD, allow_idx, 0u);
     }
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2 + 4u);
-    CRUOR_EQ_TO(0u, 0u, deny_idx);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2);
-    CRUOR_EQ_TO((uint32_t)TCGETS, allow_idx, 0u);
     CRUOR_EQ_TO((uint32_t)TIOCGWINSZ, allow_idx, deny_idx);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
     CRUOR_EQ_TO(self, allow_idx, eperm_idx);

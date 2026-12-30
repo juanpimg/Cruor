@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The network profile may resolve DNS; the renderer profile must still die."""
+"""Real processes under both seccomp profiles of sandbox_linux.c."""
 import os
 import platform
 import shutil
@@ -16,7 +16,7 @@ SANDBOX = ROOT / "blood/third_party/ui/linux"
 @unittest.skipUnless(platform.system() == "Linux" and shutil.which("cc"),
                      "needs Linux and a C compiler")
 class SeccompDns(unittest.TestCase):
-    def test_resolver_calls_only_with_network(self):
+    def test_profiles_and_argument_filters(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = os.path.join(tmp, "probe")
             subprocess.run(["cc", "-O1", "-pthread", f"-I{SANDBOX}", str(ROOT / "tools/seccomp_dns_probe.c"),
@@ -27,7 +27,13 @@ class SeccompDns(unittest.TestCase):
         self.assertEqual(out.splitlines(),
                          [f"{c} net=0 {killed}" for c in calls] + [f"{c} net=1 exit=0" for c in calls]
                          + [f"thread net=0 {killed}", f"process net=0 {killed}",
-                            "thread net=1 exit=0", f"process net=1 {killed}"])
+                            "thread net=1 exit=0", f"process net=1 {killed}"]
+                         + [f"{name} net={net} {verdict}" for net in (0, 1) for name, verdict in (
+                             ("smuggled-ioctl", killed), ("tcgets", "exit=0"),
+                             ("kill-other", "exit=7"), ("kill-self", "exit=0"),
+                             ("tgkill-other", "exit=7"), ("tgkill-self", "exit=0"),
+                             ("prlimit-other", "exit=7"), ("prlimit-self", "exit=0"),
+                             ("setown", "exit=7"), ("getfd", "exit=0"))])
 
 
 if __name__ == "__main__":
