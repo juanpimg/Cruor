@@ -29,7 +29,7 @@ struct Loaded {
 }
 /// Loads a local document by path; remote navigation goes through
 /// `load_target_cached` so it can use the HTTP cache and cookie jar.
-fn load_target(target: str, width: u64) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
+fn load_target(target: str, width: u64, view_h: u64) -> Loaded needs { std.sys.Fs, std.sys.Clock } {
     let html = read_document(target.clone())
     let base_dir = dir_name(target.clone())
     if html.len() == 0 {
@@ -43,7 +43,7 @@ fn load_target(target: str, width: u64) -> Loaded needs { std.sys.Fs, std.sys.Cl
         }
     }
     let find_lines = ui_page_lines(html.clone())
-    let (rendered, sh) = render_document_hosted(html, width, base_dir.clone(), wall_secs() * 1000)
+    let (rendered, sh) = render_document_hosted(html, width, base_dir.clone(), wall_secs() * 1000, view_h)
     Loaded {
         url: target.clone(),
         base: base_dir.clone(),
@@ -105,7 +105,7 @@ pub fn load_target_cached_policy_dl(mut s: State, target: str, allow_private: bo
     let local_exists: bool = try { std.sys.Fs.exists(target.trim().clone())? } catch { std.sys.IoError { .. } => false }
     let target = normalize_user_url(target, local_exists)
     if !is_navigable_url(target.clone()) {
-        let loaded = load_target(target, width)
+        let loaded = load_target(target, width, s.view_h)
         return (s.clone(), loaded)
     }
     let __oh = agent_host_from_url(target.clone()); if !agent_origin_allowed(__oh.clone(), allowed_origins.clone()) { return (s.clone(), Loaded { url: target.clone(), base: target.clone(), status: "blocked by origin policy: ${__oh}".clone(), title: "Cruor".clone(), scripted: false, width: 0, height: 0, pixels: [], links: [], script_host: .None }) }
@@ -113,6 +113,7 @@ pub fn load_target_cached_policy_dl(mut s: State, target: str, allow_private: bo
     let now = wall_secs()
     let nav_initiator = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
     let cookie = cookie_header_for_request(s.jar.clone(), req_url.clone(), nav_initiator.clone(), "GET".clone(), now, true)
+    if cookie.len() == 0 { disk_cache_recall(mut s, req_url.clone()) }
     let cached = find_cache_entry_with_cookie(s.cache.clone(), req_url.clone(), cookie.clone())
     // P3.1: commit Set-Cookie from every redirect hop, not just the final page.
     let (page, next_jar, _hops) = fetch_page_cached_with_jar_context_policy(req_url.clone(), cached, now, cookie.clone(), s.jar.clone(), nav_initiator.clone(), allow_private)
@@ -131,9 +132,9 @@ pub fn load_target_cached_policy_dl(mut s: State, target: str, allow_private: bo
     let base_dir = materialize_base_dir(final_url.clone())
     let d = parse(page.html.clone())
     let base_href = first_base_href(d)
-    let _ = materialize_page_remote_budgeted_policy(d, final_url.clone(), base_href, base_dir.clone(), s.jar.clone(), now, allow_private, page.csp.clone())
-    let ext_scripts = fetch_external_scripts_budgeted(d.clone(), final_url.clone(), allow_private, page.csp.clone())
-    let (rendered, sh) = render_document_hosted_with_externals_csp(page.html, width, base_dir.clone(), now * 1000, ext_scripts, page.csp.clone(), final_url.clone())
+    let _ = materialize_page_remote_budgeted_policy(d, final_url.clone(), base_href, base_dir.clone(), s.jar.clone(), now, allow_private, page.csp.clone(), s.blocked_hosts.clone())
+    let ext_scripts = fetch_external_scripts_budgeted(d.clone(), final_url.clone(), allow_private, page.csp.clone(), s.blocked_hosts.clone())
+    let (rendered, sh) = render_document_hosted_with_externals_csp(page.html, width, base_dir.clone(), now * 1000, ext_scripts, page.csp.clone(), final_url.clone(), s.view_h)
     let (rendered, sh, next_jar) = finish_live_page_scripts(mut sh, rendered, width, base_dir.clone(), final_url.clone(), s.data_dir.clone(), allow_private, s.jar.clone(), now)
     s.jar = next_jar
     (s.clone(), Loaded {
@@ -266,7 +267,8 @@ pub fn iso_flush_pending_post(
             let csp_hdr = fetch_headers_get(resp.headers.clone(), "content-security-policy") ?? "".clone()
             let combined = iso_combined_csp(csp_hdr, html.clone())
             let meta = iso_resource_meta_from_dom(parse(html.clone()), final_url.clone())
-            let (il, err) = iso_load_document(move session, html, final_url.clone(), base_dir.clone(), width, wall_secs() * 1000, storage_in, s.jar.clone(), allow_private, allowed_origins, combined, meta)
+            session.blocked_hosts = s.blocked_hosts.clone()
+            let (il, err) = iso_load_document(move session, html, final_url.clone(), base_dir.clone(), width, wall_secs() * 1000, storage_in, s.jar.clone(), allow_private, allowed_origins, combined, meta, s.view_h)
             if err.len() > 0u64 {
                 iso_close_opt(old_iso)
                 let err_loaded = iso_loaded_error(final_url.clone(), base_dir.clone(), err, width)
@@ -348,7 +350,8 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
         let find_lines = ui_page_lines(html.clone())
         let combined = iso_combined_csp("".clone(), html.clone())
         let meta = iso_resource_meta_from_dom(parse(html.clone()), target.clone())
-        let (il, err) = iso_load_document(move session, html, target.clone(), base_dir.clone(), width, now_ms, storage_in, s.jar.clone(), allow_private, allowed_origins, combined, meta)
+        session.blocked_hosts = s.blocked_hosts.clone()
+        let (il, err) = iso_load_document(move session, html, target.clone(), base_dir.clone(), width, now_ms, storage_in, s.jar.clone(), allow_private, allowed_origins, combined, meta, s.view_h)
         if err.len() > 0 {
             return (s.clone(), iso_loaded_error(target.clone(), base_dir, err, width))
         }
@@ -372,6 +375,7 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
     let now = wall_secs()
     let nav_initiator = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
     let cookie = cookie_header_for_request(s.jar.clone(), req_url.clone(), nav_initiator.clone(), "GET".clone(), now, true)
+    if cookie.len() == 0 { disk_cache_recall(mut s, req_url.clone()) }
     let cached = find_cache_entry_with_cookie(s.cache.clone(), req_url.clone(), cookie.clone())
     let (page, next_jar, _hops) = fetch_page_cached_with_jar_context_policy(req_url.clone(), cached, now, cookie.clone(), s.jar.clone(), nav_initiator.clone(), allow_private)
     let final_url = final_url_from_response(page.url.clone(), req_url.clone())
@@ -395,7 +399,8 @@ pub fn load_target_cached_isolated(mut s: State, target: str, allow_private: boo
     let find_lines = ui_page_lines(page.html.clone())
     let combined = iso_combined_csp(page.csp.clone(), page.html.clone())
     let meta = iso_resource_meta_from_dom(parse(page.html.clone()), final_url.clone())
-    let (il, err) = iso_load_document(move session, page.html.clone(), final_url.clone(), base_dir.clone(), width, now * 1000, storage_in, s.jar.clone(), allow_private, allowed_origins, combined, meta)
+    session.blocked_hosts = s.blocked_hosts.clone()
+    let (il, err) = iso_load_document(move session, page.html.clone(), final_url.clone(), base_dir.clone(), width, now * 1000, storage_in, s.jar.clone(), allow_private, allowed_origins, combined, meta, s.view_h)
     if err.len() > 0 {
         return (s.clone(), iso_loaded_error(final_url.clone(), base_dir.clone(), err, width))
     }

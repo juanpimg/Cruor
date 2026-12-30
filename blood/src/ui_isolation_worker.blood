@@ -10,9 +10,11 @@ namespace cruor
 pub const ISO_MAX_DOCUMENT_BYTES: u64 = 8u64 * 1024u64 * 1024u64
 // // shortcut: 8 MiB per resource reply (wire sent in 64 KiB chunks), raise with shared memory.
 pub const ISO_MAX_RESOURCE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
-// // shortcut: 256 requests and 64 MiB total per load, raise with per-site budgets.
-pub const ISO_MAX_REQUESTS: u64 = 256u64
-pub const ISO_MAX_TOTAL_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+// // shortcut: 1100 requests (1000 images plus sheets, scripts and fonts),
+// // 128 MiB and 20 s of fetching per load, raise with streaming paint.
+pub const ISO_MAX_REQUESTS: u64 = 1100u64
+pub const ISO_MAX_TOTAL_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const ISO_FETCH_BUDGET_NS: u64 = 20_000_000_000u64
 // // shortcut: 256 KiB pixel chunks and 64 MiB bitmap cap, raise with streaming paint.
 pub const ISO_PIXEL_CHUNK: u64 = 256u64 * 1024u64
 pub const ISO_MAX_PIXELS: u64 = 128u64 * 1024u64 * 1024u64
@@ -32,6 +34,7 @@ pub struct IsoWorkerDoc {
     pub url: str,
     pub base: str,
     pub width: u64,
+    pub view_h: u64 = DEFAULT_VIEWPORT_HEIGHT,
     pub now_ms: u64,
     pub dom: Dom,
     pub sh: Option<ScriptHost>,
@@ -288,6 +291,7 @@ fn iso_worker_load(
     url: str,
     base: str,
     width: u32,
+    height: u32,
     now_ms: u64,
     storage: str,
     csp: str,
@@ -305,6 +309,7 @@ fn iso_worker_load(
     }
     let w: u64 = if width > 0u32 { width.to_u64() } else { 1000u64 }
     if w > ISO_MAX_WIDTH { return iso_error_frames(id, 2u32, "width exceeds isolation cap".clone()) }
+    let view_h: u64 = if height > 0u32 { height.to_u64() } else { DEFAULT_VIEWPORT_HEIGHT }
     let frames: Vec<SandboxFrame> = []
     provide { std.sys.MemFs } {
         let d = parse(html.clone())
@@ -380,14 +385,14 @@ fn iso_worker_load(
         let done: Option<(Rendered, ScriptHost)> = .None
         while done is .None {
             let (first, host) = render_document_hosted_with_externals_init_csp(
-                html.clone(), w, render_base.clone(), now_ms, externals.clone(), "${init_script}${iso_dialog_arm(gate)}".clone(), csp.clone(), url.clone(),
+                html.clone(), w, render_base.clone(), now_ms, externals.clone(), "${init_script}${iso_dialog_arm(gate)}".clone(), csp.clone(), url.clone(), view_h,
             )
             if !iso_dialog_resolve(mut host, mut gate) { done = .Some((first, host)) }
         }
         let (rendered0, sh) = match move done { .Some(v) => v, .None => return iso_error_frames(id, 5u32, "script host lost".clone()) }
         let settled = iso_worker_fetch_pump(mut sh, url.clone())
         let rendered = if settled > 0u64 {
-            finish_render(sh.ix.dom.clone(), w, render_base.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone())
+            finish_render(sh.ix.dom.clone(), w, render_base.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone(), view_h)
         } else {
             rendered0
         }
@@ -406,6 +411,7 @@ fn iso_worker_load(
             url: url.clone(),
             base: render_base.clone(),
             width: w,
+            view_h,
             now_ms,
             dom: sh.ix.dom.clone(),
             sh: Option.Some(sh),
@@ -458,8 +464,8 @@ pub fn worker_sandbox_probe() -> str needs { std.sys.Fs, std.sys.Net } {
 /// dispatcher and returns every response frame the message produces.
 pub fn worker_iso_handle(id: u64, msg: WorkerIn, mut st: RendererWorkerState) -> Vec<SandboxFrame> needs { WorkerProcess, std.sys.Fs, std.sys.Net } {
     match msg {
-        WorkerIn.Load { html, url, base, width, now_ms, storage, csp } => {
-            iso_worker_load(id, html, url, base, width, now_ms, storage, csp, mut st)
+        WorkerIn.Load { html, url, base, width, height, now_ms, storage, csp } => {
+            iso_worker_load(id, html, url, base, width, height, now_ms, storage, csp, mut st)
         }
         WorkerIn.Event { kind, x, y, value, now_ms } => {
             iso_worker_event(id, kind.clone(), x, y, value.clone(), now_ms, mut st)
