@@ -69,15 +69,14 @@ fn agent_nearest_element(d: Dom, mut node: u64) -> Option<u64> {
 /// shortcut: no z-index/transparency; when no element box covers the point,
 /// resolve to the nearest element ancestor, else the first element in the DOM;
 /// subir con P1.4 audit.blood y display_hit_test.blood.
-fn agent_hit_test(d: Dom, x: u64, y: u64) -> Option<u64> needs { std.sys.Fs } {
-    let vp = Viewport.new(1000, 600)
+fn agent_hit_test(d: Dom, x: u64, y: u64, vp: Viewport) -> Option<u64> needs { std.sys.Fs } {
     let sheet_text = load_sheet_with_imports(d.clone(), ".", vp)
-    let rules = parse_stylesheet(sheet_text.clone())
+    let rules = parse_stylesheet(sheet_text.clone(), vp)
     let styles = compute_all_cq(d.clone(), rules.clone(), vp)
     let res = load_images_reusing(d.clone(), ".", vp, sheet_text.clone(), rules.clone(), styles.clone())
     let fonts = load_font_db_styles(".".clone(), sheet_text, styles.clone())
     font_db_add_scripts(mut fonts, d)
-    let tree = layout_res_fonts(d.clone(), styles, 1000, move res, move fonts)
+    let tree = layout_res_vp_fonts(d.clone(), styles, vp, move res, move fonts)
     let best: u64 = NO_PARENT
     let best_area: u64 = std.u64.MAX
     let fallback: u64 = NO_PARENT
@@ -147,7 +146,7 @@ pub fn agent_resolve_target(s: AgentSession, target: str) -> Option<u64> needs {
         let x = std.num.parse_u64(parts[0].trim().clone()) ?? std.u64.MAX
         let y = std.num.parse_u64(parts[1].trim().clone()) ?? std.u64.MAX
         if x < std.u64.MAX && y < std.u64.MAX {
-            return agent_hit_test(agent_dom_of(s), x, y)
+            return agent_hit_test(agent_dom_of(s), x, y, Viewport.new(s.st.view_w, s.st.view_h))
         }
     }
     agent_resolve_simple(s, target)
@@ -231,6 +230,40 @@ fn agent_fill_ix(move ix: js.Interp, node: u64, text: str) -> js.Interp {
     let _ = ix.dispatch_event_named(target.clone(), "input")
     let _ = ix.dispatch_event_named(target, "change")
     ix
+}
+
+// HTML §4.10.7: picks the option whose value (or text) is `value`.
+fn agent_select_ix(move ix: js.Interp, node: u64, value: str) -> (js.Interp, str) {
+    if cruor.Dom.tag(ix.dom, node) != "select" { return (ix, "select: target is not a <select>") }
+    let opts: Vec<u64> = []
+    collect_select_options(ix.dom, node, mut opts, 0)
+    let chosen: Option<u64> = .None
+    for o in opts.clone() {
+        let own = ix.dom.attr(o, "value") ?? iso_node_text(ix.dom, o).trim().clone()
+        if own == value { chosen = .Some(o) }
+    }
+    let pick = match chosen { .Some(o) => o, .None => return (ix, "select: no option '${value}'") }
+    for o in opts { cruor.Dom.remove_attr(mut ix.dom, o, "selected") }
+    cruor.Dom.put_attr(mut ix.dom, pick, "selected", "selected")
+    let target = ix.dom_wrap(node)
+    let _ = ix.dispatch_event_named(target.clone(), "input")
+    let _ = ix.dispatch_event_named(target, "change")
+    (ix, "")
+}
+
+pub fn agent_select_step(move s: AgentSession, target: str, value: str) -> (AgentSession, StepOutcome) {
+    let host = match s.host.clone() {
+        .Some(h) => h,
+        .None => return agent_finish_step(move s, "select", "no document open", "", false),
+    }
+    let node = match agent_resolve_simple(s, target.clone()) {
+        .Some(n) => n,
+        .None => return agent_finish_step(move s, "select", "target not found: ${target}", "", false),
+    }
+    let ix = host.ix.clone()
+    let (ix2, err) = agent_select_ix(move ix, node, value)
+    s.host = Option.Some(agent_host_with_ix(move host, move ix2))
+    agent_finish_step(move s, "select", err, "", false)
 }
 
 fn agent_press_ix(move ix: js.Interp, key: str, activated: Option<u64>) -> js.Interp {

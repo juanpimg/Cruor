@@ -1,0 +1,81 @@
+namespace cruor
+
+// Load failures found on real sites: headers, challenges, module graphs and
+// CSS images no element uses.
+
+test "standard headers identify Cruor and do not override the caller" {
+    let req = nav_standard_headers(http.ClientRequest.get("https://a.test/"), NAV_ACCEPT_DOCUMENT)
+    assert (req.headers.get("Accept-Language") ?? "") == NAV_ACCEPT_LANGUAGE
+    assert (req.headers.get("Accept") ?? "") == NAV_ACCEPT_DOCUMENT
+    let agent = req.headers.get("User-Agent") ?? ""
+    assert agent == "Mozilla/5.0 (X11; Linux x86_64) Cruor/0.1.0"
+}
+
+test "navigator.userAgent is the header value" {
+    let d = parse("<body><p></p><script>document.querySelector('p').textContent = navigator.userAgent</script></body>")
+    let out = js.run_scripts(d)
+    assert out.errors.len() == 0
+    assert out.dom.inner_html(out.dom.first_tag("body")).contains("<p>${NAV_USER_AGENT}</p>")
+}
+
+test "css images of rules that match nothing are not requested" {
+    let d = parse("<body><p class=a>x</p><p class=b>y</p></body>")
+    let out: Vec<(u32, str, str)> = []
+    iso_scan_css_in_use(".a{background:url(a.png)} .b:hover::before{background:url(b.png)} .none{background:url(n.png)} .none{background:url(a.png)} @font-face{src:url(f.woff2)}", "https://a.test/", d, mut out)
+    let refs: Vec<str> = []
+    for q in out { refs.push(q.2.clone()) }
+    assert refs.len() == 4
+    assert refs[0] == "a.png" && refs[1] == "b.png" && refs[2] == "a.png" && refs[3] == "f.woff2"
+}
+
+test "static imports of a module become declared module requests" {
+    let meta: Vec<(str, str, str)> = []
+    let body = std.bytes.of_str("import a from './chunks/a.js'; import 'bare'; export * from '/b.js';")
+    iso_declare_imports(mut meta, "https://a.test/assets/app.js", body)
+    assert iso_is_module_url(meta.clone(), "https://a.test/assets/chunks/a.js")
+    assert iso_is_module_url(meta.clone(), "https://a.test/b.js")
+    assert iso_request_declared(ISO_KIND_SCRIPT, meta.clone(), "https://a.test/b.js")
+    assert !iso_request_declared(ISO_KIND_SCRIPT, meta, "https://a.test/assets/bare")
+}
+
+test "document metadata marks module scripts and inline imports" {
+    let d = parse("<script type=module src=/app.js></script><script src=/c.js></script><script type=module>import './d.js'</script>")
+    let meta = iso_resource_meta_from_dom(d, "https://a.test/x/")
+    assert iso_is_module_url(meta.clone(), "https://a.test/app.js")
+    assert !iso_is_module_url(meta.clone(), "https://a.test/c.js")
+    assert iso_is_module_url(meta, "https://a.test/x/d.js")
+}
+
+test "import maps resolve bare and prefixed specifiers for loading" {
+    let d = parse("<script type=importmap>{\"imports\":{\"react\":\"/r.js\",\"ui/\":\"https://cdn.test/ui/\"}}</script><script>import('react'); import('ui/b.js'); obj.import('./no.js'); import('unmapped')</script>")
+    let targets = iso_inline_imports(d, "https://a.test/x/")
+    assert targets.len() == 2
+    assert targets[0] == "https://a.test/r.js" && targets[1] == "https://cdn.test/ui/b.js"
+}
+
+test "literal dynamic imports of a served script are declared" {
+    let meta: Vec<(str, str, str)> = []
+    iso_declare_imports(mut meta, "https://a.test/app.js", std.bytes.of_str("const p = import( './lazy.js' ); import(name)"))
+    assert iso_is_module_url(meta, "https://a.test/lazy.js")
+}
+
+test "a script deadline never passes the load deadline" {
+    assert iso_fetch_deadline(ISO_KIND_SCRIPT, 30000i64) == REMOTE_SCRIPT_TIMEOUT_MS
+    assert iso_fetch_deadline(ISO_KIND_SCRIPT, 700i64) == 700u64
+    assert iso_fetch_deadline(ISO_KIND_IMAGE, 30000i64) == REMOTE_TIMEOUT_MS
+}
+
+test "an 8 MiB script fits one isolation frame" {
+    let body: Vec<u8> = []
+    for _ in 0..ISO_MAX_RESOURCE_BYTES { body.push(97u8) }
+    let wire = sandbox_frame_encode_in(1u64, WorkerIn.Resource { req_id: 1u64, kind: ISO_KIND_SCRIPT, status: 0u32, url: "https://a.test/a.js".clone(), local_path: "a".clone(), bytes: body })
+    assert wire.len() > ISO_MAX_RESOURCE_BYTES && wire.len() < SANDBOX_MAX_FRAME_BYTES
+}
+
+test "cross-origin modules need Access-Control-Allow-Origin" {
+    assert iso_module_cors_ok("https://a.test", "https://a.test/m.js", "")
+    assert iso_module_cors_ok("https://a.test", "https://cdn.test/m.js", "*")
+    assert iso_module_cors_ok("https://a.test", "https://cdn.test/m.js", "https://a.test")
+    assert !iso_module_cors_ok("https://a.test", "https://cdn.test/m.js", "")
+    assert !iso_module_cors_ok("https://a.test", "https://cdn.test/m.js", "https://b.test")
+}

@@ -28,7 +28,7 @@ pub fn is_remote_ref(reference: str) -> bool {
 }
 
 /// Pure fallback root: `<app-data>/remote`, a safe CWD-relative directory in
-/// the same tree as `disk_cache_path`/`disk_jar_path` when Env is unavailable.
+/// the same tree as `disk_jar_path` when Env is unavailable.
 pub fn remote_cache_root_default() -> str {
     join_path(disk_app_dir(), REMOTE_CACHE_DIR)
 }
@@ -75,8 +75,13 @@ pub fn cache_entry_fresh(stored_at: u64, now: u64, ttl: u64) -> bool {
     now >= stored_at && now - stored_at < ttl
 }
 
-fn remote_timeout() -> http.ClientTimeout {
-    http.ClientTimeout { connect_ms: 2_000, headers_ms: 3_000, total_ms: 4_000, idle_ms: 2_000 }
+pub const REMOTE_TIMEOUT_MS: u64 = 4_000
+/// An 8 MiB script does not fit in the default deadline.
+pub const REMOTE_SCRIPT_TIMEOUT_MS: u64 = 15_000
+
+/// `total_ms` cancels the transfer; the other phases stay tighter.
+fn remote_timeout(total_ms: u64 = REMOTE_TIMEOUT_MS) -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 2_000, headers_ms: 3_000, total_ms, idle_ms: 2_000 }
 }
 
 fn remote_redirects() -> http.RedirectConfig {
@@ -106,8 +111,7 @@ pub fn fetch_remote_bytes_with_cookie_policy(url: str, max_bytes: u64, cookie: s
         .with_timeout(remote_timeout())
         .with_max_response_bytes(max_bytes)
     let req = nav_with_header(base, "Cookie", cookie)
-    let req = nav_with_header(req, "Accept-Encoding", http_accept_encoding())
-    let req = nav_with_header(req, "User-Agent", NAV_USER_AGENT)
+    let req = nav_standard_headers(req, NAV_ACCEPT_ANY)
     let resp = try {
         http.execute_with_redirects(req, remote_redirects())?
     } catch {
@@ -260,9 +264,11 @@ pub fn fetch_remote_bytes_with_cookie_csp(
 /// Like `fetch_remote_bytes_with_cookie_csp`, recomputing `Cookie` from `jar`
 /// for every hop (RFC 9110 §15.4). With an empty jar the explicit `cookie` is
 /// only sent to the origin of the first URL.
+// shortcut: `total_ms` bounds each redirect hop, not the chain, subir when a
+// redirecting script overruns the load deadline.
 pub fn fetch_remote_bytes_with_jar_csp(
     url: str, max_bytes: u64, cookie: str, jar: CookieJar, now: u64, allow_private: bool,
-    csp: Csp, page_url: str, directive: str,
+    csp: Csp, page_url: str, directive: str, cors_origin: str = "", total_ms: u64 = REMOTE_TIMEOUT_MS,
 ) -> Vec<u8> needs { http.Client } {
     let empty: Vec<u8> = []
     let cur = url.trim().clone()
@@ -271,12 +277,12 @@ pub fn fetch_remote_bytes_with_jar_csp(
     loop (i: u32 = 0, target: str = cur.clone()) {
         if i > REMOTE_MAX_REDIRECTS { break empty.clone() }
         let base = http.ClientRequest.get(target.clone())
-            .with_timeout(remote_timeout())
+            .with_timeout(remote_timeout(total_ms))
             .with_max_response_bytes(max_bytes)
         let hop_cookie = remote_hop_cookie(cur.clone(), target.clone(), cookie.clone(), jar.clone(), page_url.clone(), now)
         let req = nav_with_header(base, "Cookie", hop_cookie)
-        let req = nav_with_header(req, "Accept-Encoding", http_accept_encoding())
-        let req = nav_with_header(req, "User-Agent", NAV_USER_AGENT)
+        let req = nav_standard_headers(req, NAV_ACCEPT_ANY)
+        let req = if cors_origin.len() > 0 { nav_with_header(req, "Origin", cors_origin.clone()) } else { req }
         let resp_opt: Option<http.ClientResponse> = try { .Some(http.Client.execute(req)?) } catch { _ => .None }
         let resp = match resp_opt {
             .Some(r) => r,
@@ -303,6 +309,7 @@ pub fn fetch_remote_bytes_with_jar_csp(
             continue(i + 1u32, next_url)
         }
         if resp.status < 200 || resp.status >= 300 { break empty.clone() }
+        if cors_origin.len() > 0 && !iso_module_cors_ok(cors_origin.clone(), target.clone(), header_or_empty(resp.headers.clone(), "Access-Control-Allow-Origin")) { break empty.clone() }
         let raw = http.ClientResponse.bytes(resp.clone())
         let ce = header_or_empty(resp.headers.clone(), "Content-Encoding")
         let decoded_opt: Option<Vec<u8>> = try { .Some(http_decode_body(raw, ce)?) } catch { Bad { .. } => .None }
