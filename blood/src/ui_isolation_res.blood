@@ -17,16 +17,6 @@ pub fn iso_local_path_ok(path: str) -> bool {
     true
 }
 
-fn iso_leading_parents(path: str) -> u64 {
-    let n: u64 = 0u64
-    let rest = path.clone()
-    while rest.starts_with("../") {
-        n += 1u64
-        rest = rest[3..rest.len()].clone()
-    }
-    if rest == ".." { n + 1u64 } else { n }
-}
-
 pub fn iso_mem_unalias(path: str) -> str {
     let rest = path.clone()
     let prefix = ""
@@ -50,24 +40,23 @@ pub fn iso_request_bytes_ok(used: u64, add: u64) -> bool {
     used <= ISO_MAX_TOTAL_BYTES && add <= ISO_MAX_TOTAL_BYTES - used
 }
 
-pub fn iso_context_origin_ok(context: str, page_url: str) -> bool {
-    if context.len() == 0u64 || context == page_url { return true }
-    let page_origin = origin_from_url(page_url.clone())
-    if page_origin.len() == 0u64 { return false }
-    origin_from_url(context.clone()) == page_origin
+/// A context is valid only if the parent knows it: the document itself or a
+/// stylesheet it served to this child.
+pub fn iso_context_known(contexts: Vec<str>, context: str, page_url: str, base_dir: str) -> bool {
+    if context.len() == 0u64 || context == page_url || context == base_dir { return true }
+    for known in contexts {
+        if known == context { return true }
+    }
+    false
 }
 
 pub fn iso_path_confined(base_dir: str, path: str) -> bool {
     if !iso_local_path_ok(path.clone()) { return false }
     if normalize_path(path.clone()) != path { return false }
-    if base_dir.len() == 0u64 {
+    if base_dir.len() == 0u64 || base_dir == "." {
         return path != ".." && !path.starts_with("../") && !path.starts_with("/")
     }
-    if path_within(base_dir.clone(), path.clone()) { return true }
-    let root = resource_root(base_dir.clone())
-    if root.len() > 0u64 && path_within(root, path.clone()) { return true }
-    if path.starts_with("/") { return false }
-    iso_leading_parents(path) <= iso_leading_parents(base_dir)
+    path_within(base_dir, path)
 }
 
 pub fn iso_max_resource_bytes(kind: u32) -> u64 {
@@ -84,15 +73,15 @@ pub fn iso_send_resource(
     url: str,
     local_path: str,
     bytes: Vec<u8>,
-) -> bool needs { WorkerProcess } {
-    worker_client_send(h, req_id, WorkerIn.Resource {
+) -> bool needs { WorkerProcess, std.sys.Clock } {
+    iso_send_bounded(h, req_id, WorkerIn.Resource {
         req_id,
         kind,
         status,
         url: url.clone(),
         local_path: local_path.clone(),
         bytes: bytes.clone(),
-    })
+    }, ISO_TOTAL_TIMEOUT_MS)
 }
 
 pub fn iso_handle_request(
@@ -104,14 +93,18 @@ pub fn iso_handle_request(
     page_url: str,
     base_dir: str,
     now_secs: u64,
-) -> bool needs { std.sys.Fs, http.Client, WorkerProcess } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
     let h = session.handle
+    session.req_count += 1u64
     if req_id == 0u64 || !iso_kind_valid(kind) || !iso_text_field_ok(reference.clone(), ISO_MAX_REQUEST_URL)
         || context.len() > ISO_MAX_CONTEXT_BYTES {
         return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
     }
-    session.req_count += 1u64
     if !iso_request_count_ok(session.req_count) {
+        return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
+    }
+    if kind != ISO_KIND_FONT && kind != ISO_KIND_FETCH
+        && !iso_context_known(session.contexts.clone(), context.clone(), page_url.clone(), base_dir.clone()) {
         return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
     }
     let maxb = iso_max_resource_bytes(kind)
@@ -199,14 +192,12 @@ pub fn iso_handle_request(
         }
         return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
     } else if is_navigable_url(page_url.clone()) {
-        if !iso_context_origin_ok(context.clone(), page_url.clone()) {
-            return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
-        }
         let ctx = if context.len() > 0u64 && context != page_url { context.clone() } else if session.doc_base_url.len() > 0u64 { session.doc_base_url.clone() } else { page_url.clone() }
         match resolve_nav_strict(ctx, reference.clone()) {
             .Some(resolved) => {
                 if is_navigable_url(resolved.clone()) && !nav_is_tracker_host(resolved.clone())
-                    && agent_origin_allowed(agent_host_from_url(resolved.clone()), session.allowed_origins.clone()) {
+                    && agent_origin_allowed(agent_host_from_url(resolved.clone()), session.allowed_origins.clone())
+                    && iso_request_declared(kind, session.resource_meta.clone(), resolved.clone()) {
                     let (integrity, nonce) = iso_lookup_meta(session.resource_meta.clone(), resolved.clone())
                     if iso_resource_allowed(kind, resolved.clone(), page_url.clone(), csp.clone(), nonce, session.allow_private) {
                         let lp = if kind == ISO_KIND_IMPORT {
@@ -217,8 +208,8 @@ pub fn iso_handle_request(
                         if iso_local_path_ok(lp.clone()) {
                             let cookie = iso_resource_cookie_header(session.jar.clone(), resolved.clone(), page_url.clone(), now_secs)
                             let directive = iso_kind_directive(kind)
-                            let body = fetch_remote_bytes_with_cookie_csp(
-                                resolved.clone(), maxb, cookie, session.allow_private,
+                            let body = fetch_remote_bytes_with_jar_csp(
+                                resolved.clone(), maxb, cookie, session.jar.clone(), now_secs, session.allow_private,
                                 csp.clone(), page_url.clone(), directive,
                             )
                             if body.len() > 0u64 && body.len() <= maxb && iso_sri_allows(integrity, body.clone()) {
@@ -236,18 +227,18 @@ pub fn iso_handle_request(
     } else {
         let ctx = iso_mem_unalias(if context.len() > 0u64 { context.clone() } else { base_dir.clone() })
         let ctx_dir = dir_name(ctx.clone())
-        let root_for = if kind == ISO_KIND_IMPORT || ctx_dir == base_dir { base_dir.clone() } else { resource_root(base_dir.clone()) }
         let path = if kind == ISO_KIND_IMPORT {
             resolve_ref_in(base_dir.clone(), ctx_dir.clone(), reference.clone())
         } else if ctx_dir == base_dir {
             resolve_ref(base_dir.clone(), reference.clone())
         } else {
-            resolve_ref_in(root_for.clone(), ctx_dir.clone(), reference.clone())
+            resolve_ref_in(base_dir.clone(), ctx_dir.clone(), reference.clone())
         }
         let (integrity, nonce) = iso_lookup_meta(session.resource_meta.clone(), reference.clone())
         if iso_path_confined(base_dir.clone(), path.clone())
+            && iso_request_declared(kind, session.resource_meta.clone(), reference.clone())
             && iso_csp_allows_resource(kind, reference.clone(), page_url.clone(), csp.clone(), nonce) {
-            let body = iso_local_read(root_for, path.clone(), maxb)
+            let body = iso_local_read(base_dir.clone(), path.clone(), maxb)
             if body.len() > 0u64 && body.len() <= maxb && iso_sri_allows(integrity, body.clone()) {
                 local_path = path.clone()
                 resp_url = reference.clone()
@@ -261,6 +252,11 @@ pub fn iso_handle_request(
             return iso_send_resource(h, req_id, kind, 1u32, "".clone(), "".clone(), [])
         }
         session.req_bytes += bytes.len()
+        if kind == ISO_KIND_CSS || kind == ISO_KIND_IMPORT {
+            // The child resolves nested references against the response URL
+            // (web documents) or its in-memory copy (local documents).
+            session.contexts.push(if is_navigable_url(page_url.clone()) { resp_url.clone() } else { iso_mem_alias(local_path.clone()) })
+        }
     }
     iso_send_resource(h, req_id, kind, status, resp_url, local_path, bytes)
 }

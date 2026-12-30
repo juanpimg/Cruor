@@ -89,6 +89,13 @@ tools/blood1 check
 
 Guía completa: [`docs/GETTING-STARTED.md`](docs/GETTING-STARTED.md).
 
+## Instalar en Linux
+
+Estado: **pre-alpha**, solo x86_64, sin releases empaquetadas verificadas. Con un
+binario ya compilado, `tools/install.sh ruta/al/cruor` lo instala en `~/.local`
+sin sudo y `tools/uninstall.sh` lo retira conservando el perfil. Requisitos,
+compilación redistribuible y limitaciones: [`packaging/README.md`](packaging/README.md).
+
 ## Visual
 
 ![Render determinista de una página de prueba](docs/images/showcase.png)
