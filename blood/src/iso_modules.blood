@@ -1,0 +1,64 @@
+namespace cruor
+
+// Module graph discovery for the isolated renderer (HTML §8.1.4.2 "fetch a
+// module script graph"). The child asks for each static import; the parent
+// only serves URLs it found itself in the document or in a module it served,
+// and applies CORS to them (HTML §8.1.4.2: module scripts are CORS requests).
+//
+// shortcut: no import maps (bare specifiers stay unresolved) and no dynamic
+// import(), subir when the js module loader can apply them.
+
+/// Meta entry that marks a script URL as a module.
+fn iso_module_key(url: str) -> str { "module:${url}" }
+
+pub fn iso_is_module_url(meta: Vec<(str, str, str)>, url: str) -> bool {
+    let key = iso_module_key(url)
+    for m in meta {
+        if m.0 == key { return true }
+    }
+    false
+}
+
+/// Absolute http(s) targets of the static imports in `source`, resolved
+/// against `base` exactly as the module loader builds its keys.
+pub fn iso_import_urls(source: str, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !source.contains("import") && !source.contains("export") { return out }
+    for spec in module_source_specs(source) {
+        // HTML §8.1.6.2: a bare specifier is not a URL without an import map.
+        if !(spec.starts_with("/") || spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("http://") || spec.starts_with("https://")) { continue }
+        let target = module_specifier_resolve(base, spec)
+        if target.starts_with("http://") || target.starts_with("https://") { out.push(target) }
+    }
+    out
+}
+
+/// Imports of the document's inline module scripts.
+pub fn iso_inline_module_imports(d: Dom, base: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.len() {
+        if d.kind(i) != .Element || std.text.ascii_lower_str(d.tag(i)) != "script" || d.has_attr(i, "src") { continue }
+        if std.text.ascii_lower_str((d.attr(i, "type") ?? "").trim()) != "module" { continue }
+        for target in iso_import_urls(iso_node_text(d.clone(), i), base.clone()) { out.push(target.clone()) }
+    }
+    out
+}
+
+/// Declares `url` as a requestable module.
+pub fn iso_declare_module(mut meta: Vec<(str, str, str)>, url: str) {
+    meta.push((url.clone(), "".clone(), "".clone()))
+    meta.push((iso_module_key(url), "".clone(), "".clone()))
+}
+
+/// Declares the imports of a module body the parent is about to serve.
+pub fn iso_declare_imports(mut meta: Vec<(str, str, str)>, url: str, body: Vec<u8>) {
+    let source: str = try { std.text.from_utf8(body)? } catch { std.Malformed { .. } => return }
+    for target in iso_import_urls(source, url) {
+        if !iso_is_module_url(meta.clone(), target.clone()) { iso_declare_module(mut meta, target) }
+    }
+}
+
+/// Fetch §3.2 CORS check for a credential-less module response.
+pub fn iso_module_cors_ok(page_origin: str, url: str, allow_origin: str) -> bool {
+    origin_from_url(url) == page_origin || allow_origin == "*" || allow_origin == page_origin
+}

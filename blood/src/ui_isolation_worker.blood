@@ -56,7 +56,7 @@ pub fn iso_lower_ascii(s: str) -> str {
     out
 }
 
-fn iso_is_http_url(s: str) -> bool {
+pub fn iso_is_http_url(s: str) -> bool {
     let r = s.trim()
     r.starts_with("http://") || r.starts_with("https://")
 }
@@ -111,7 +111,7 @@ fn iso_push_ref(mut out: Vec<(u32, str, str)>, kind: u32, context: str, referenc
 }
 
 /// Scans CSS text for `@import` and `url(...)` references and appends requests.
-fn iso_scan_css(css: str, context: str, mut out: Vec<(u32, str, str)>) {
+pub fn iso_scan_css(css: str, context: str, mut out: Vec<(u32, str, str)>) {
     let i: u64 = 0
     while i < css.len() {
         if css.byte(i) == 64u8 && iso_match_at(css, i, "@import") {
@@ -137,7 +137,7 @@ fn iso_scan_css(css: str, context: str, mut out: Vec<(u32, str, str)>) {
     }
 }
 
-fn iso_node_text(d: Dom, node: u64) -> str {
+pub fn iso_node_text(d: Dom, node: u64) -> str {
     let text = ""
     for i in 0..d.child_count(node) {
         let ch = d.child(node, i)
@@ -165,12 +165,23 @@ fn iso_collect_dom(d: Dom, page_url: str) -> Vec<(u32, str, str)> {
         } else if tag == "script" {
             iso_push_ref(mut out, ISO_KIND_SCRIPT, page_url.clone(), d.attr(i, "src") ?? "")
         } else if tag == "style" {
-            iso_scan_css(iso_node_text(d, i), page_url.clone(), mut out)
+            iso_scan_css_in_use(iso_node_text(d, i), page_url.clone(), d.clone(), mut out)
         }
         match d.attr(i, "style") {
             .Some(s) => iso_scan_css(s, page_url.clone(), mut out),
             .None => {},
         }
+    }
+    for target in iso_inline_module_imports(d.clone(), resolve_doc_base(page_url.clone(), first_base_href(d))) {
+        out.push((ISO_KIND_SCRIPT, page_url.clone(), target.clone()))
+    }
+    out
+}
+
+fn iso_inline_sheets(d: Dom, page_url: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..d.len() {
+        if d.kind(i) == .Element && iso_lower_ascii(d.tag(i)) == "style" { out.push((iso_node_text(d, i), page_url.clone())) }
     }
     out
 }
@@ -310,66 +321,11 @@ fn iso_worker_load(
         for slot in 0..ISO_FONT_SLOTS {
             queue.push((ISO_KIND_FONT, "".clone(), "${slot}".clone()))
         }
-        let dom_q = iso_collect_dom(d, url.clone())
+        let dom_q = iso_collect_dom(d.clone(), url.clone())
         for q in dom_q { queue.push(q.clone()) }
-        let seen = Map.new<str, bool>()
-        let externals: Vec<(str, str)> = []
-        let resources: Vec<(str, Vec<u8>)> = []
-        let requests: u64 = 0u64
-        let total_bytes: u64 = 0u64
-        let idx: u64 = 0u64
-        while idx < queue.len() && requests < ISO_MAX_REQUESTS {
-            let (kind, context, reference) = queue[idx].clone()
-            idx += 1u64
-            if reference.len() == 0 { continue }
-            let key = "${kind}|${context}|${reference}"
-            if seen.contains(key.clone()) { continue }
-            seen.insert(key.clone(), true)
-            requests += 1u64
-            let req_id = requests
-            let wire = sandbox_frame_encode_out(req_id, WorkerOut.Request {
-                req_id,
-                kind,
-                context: context.clone(),
-                url: reference.clone(),
-            })
-            if !worker_send_wire(WORKER_CHILD_FD, wire) { continue }
-            match iso_wait_resource(req_id) {
-                .Some(WorkerIn.Resource { req_id: _, kind: rkind, status, url: rurl, local_path, bytes }) => {
-                    if rkind != kind || status != 0u32 { continue }
-                    if bytes.len() == 0u64 || bytes.len() > ISO_MAX_RESOURCE_BYTES { continue }
-                    if total_bytes + bytes.len() > ISO_MAX_TOTAL_BYTES { break }
-                    total_bytes += bytes.len()
-                    let write_path = iso_mem_alias(local_path.clone())
-                    if !iso_mem_write(write_path.clone(), bytes.clone()) { continue }
-                    resources.push((write_path.clone(), bytes.clone()))
-                    if kind == ISO_KIND_SCRIPT {
-                        let text = match frame_try_from_utf8(bytes) {
-                            .Some(t) => t,
-                            .None => continue,
-                        }
-                        let ext_key = if iso_is_http_url(url.clone()) {
-                            if rurl.len() > 0u64 { rurl.clone() } else { reference.clone() }
-                        } else {
-                            reference.clone()
-                        }
-                        externals.push((ext_key, text))
-                    } else if kind == ISO_KIND_CSS || kind == ISO_KIND_IMPORT {
-                        let css = match frame_try_from_utf8(bytes) {
-                            .Some(t) => t,
-                            .None => continue,
-                        }
-                        let next_ctx = if iso_is_http_url(url.clone()) {
-                            if rurl.len() > 0u64 { rurl.clone() } else { context.clone() }
-                        } else {
-                            write_path.clone()
-                        }
-                        iso_scan_css(css, next_ctx, mut queue)
-                    }
-                }
-                _ => {},
-            }
-        }
+        let got = IsoFetched { seen: Map.new<str, bool>() }
+        iso_fetch_queue(queue, d.clone(), url.clone(), mut got)
+        let externals = got.externals.clone()
         let init_script = if storage.len() > 0u64 {
             "__cruor_import_storage(${iso_json_quote(storage.clone())}); __cruor_storage_mark_saved();".clone()
         } else { "".clone() }
@@ -378,7 +334,14 @@ fn iso_worker_load(
             html, w, render_base.clone(), now_ms, externals, init_script, csp, url.clone(),
         )
         let settled = iso_worker_fetch_pump(mut sh, url.clone())
-        let rendered = if settled > 0u64 {
+        // Rules that only match what scripts added: fetch their images now.
+        let late: Vec<(u32, str, str)> = []
+        for (css, context) in got.sheets.clone() { iso_scan_css_in_use(css, context, sh.ix.dom.clone(), mut late) }
+        for (css, context) in iso_inline_sheets(sh.ix.dom.clone(), url.clone()) { iso_scan_css_in_use(css, context, sh.ix.dom.clone(), mut late) }
+        let before = got.resources.len()
+        iso_fetch_queue(late, sh.ix.dom.clone(), url.clone(), mut got)
+        let resources = got.resources.clone()
+        let rendered = if settled > 0u64 || resources.len() > before {
             finish_render(sh.ix.dom.clone(), w, render_base.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone())
         } else {
             rendered0
