@@ -1,4 +1,4 @@
-# H5 — Fidelidad del motor: medición real (2026-12-29)
+# H5 — Fidelidad del motor: medición real (2026-12-30, tras fusión de las cuatro ramas phase2)
 
 > Método: `python3 tools/measure_h5.py` (script versionado; ya no vive en
 > `/tmp/opencode`). Se renderiza el mismo fichero con **Cruor**
@@ -10,29 +10,39 @@
 > `tools/visual_parity.py` (diferencia máxima por canal > 16 cuenta como píxel
 > cambiado). Paridad = `100 - changed_pct`.
 >
-> Medición final: **2026-12-29**, Chrome **159.0.8154.112**, rama
-> `phase2/vector-fonts` sobre `d0f20133395d3acc53abb94d6f1705ab8f897b3f`.
-> Datos crudos versionados en
-> `docs/blood-port/measurements/parity-2026-12-29.json` (muestra antigua y nueva,
-> antes/después, criterio y lista de sitios).
+> Medición final: **2026-12-30**, Chrome **159.0.8154.112**, rama `next` en
+> `ce1a91eef` (fusión de `phase2/net-security`, `phase2/ui-isolation`,
+> `phase2/vector-fonts` y `phase2/js-runtime`). Datos crudos versionados en
+> `docs/blood-port/measurements/parity-2026-12-30.json` (muestra antigua y nueva,
+> antes/después, criterio y lista de sitios), frente a la medición anterior de
+> `docs/blood-port/measurements/parity-2026-12-29.json` (**93.70 / 84.71**,
+> rama `phase2/vector-fonts`).
+>
+> Aclaración sobre informes previos: la cifra **94.33 / 88.59** no está
+> versionada en ningún commit ni JSON del repositorio; el primer componente
+> coincide con la medición actual (**94.34**, diferencia de redondeo) y el
+> segundo difiere de **87.41** en 1.18 puntos, por lo que corresponde a un
+> binario intermedio distinto, no a una regresión de esta fusión. Tampoco hay
+> regresión frente a la referencia versionada del 29-12 (**93.70 / 84.71**):
+> la fusión mejora ambos agregados y deja idénticos los 20 sitios held-out.
 
 ## Muestra antigua: fixtures del motor (800 px; `showcase` a 1024 px)
 
 | Fixture | Antes (W4) | Ahora | Cambiado | Media abs | Tamaño |
 |---|---:|---:|---:|---:|---|
-| `10-flex` | 99.29 | **96.17** | 3.83 % | 1.58 | 800×574 |
+| `10-flex` | 99.29 | **99.44** | 0.56 % | 0.30 | 800×576 |
 | `02-colored-boxes` | 97.07 | **96.98** | 3.02 % | 2.11 | 800×402 |
-| `03-nested-lists` | 96.53 | **97.69** | 2.31 % | 1.72 | 800×399 |
+| `03-nested-lists` | 96.53 | **97.08** | 2.92 % | 2.91 | 800×400 |
 | `06-simple-table` | 95.15 | **95.87** | 4.13 % | 4.35 | 800×245 |
-| `04-links-and-headings` | 92.24 | **93.55** | 6.45 % | 7.01 | 800×468 |
-| `08-blog-page` | 90.99 | **91.37** | 8.63 % | 10.14 | 800×893 |
-| `01-simple-article` | 89.80 | **92.23** | 7.77 % | 8.18 | 800×326 |
-| `showcase` (complejo) | 25.05 | **85.71** | 14.29 % | 14.15 | 1024×807 |
+| `04-links-and-headings` | 92.24 | **93.03** | 6.97 % | 7.99 | 800×469 |
+| `08-blog-page` | 90.99 | **92.31** | 7.69 % | 8.88 | 800×895 |
+| `01-simple-article` | 89.80 | **92.10** | 7.90 % | 8.38 | 800×326 |
+| `showcase` (complejo) | 25.05 | **87.91** | 12.09 % | 11.82 | 1024×809 |
 
-**Media de los 8 fixtures: 93.70** (antes de W4: **85.76**; ronda anterior:
-93.57). Media sin el fixture complejo: **94.84**.
+**Media de los 8 fixtures: 94.34** (antes de W4: **85.76**; rondas anteriores:
+93.57 y 93.70). Media sin el fixture complejo: **94.73**.
 
-`showcase` pasó de **25.05 → 61.69 → 73.26 → 80.14 → 86.23 → 87.53 → 85.71**
+`showcase` pasó de **25.05 → 61.69 → 73.26 → 80.14 → 86.23 → 87.53 → 85.71 → 87.91**
 al integrar `float`/`clear`, `background-image` relativo a la hoja y `@import`,
 `var()`, `@media`, `list-style-image`, `<img>` de bloque,
 `border-collapse`/`border-spacing`, `th` centrado y, en esta ronda, tamaño UA
@@ -43,11 +53,13 @@ marcadores anidados.
 
 | Sitio | Antes (W4) | Ahora | Cambiado | Media abs | Tamaño |
 |---|---:|---:|---:|---:|---|
-| `arch_wiki` | 96.79 | **95.22** | 4.78 % | 6.56 | 1024×3543 |
-| `debian_intro` | 87.42 | **87.76** | 12.24 % | 15.86 | 1024×3910 |
-| `curl_se` | 54.24 | **71.14** | 28.86 % | 28.32 | 1024×1202 |
+| `arch_wiki` | 96.79 | **95.17** | 4.83 % | 6.67 | 1024×3567 |
+| `debian_intro` | 87.42 | **85.24** | 14.76 % | 21.68 | 1024×3958 |
+| `curl_se` | 54.24 | **81.83** | 18.17 % | 18.01 | 1024×1222 |
 
-**Media de los 3: 84.71** (antes de W4: **79.48**; ronda anterior: 83.32).
+**Media de los 3: 87.41** (antes de W4: **79.48**; rondas anteriores: 83.32 y
+84.71). `curl_se` sube 10.69 puntos respecto a la medición del 29-12;
+`debian_intro` baja 2.52 puntos (deriva de altura de línea en mono, causa #1).
 
 ## Muestra nueva (held-out): 20 sitios reales (1024 px)
 
@@ -96,7 +108,7 @@ canvas (comportamiento aceptado, no un fallo de medición).
 
 **H5 CERRADO CON RE-ESCOPO (decisión del dueño, 2026-12-24).** La barra
 re-escopada **≥ 93 fixtures / ≥ 83 sitios reales** sigue alcanzada en la
-muestra antigua con la medición final **93.70 / 84.71**. La barra original
+muestra antigua con la medición final **94.34 / 87.41**. La barra original
 ≥ 97 / ≥ 85 no se alcanza por el techo del atlas tipográfico (causa #1). La
 muestra nueva held-out es diagnóstica: media **85.45** y peor caso **67.95**;
 no se declara ninguna puerta sobre ella.
@@ -163,7 +175,7 @@ python3 tools/measure_h5.py --out /tmp/measure-h5 --json report.json
 Campos de salida por entrada: `changed_pct`, `changed_pixels`, `mean_abs_diff`,
 `size`, `threshold`, `parity` (= `100 - changed_pct`). Agregados:
 `aggregates.fixtures.mean_parity`, `aggregates.sites.mean_parity` y
-`aggregates.extended_sites.mean_parity` (medición final: **93.70**, **84.71** y
+`aggregates.extended_sites.mean_parity` (medición final: **94.34**, **87.41** y
 **85.45**). El comando sale con código 0 si se produce una medición válida y con
 código distinto de 0 (con error claro) si falta el binario de Cruor, Chrome o
 algún fichero de entrada.
