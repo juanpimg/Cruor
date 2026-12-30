@@ -41,6 +41,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <linux/sched.h>
 #include <sys/types.h>
 #include "sandbox_linux.h"
 #ifdef __linux__
@@ -51,13 +53,11 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <signal.h>
 #include <linux/landlock.h>
-#include <linux/seccomp.h>
-#include <linux/filter.h>
-#include <linux/audit.h>
 #endif
 
 #ifndef SYS_landlock_create_ruleset
@@ -100,42 +100,6 @@
 #ifndef PR_SET_NO_NEW_PRIVS
 #define PR_SET_NO_NEW_PRIVS 38
 #endif
-#ifndef SYS_seccomp
-# if defined(__x86_64__)
-#  define SYS_seccomp 317
-# elif defined(__aarch64__)
-#  define SYS_seccomp 277
-# endif
-#endif
-#ifndef SECCOMP_SET_MODE_FILTER
-#define SECCOMP_SET_MODE_FILTER 1
-#endif
-#ifndef SECCOMP_FILTER_FLAG_TSYNC
-#define SECCOMP_FILTER_FLAG_TSYNC 1
-#endif
-#ifndef SECCOMP_RET_KILL_PROCESS
-# ifdef SECCOMP_RET_KILL_THREAD
-#  define SECCOMP_RET_KILL_PROCESS SECCOMP_RET_KILL_THREAD
-# else
-#  define SECCOMP_RET_KILL_PROCESS 0x00000000U /* SECCOMP_RET_KILL */
-# endif
-#endif
-#ifndef SECCOMP_RET_ERRNO
-#define SECCOMP_RET_ERRNO 0x00050000U
-#endif
-#ifndef AUDIT_ARCH_X86_64
-#define AUDIT_ARCH_X86_64 0xC000003EU
-#endif
-#ifndef AUDIT_ARCH_AARCH64
-#define AUDIT_ARCH_AARCH64 0xC00000B7U
-#endif
-#ifndef TCGETS
-#define TCGETS 0x5401U
-#endif
-#ifndef TIOCGWINSZ
-#define TIOCGWINSZ 0x5413U
-#endif
-
 uint64_t blood_cruor_landlock_version(void) {
     long v = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     return v > 0 ? (uint64_t)v : 0u;
@@ -184,182 +148,8 @@ static int create_ruleset(uint64_t handled_access_fs, int deny_net, uint64_t abi
     return (int)syscall(SYS_landlock_create_ruleset, &attr, size, 0);
 }
 
-/* --- WP P0.5: process hardening (prctl(2), setrlimit(2), seccomp(2)) ------ */
-
-#if defined(__x86_64__) || defined(__aarch64__)
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "Cruor seccomp-BPF filter assumes little-endian AUDIT_ARCH_*"
-#endif
-
-#ifdef __x86_64__
-#define CRUOR_SECCOMP_ARCH AUDIT_ARCH_X86_64
-#define CRUOR_NR(x86, arm) (x86)
-#else
-#define CRUOR_SECCOMP_ARCH AUDIT_ARCH_AARCH64
-#define CRUOR_NR(x86, arm) (arm)
-#endif
-
-#define CRUOR_NR_NONE 0xFFFFFFFFU
-#define CRUOR_NR_LEN(a) (sizeof(a) / sizeof((a)[0]))
-#define CRUOR_BPF_MAX 160U
-
-struct cruor_nr_pair { uint32_t x86; uint32_t arm; };
-
-static uint32_t cruor_nr(struct cruor_nr_pair p) {
-    return CRUOR_NR(p.x86, p.arm);
-}
-
-/* Syscall numbers from <asm/unistd_64.h> (x86_64) and
- * <asm-generic/unistd.h> (aarch64). Only what the headless renderer needs:
- * file I/O, memory, signals, clocks, entropy and process bookkeeping.
- * fork/vfork/clone/clone3/ptrace/unshare/execve/mount/kexec are absent.
- * kill/tgkill/prlimit64/fcntl are filtered by argument below, not listed here.
- * // shortcut: allowlist headless-only, subir con P0.7 proceso por documento.
- */
-static const struct cruor_nr_pair cruor_base_nrs[] = {
-    {0, 63}, {1, 64}, {3, 57}, {7, CRUOR_NR_NONE}, {5, 80}, {8, 62}, {9, 222}, {10, 226},
-    {11, 215}, {12, 214}, {13, 134}, {14, 135}, {15, 139}, {17, 67},
-    {18, 68}, {19, 65}, {20, 66}, {24, 124}, {25, 216}, {28, 233},
-    {32, 23}, {33, 24}, {35, 101}, {39, 172}, {44, 206}, {45, 207},
-    {60, 93}, {63, 160}, {74, 82}, {75, 83}, {79, 17},
-    {89, 78}, {95, 166},
-    {96, 169}, {98, 165}, {99, 179}, {102, 174}, {104, 176}, {107, 175},
-    {108, 177}, {110, 173}, {131, 132}, {137, 43}, {138, 44}, {157, 167},
-    {158, CRUOR_NR_NONE}, {186, 178}, {202, 98}, {204, 123}, {217, 61},
-    {218, 96}, {228, 113}, {229, 114}, {230, 115}, {231, 94}, {232, 22},
-    {233, 21}, {257, 56}, {262, 79}, {264, 38}, {267, 78},
-    {269, 48}, {270, 72}, {271, 73}, {273, 99}, {281, 22}, {291, 20},
-    {292, 24}, {293, 59}, {316, 276}, {318, 278}, {332, 291},
-    {334, 293}, {437, 437}, {439, 439},
-};
-
-/* Network syscalls: allowed as-is with allow_network != 0, rejected with
- * EACCES when the policy denies network (defense in depth over Landlock).
- * sendto/recvfrom stay in the base allowlist because glibc implements
- * send(2)/recv(2) with them for the inherited AF_UNIX worker socket; socket
- * creation, connect, bind, listen, accept and socketpair remain denied, so no
- * new network channel can be opened. */
-static const struct cruor_nr_pair cruor_net_nrs[] = {
-    {41, 198}, {42, 203}, {48, 210}, {49, 200},
-    {50, 201}, {51, 204}, {52, 205}, {53, 199}, {54, 208}, {55, 209},
-    {288, 242},
-};
-
-/* Installs a deny-by-default classic BPF filter (seccomp(2),
- * SECCOMP_SET_MODE_FILTER). Non-matching AUDIT_ARCH_* or any syscall outside
- * the allowlist is killed with SECCOMP_RET_KILL_PROCESS (SIGSYS, uncatchable).
- * kill/tgkill/prlimit64 only reach the sandboxed process itself and fcntl may
- * not hand signal ownership to another process; both fail with EPERM.
- * // shortcut: ioctl(2) solo TCGETS/TIOCGWINSZ con argumento alto 0; subir si
- * el headless necesita más ioctls.
- * // shortcut: x32 ABI queda fuera por comparación exacta de nr; subir si se
- * compila un binario x32.
- */
-static int64_t cruor_install_seccomp(uint64_t allow_network) {
-    uint32_t base_n = 0, net_n = 0;
-    for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_base_nrs); i++) {
-        if (cruor_nr(cruor_base_nrs[i]) != CRUOR_NR_NONE) base_n++;
-    }
-    for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
-        net_n++;
-    }
-    uint32_t allow_checks = base_n + (allow_network != 0u ? net_n : 0u);
-    uint32_t net_checks = allow_network == 0u ? net_n : 0u;
-    uint32_t check0 = 4u;
-    /* kill, tgkill, prlimit64, fcntl, ioctl */
-    uint32_t arg_check = check0 + allow_checks + net_checks;
-    uint32_t ioctl_block = arg_check + 5u;
-    uint32_t pid_block = ioctl_block + 5u;    /* 2: load pid, == self */
-    uint32_t rlimit_block = pid_block + 2u;   /* 3: load pid, == 0 or self */
-    uint32_t fcntl_block = rlimit_block + 3u; /* 3: load cmd, != F_SETOWN[_EX] */
-    uint32_t deny_idx = fcntl_block + 3u;
-    uint32_t eperm_idx = deny_idx + 1u;
-    uint32_t net_errno_idx = eperm_idx + 1u;
-    uint32_t allow_idx = net_errno_idx + (net_checks > 0u ? 1u : 0u);
-    uint32_t total = allow_idx + 1u;
-    if (total > CRUOR_BPF_MAX || allow_idx > 255u) return CRUOR_HARDEN_ERR_SECCOMP;
-
-    struct sock_filter prog[CRUOR_BPF_MAX];
-    uint32_t n = 0;
-    /* Target-based JEQ emitter: avoids unspecified evaluation order between
-     * `prog[n++]` and a jump offset computed from `n`. Target 0 = fall through. */
-#define CRUOR_EQ_TO(k, on_true, on_false) do { \
-    uint32_t at = n++; \
-    uint8_t jt = (uint8_t)((on_true) != 0u ? (on_true) - (at + 1u) : 0u); \
-    uint8_t jf = (uint8_t)((on_false) != 0u ? (on_false) - (at + 1u) : 0u); \
-    prog[at] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(k), jt, jf); \
-} while (0)
-    /* seccomp_data.arch / .nr from <linux/seccomp.h>; SECCOMP_RET_KILL_PROCESS
-     * on arch mismatch (also rejects x32 via AUDIT_ARCH_* mismatch). */
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch));
-    CRUOR_EQ_TO(CRUOR_SECCOMP_ARCH, 3u, 2u);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_KILL_PROCESS);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
-
-    for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_base_nrs); i++) {
-        uint32_t nr = cruor_nr(cruor_base_nrs[i]);
-        if (nr == CRUOR_NR_NONE) continue;
-        CRUOR_EQ_TO(nr, allow_idx, 0u);
-    }
-    if (allow_network != 0u) {
-        for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
-            CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), allow_idx, 0u);
-        }
-    } else {
-        for (uint32_t i = 0; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
-            CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), net_errno_idx, 0u);
-        }
-    }
-    /* ioctl(2): check the high half of args[2] is zero and the request is
-     * read-only terminal/winsize (TCGETS/TIOCGWINSZ, asm-generic/ioctls.h). */
-    uint32_t self = (uint32_t)getpid();
-    uint32_t args0 = (uint32_t)offsetof(struct seccomp_data, args);
-    uint32_t args1 = args0 + sizeof(uint64_t);
-    CRUOR_EQ_TO(CRUOR_NR(62, 129), pid_block, 0u);
-    CRUOR_EQ_TO(CRUOR_NR(234, 131), pid_block, 0u);
-    CRUOR_EQ_TO(CRUOR_NR(302, 261), rlimit_block, 0u);
-    CRUOR_EQ_TO(CRUOR_NR(72, 25), fcntl_block, 0u);
-    /* Anything that is not ioctl(2) here is outside the allowlist. */
-    CRUOR_EQ_TO(CRUOR_NR(16, 29), ioctl_block, deny_idx);
-    uint32_t args2 = (uint32_t)offsetof(struct seccomp_data, args) + 2u * sizeof(uint64_t);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2 + 4u);
-    CRUOR_EQ_TO(0u, 0u, deny_idx);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2);
-    CRUOR_EQ_TO((uint32_t)TCGETS, allow_idx, 0u);
-    CRUOR_EQ_TO((uint32_t)TIOCGWINSZ, allow_idx, deny_idx);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
-    CRUOR_EQ_TO(self, allow_idx, eperm_idx);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
-    CRUOR_EQ_TO(0u, allow_idx, 0u);
-    CRUOR_EQ_TO(self, allow_idx, eperm_idx);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
-    CRUOR_EQ_TO((uint32_t)F_SETOWN, eperm_idx, 0u);
-    CRUOR_EQ_TO((uint32_t)F_SETOWN_EX, eperm_idx, allow_idx);
-#undef CRUOR_EQ_TO
-
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_KILL_PROCESS);
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EPERM);
-    if (net_checks > 0u) {
-        prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EACCES);
-    }
-    prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_ALLOW);
-    if (n != total) return CRUOR_HARDEN_ERR_SECCOMP;
-
-    struct sock_fprog fp;
-    memset(&fp, 0, sizeof fp);
-    fp.len = (unsigned short)n;
-    fp.filter = prog;
-    unsigned long flags = 0;
-#ifdef SECCOMP_FILTER_FLAG_TSYNC
-    /* Sync to any existing threads (headless is single-threaded at apply time);
-     * kernels < 3.17 reject TSYNC with EINVAL and fail closed. */
-    flags = SECCOMP_FILTER_FLAG_TSYNC;
-#endif
-    /* no_new_privs is required by seccomp(2) without CAP_SYS_ADMIN. */
-    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &fp) == 0
-        ? CRUOR_HARDEN_OK : CRUOR_HARDEN_ERR_SECCOMP;
-}
-#endif /* __x86_64__ || __aarch64__ */
+/* --- WP P0.5: process hardening (prctl(2), setrlimit(2), seccomp(2)) ------
+ * The seccomp-BPF allowlist and SIGSYS logger live in sandbox_seccomp.c. */
 
 int64_t blood_cruor_sandbox_harden_process(
     uint64_t as_limit_bytes,
@@ -396,13 +186,7 @@ int64_t blood_cruor_sandbox_harden_process(
     lim.rlim_max = 0;
     if (setrlimit(RLIMIT_CORE, &lim) != 0) return CRUOR_HARDEN_ERR_RLIMIT;
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return CRUOR_HARDEN_ERR_PRCTL;
-#if defined(__x86_64__) || defined(__aarch64__)
-    return cruor_install_seccomp(allow_network);
-#else
-    /* // shortcut: seccomp solo x86_64/aarch64, subir al añadir 32-bit/riscv64. */
-    (void)allow_network;
-    return CRUOR_HARDEN_ERR_ARCH;
-#endif
+    return blood_cruor_install_sandbox_seccomp(allow_network);
 }
 
 /* Returns 1 (fs+net enforced), 2 (fs only), 0 (unavailable),
@@ -440,6 +224,14 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
         memset(&pb, 0, sizeof pb);
         pb.allowed_access = access_for(flags, abi) & handled;
         pb.parent_fd = fd;
+        /* A rule on a single file may only carry file rights (else EINVAL). */
+        struct stat info;
+        if (fstat(fd, &info) == 0 && !S_ISDIR(info.st_mode)) {
+            uint64_t file_rights = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                   LANDLOCK_ACCESS_FS_READ_FILE;
+            if (abi >= 3) file_rights |= LANDLOCK_ACCESS_FS_TRUNCATE;
+            pb.allowed_access &= file_rights;
+        }
         long rc = syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
         close(fd);
         if (rc < 0) { close(ruleset); return -1; }

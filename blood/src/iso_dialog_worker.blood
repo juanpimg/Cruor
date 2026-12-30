@@ -1,0 +1,70 @@
+namespace cruor
+
+// Child side of page dialogs. Script execution is pure (network, storage and
+// painting happen afterwards from its result), so the child runs it on a copy,
+// blocks for the answer when it asks something, and re-runs from the original
+// state with the answers so far. Only the last run is kept.
+
+// shortcut: 8 dialogs per run inside the child (the parent shows 4), raise
+// together with ISO_DIALOGS_PER_GESTURE.
+pub const ISO_DIALOG_REPLAYS: u64 = 8u64
+
+pub struct DialogGate {
+    pub answers: str = "",
+    pub asked: u64 = 0u64,
+    pub mute: bool = false,
+}
+
+/// Script that must run before the attempt so dialogs replay their answers.
+pub fn iso_dialog_arm(gate: DialogGate) -> str {
+    "__cruor_answers = [${gate.answers}]; __cruor_answer_at = 0; __cruor_ask = ''; __cruor_mute = ${gate.mute};".clone()
+}
+
+/// Asks the parent about the dialog the attempt stopped on. Returns true when
+/// the attempt must be thrown away and run again.
+pub fn iso_dialog_resolve(mut sh: ScriptHost, mut gate: DialogGate) -> bool needs { WorkerProcess } {
+    if gate.mute { return false }
+    let ask = sh.ix.eval_str_expr("__cruor_ask")
+    let sep = ask.find("\u{1}") ?? ask.len()
+    if sep >= ask.len() { return false }
+    let kind = ask[0u64..sep].clone()
+    let text = ask[sep + 1u64..ask.len()].clone()
+    gate.asked += 1u64
+    let req_id = 0x50000000u64 + gate.asked
+    let wire = sandbox_frame_encode_out(req_id, WorkerOut.Request { req_id, kind: ISO_KIND_DIALOG, context: kind.clone(), url: text })
+    if !worker_send_wire(WORKER_CHILD_FD, wire) { return false }
+    match iso_wait_resource(req_id, true) {
+        .Some(WorkerIn.Resource { req_id: _, kind: _, status, url: _, local_path: _, bytes }) => {
+            if status == DIALOG_MUTED {
+                gate.mute = true
+            } else {
+                let ok = status == DIALOG_ANSWERED
+                let literal = if kind == "confirm" {
+                    if ok { "true".clone() } else { "false".clone() }
+                } else if kind == "prompt" && ok {
+                    iso_json_quote(frame_try_from_utf8(bytes) ?? "".clone())
+                } else {
+                    "null".clone()
+                }
+                if gate.answers.len() > 0u64 { gate.answers.push(",") }
+                gate.answers.push(literal)
+            }
+        }
+        _ => { gate.mute = true }
+    }
+    if gate.asked >= ISO_DIALOG_REPLAYS { gate.mute = true }
+    true
+}
+
+/// Runs one script (a fetch continuation) with blocking dialogs.
+pub fn iso_run_asking(mut sh: ScriptHost, source: str) needs { WorkerProcess } {
+    let gate = DialogGate {}
+    let again = true
+    while again {
+        let attempt = sh.clone()
+        let _ = attempt.ix.run_source(iso_dialog_arm(gate))
+        let _ = attempt.ix.run_source(source.clone())
+        again = iso_dialog_resolve(mut attempt, mut gate)
+        if !again { sh = attempt }
+    }
+}

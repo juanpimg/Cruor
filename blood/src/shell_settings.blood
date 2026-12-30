@@ -1,0 +1,203 @@
+namespace cruor
+
+// Settings (search engine, home page, download folder), clearing of browsing
+// data and private mode. Private mode empties `data_dir`, which every
+// persistence path treats as "write nothing".
+
+pub const SEARCH_ENGINES: u64 = 4u64
+const DDG_PREFIX: str = "https://html.duckduckgo.com/html/?q="
+
+@derive(Eq)
+pub struct Settings {
+    pub engine: u64 = 0u64,
+    pub home_url: str = "",
+    pub download_dir: str = "",
+}
+
+/// State parked while a private session runs.
+pub struct PrivateSaved {
+    pub data_dir: str,
+    pub jar: CookieJar,
+    pub cache: Vec<CacheEntry>,
+    pub shell: Option<ShellState>,
+    pub tab_pages: Vec<Option<TabSnapshot>>,
+    pub bookmarks: Vec<Bookmark>,
+    /// First download id that belongs to the private session.
+    pub first_download: u64,
+}
+
+pub fn search_engine_name(engine: u64) -> str {
+    if engine == 1u64 { "Google".clone() }
+    else if engine == 2u64 { "Bing".clone() }
+    else if engine == 3u64 { "Brave".clone() }
+    else { "DuckDuckGo".clone() }
+}
+
+/// Omnibox resolution using the chosen search engine for non-URL input.
+pub fn resolve_with_engine(raw: str, engine: u64) -> str {
+    let out = resolve_omnibox_input(raw)
+    if !out.starts_with(DDG_PREFIX) || raw.trim().starts_with(DDG_PREFIX) { return out }
+    let query = out[DDG_PREFIX.len()..out.len()].clone()
+    if engine == 1u64 { "https://www.google.com/search?q=${query}".clone() }
+    else if engine == 2u64 { "https://www.bing.com/search?q=${query}".clone() }
+    else if engine == 3u64 { "https://search.brave.com/search?q=${query}".clone() }
+    else { out }
+}
+
+pub fn settings_serialize(c: Settings) -> str {
+    let home = c.home_url.replace("\n", "").replace("\t", "")
+    let dir = c.download_dir.replace("\n", "").replace("\t", "")
+    "cruor-settings-1\nengine\t${c.engine}\nhome\t${home}\ndownloads\t${dir}\n".clone()
+}
+
+pub fn settings_parse(raw: str) -> Settings {
+    let c = Settings {}
+    let lines = raw.split("\n")
+    if lines.len() == 0u64 || lines[0].trim() != "cruor-settings-1" { return c }
+    for line in lines {
+        let parts = line.split("\t")
+        if parts.len() < 2u64 { continue }
+        let value = parts[1].trim().clone()
+        if parts[0] == "engine" {
+            let n = std.num.parse_u64(value) ?? 0u64
+            c.engine = if n < SEARCH_ENGINES { n } else { 0u64 }
+        } else if parts[0] == "home" {
+            c.home_url = value
+        } else if parts[0] == "downloads" && disk_safe_abs_dir(value.clone()) {
+            c.download_dir = value
+        }
+    }
+    c
+}
+
+fn settings_path(data_dir: str) -> str {
+    "${data_dir}/settings.tsv".clone()
+}
+
+pub fn settings_load(data_dir: str) -> Settings needs { std.sys.Fs } {
+    if data_dir.len() == 0u64 { return Settings {} }
+    let raw = try { std.sys.Fs.read_text(settings_path(data_dir))? } catch { _ => "".clone() }
+    settings_parse(raw)
+}
+
+pub fn settings_persist(mut s: State) needs { std.sys.Fs } {
+    if s.data_dir.len() == 0u64 {
+        s.status = "private: settings apply to this session only".clone()
+        return
+    }
+    let dir = s.data_dir.clone()
+    let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.write(settings_path(dir), std.bytes.of_str(settings_serialize(s.extras.settings.clone())))?; true } catch { _ => false }
+}
+
+pub fn settings_apply_drafts(mut s: State) needs { std.sys.Fs } {
+    let home = s.extras.home_draft.trim().clone()
+    s.extras.settings.home_url = if home.len() == 0u64 { "".clone() } else { resolve_with_engine(home, s.extras.settings.engine) }
+    let dir = s.extras.dir_draft.trim().clone()
+    if dir.len() > 0u64 && !disk_safe_abs_dir(dir.clone()) {
+        s.status = "download folder must be an absolute path".clone()
+        return
+    }
+    s.extras.settings.download_dir = dir
+    s.status = "settings saved".clone()
+    settings_persist(mut s)
+}
+
+fn settings_remove_file(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+}
+
+/// Cookies, HTTP cache, history and page storage, in memory and on disk. The
+/// renderer is dropped (it holds storage) and the current page reloaded.
+pub fn clear_browsing_data(mut s: State) needs { std.sys.Fs, WorkerProcess } {
+    iso_close_state(mut s)
+    s.iso_has_timers = false
+    s.script_host = .None
+    for i in 0..s.tab_pages.len() { tab_drop_iso(mut s, i) }
+    s.tab_pages = []
+    s.jar = CookieJar.new()
+    s.cache = []
+    s.history = History.new()
+    match s.shell.clone() {
+        .Some(sh) => {
+            sh.history_visits = []
+            sh.closed = []
+            s.shell = .Some(sh)
+        }
+        .None => {},
+    }
+    let dir = s.data_dir.clone()
+    if dir.len() > 0u64 {
+        let cache_dir = disk_data_path(dir.clone(), "http")
+        if cache_dir.len() > 0u64 {
+            let _ = try { std.sys.Fs.remove_tree(cache_dir)?; true } catch { _ => false }
+        }
+        settings_remove_file(disk_jar_path(dir.clone()))
+        settings_remove_file(shell_history_path(dir.clone()))
+        let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => [] }
+        for e in entries {
+            if e.name.starts_with("storage_") { settings_remove_file("${dir}/${e.name}".clone()) }
+        }
+        let _ = try { std.sys.Fs.remove_tree("${dir}/remote".clone())?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.remove_tree(NAV_DOC_CACHE_DIR.clone())?; true } catch { _ => false }
+    }
+    s.extras.confirm_clear = false
+    s.extras.marks = []
+    let page = s.page_url.clone()
+    s.page_url = "".clone()
+    if page.len() > 0u64 && page != SHELL_BLANK_URL { queue_navigation(mut s, page) }
+    s.status = "browsing data cleared".clone()
+}
+
+/// Swaps between the normal profile and a throwaway in-memory one.
+pub fn private_toggle(mut s: State) needs { std.sys.Fs, WorkerProcess } {
+    save_origin_storage_if_changed(mut s)
+    shell_persist_state(s)
+    disk_persist_state(s)
+    iso_close_state(mut s)
+    s.iso_has_timers = false
+    s.script_host = .None
+    s.extras.uploads = []
+    if s.extras.private {
+        let saved = match s.extras.private_saved.clone() {
+            .Some(p) => p,
+            .None => {
+                s.status = "started with --private: restart to leave".clone()
+                return
+            }
+        }
+        s.data_dir = saved.data_dir.clone()
+        s.jar = saved.jar.clone()
+        s.cache = saved.cache.clone()
+        s.shell = saved.shell.clone()
+        for i in 0..s.tab_pages.len() { tab_drop_iso(mut s, i) }
+        s.tab_pages = saved.tab_pages.clone()
+        s.bookmarks = saved.bookmarks.clone()
+        downloads_forget_from(mut s, saved.first_download)
+        s.extras.marks = []
+        s.extras.private_saved = .None
+        s.extras.private = false
+        s.status = "private session discarded".clone()
+        tab_activate_current(mut s)
+    } else {
+        tab_save_active(mut s)
+        s.extras.private_saved = .Some(PrivateSaved {
+            data_dir: s.data_dir.clone(), jar: s.jar.clone(), cache: s.cache.clone(),
+            shell: s.shell.clone(), tab_pages: s.tab_pages.clone(),
+            bookmarks: s.bookmarks.clone(), first_download: s.extras.next_download,
+        })
+        let sh = ShellState.new(SHELL_BLANK_URL.clone(), "New Tab".clone())
+        match s.shell.clone() {
+            .Some(old) => { sh.zoom = old.zoom; sh.dark = old.dark }
+            .None => {},
+        }
+        s.data_dir = "".clone()
+        s.jar = CookieJar.new()
+        s.cache = []
+        s.shell = .Some(sh)
+        s.tab_pages = []
+        s.extras.private = true
+        s.status = "private session: nothing is written to disk".clone()
+        tab_render_home(mut s)
+    }
+}

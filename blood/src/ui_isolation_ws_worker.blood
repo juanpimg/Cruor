@@ -1,0 +1,161 @@
+namespace cruor
+
+// Child-side WebSocket IPC bridge. The sandboxed child never opens sockets:
+// it drains the JS WebSocket queues into `WorkerOut.Ws*` frames and delivers
+// parent decisions via `__cruor_websocket_*` callbacks.
+
+pub const ISO_WS_MAX_URL: u64 = 2048u64
+pub const ISO_WS_MAX_MESSAGE: u64 = 1_048_576u64
+pub const ISO_WS_MAX_PROTOCOLS: u64 = 1024u64
+pub const ISO_WS_MAX_ID: u64 = 1_000_000u64
+
+fn ws_json_str(v: JsonVal, key: str) -> str {
+    match json_get(v, key) {
+        .Some(JsonVal.Str(s)) => s.clone(),
+        _ => "".clone(),
+    }
+}
+
+fn ws_json_u64(v: JsonVal, key: str) -> u64 {
+    match json_get(v, key) {
+        .Some(JsonVal.Num(n)) => if n.is_finite() && n >= 0.0 { n.to_u64() } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+fn ws_json_bool(v: JsonVal, key: str) -> bool {
+    match json_get(v, key) {
+        .Some(JsonVal.Bool(b)) => b,
+        _ => false,
+    }
+}
+
+fn ws_json_bytes(v: JsonVal, key: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match json_get(v, key) {
+        .Some(JsonVal.Str(s)) => {
+            for b in std.bytes.of_str(s.clone()) { out.push(b) }
+        },
+        .Some(JsonVal.Arr(arr)) => {
+            for item in arr {
+                match item {
+                    .Num(n) => {
+                        if n.is_finite() && n >= 0.0 && n <= 255.0 { out.push(n.to_u64().to_u8()) }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+fn ws_protocols_str(v: JsonVal) -> str {
+    iso_json_val_encode(v)
+}
+
+/// Drains JS WebSocket open/send/close queues into outbound IPC frames.
+pub fn iso_worker_ws_pump(mut sh: ScriptHost) -> Vec<SandboxFrame> {
+    let out: Vec<SandboxFrame> = []
+    let opens_raw = sh.ix.eval_str_expr("__cruor_take_websockets_json()")
+    match json_parse(opens_raw) {
+        .Some(JsonVal.Arr(items)) => {
+            for item in items {
+                let id = ws_json_u64(item.clone(), "id")
+                let url = ws_json_str(item.clone(), "url")
+                if id == 0u64 || id > ISO_WS_MAX_ID || url.len() == 0u64 || url.len() > ISO_WS_MAX_URL { continue }
+                let protos = ws_protocols_str(json_get(item.clone(), "protocols") ?? JsonVal.Null)
+                if protos.len() > ISO_WS_MAX_PROTOCOLS { continue }
+                // Returned to `worker_serve_ipc`, which writes each frame to fd 3;
+                // `iso_collect_response` on the parent validates and acts on it.
+                out.push(SandboxFrame.Out { id: 0u64, msg: WorkerOut.WsConnect { ws_id: id, url, protocols: protos } })
+            }
+        },
+        _ => {},
+    }
+    let sends_raw = sh.ix.eval_str_expr("__cruor_take_websocket_sends_json()")
+    match json_parse(sends_raw) {
+        .Some(JsonVal.Arr(items)) => {
+            for item in items {
+                let id = ws_json_u64(item.clone(), "id")
+                if id == 0u64 || id > ISO_WS_MAX_ID { continue }
+                if ws_json_bool(item.clone(), "close") {
+                    let code = ws_json_u64(item.clone(), "code").to_u16()
+                    let reason = ws_json_str(item.clone(), "reason")
+                    if reason.len() > 123u64 { continue }
+                    out.push(SandboxFrame.Out { id: 0u64, msg: WorkerOut.WsClose { ws_id: id, code, reason } })
+                } else {
+                    let is_text = ws_json_bool(item.clone(), "isText")
+                    let data = ws_json_bytes(item.clone(), "data")
+                    if data.len() > ISO_WS_MAX_MESSAGE { continue }
+                    out.push(SandboxFrame.Out { id: 0u64, msg: WorkerOut.WsSend { ws_id: id, is_text, data } })
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Applies one parent WebSocket decision in the child JS realm, then drains
+/// any sends produced from `onopen`/`onmessage`/`onclose` handlers.
+pub fn iso_worker_ws_in(id: u64, msg: WorkerIn, mut st: RendererWorkerState) -> Vec<SandboxFrame> {
+    let doc_opt = match st.iso.clone() {
+        .Some(d) => d,
+        .None => return [],
+    }
+    let sh = match doc_opt.sh.clone() {
+        .Some(s) => s,
+        .None => return [],
+    }
+    let ws_id = match msg.clone() {
+        .WsOpen { ws_id, .. } => ws_id,
+        .WsMessage { ws_id, .. } => ws_id,
+        .WsClose { ws_id, .. } => ws_id,
+        .WsError { ws_id, .. } => ws_id,
+        _ => return [],
+    }
+    if ws_id == 0u64 || ws_id > ISO_WS_MAX_ID { return [] }
+    match msg {
+        .WsOpen { protocol, .. } => {
+            if protocol.len() > 512u64 { return [] }
+            let _ = sh.ix.run_source("__cruor_websocket_open(${ws_id}, ${iso_json_quote(protocol.clone())});")
+        },
+        .WsMessage { is_text, data, .. } => {
+            if data.len() > ISO_WS_MAX_MESSAGE { return [] }
+            if is_text {
+                let text = match frame_try_from_utf8(data) { .Some(t) => t, .None => return [] }
+                let _ = sh.ix.run_source("__cruor_websocket_message(${ws_id}, ${iso_json_quote(text.clone())}, true);")
+            } else {
+                let b64 = std.enc.base64_str(data.view_of(), std.enc.Base64.Standard)
+                let _ = sh.ix.run_source("__cruor_websocket_message(${ws_id}, ${iso_json_quote(b64.clone())}, false);")
+            }
+        },
+        .WsClose { code, reason, was_clean, .. } => {
+            if reason.len() > 123u64 { return [] }
+            let _ = sh.ix.run_source("__cruor_websocket_close(${ws_id}, ${code}, ${iso_json_quote(reason.clone())}, ${was_clean});")
+        },
+        .WsError { message, .. } => {
+            if message.len() > 512u64 { return [] }
+            let _ = sh.ix.run_source("__cruor_websocket_error(${ws_id}, ${iso_json_quote(message.clone())});")
+            let _ = sh.ix.run_source("__cruor_websocket_close(${ws_id}, 1006, ${iso_json_quote(message.clone())}, false);")
+        },
+        _ => {},
+    }
+    doc_opt.sh = Option.Some(sh)
+    st.iso = Option.Some(doc_opt)
+    let doc = match st.iso.clone() { .Some(d) => d, .None => return [] }
+    let sh = match doc.sh.clone() { .Some(s) => s, .None => return [] }
+    let frames = iso_worker_ws_pump(mut sh)
+    let ws_frames: Vec<SandboxFrame> = []
+    for f in frames {
+        match move f {
+            .Out { id: _, msg: wm } => ws_frames.push(SandboxFrame.Out { id, msg: wm.clone() }),
+            _ => {},
+        }
+    }
+    doc.sh = Option.Some(sh)
+    st.iso = Option.Some(doc)
+    ws_frames
+}

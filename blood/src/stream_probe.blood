@@ -1,0 +1,50 @@
+namespace cruor
+
+// Streaming parent-loop probe: measures the maximum stall of the parent UI
+// loop while a slow fetch, JS timers and a live WebSocket run concurrently.
+// Pass slice_ms=30000 to measure the pre-streaming (30 s blocking) behaviour
+// and slice_ms=120 for the bounded streaming pump.
+
+pub fn stream_probe_cli(target: str, slice_ms: u64, allow_private: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Clock, http.Client,
+} {
+    if target.len() == 0u64 {
+        std.sys.Stdio.eprintln("stream-probe: FAIL missing url")
+        return 1u8
+    }
+    let html = "<html><body><div id='out'>INIT</div><script>"
+    html.push("var fetches = 0, ticks = 0;")
+    html.push("setInterval(function () { ticks++; document.getElementById('out').setAttribute('ticks', String(ticks)); }, 10);")
+    html.push("fetch('${target}').then(function (r) { return r.text(); }).then(function (t) { fetches++; document.getElementById('out').textContent = 'DONE:' + t; });")
+    html.push("</script></body></html>")
+    let sh = ScriptHost.from_html(html, 0u64)
+    let s = State.empty()
+    s.page_url = "http://stream.local/page.html".clone()
+    s.url = s.page_url.clone()
+    s.data_dir = "".clone()
+    s.script_host = Option.Some(sh)
+    let max_stall: u64 = 0u64
+    let i: u64 = 0u64
+    let done = false
+    let ticks: u64 = 0u64
+    while i < 40u64 && !done {
+        let t0 = std.sys.Clock.now()
+        tick_live_fetches_stream(mut s, allow_private, slice_ms)
+        tick_script_timers(mut s, std.sys.Clock.now() / 1_000_000u64)
+        let elapsed = (std.sys.Clock.now() - t0) / 1_000_000u64
+        if elapsed > max_stall { max_stall = elapsed }
+        match s.script_host.clone() {
+            .Some(host) => {
+                let txt = host.ix.eval_str_expr("document.getElementById('out').textContent")
+                if txt.starts_with("DONE:") { done = true }
+                ticks += 1u64
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    // // shortcut: a fetch slower than `slice_ms` is bounded and rejected after 16 frames;
+    // responsiveness is measured by max parent-loop stall and timer liveness, not completion.
+    std.sys.Stdio.eprintln("stream-probe: slice=${slice_ms} done=${done} max_stall_ms=${max_stall} frames=${i} ticks=${ticks}")
+    if max_stall <= slice_ms + 80u64 && ticks >= 8u64 { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,77 @@
+namespace cruor
+
+// Integration tests for the JS Canvas 2D RGBA buffer, transformations,
+// drawImage, real-font text, cross-origin tainting and page compositing.
+
+fn canvas_script(body: str) -> js.InterpRun {
+    let html = "<html><body><div id='out'></div><canvas id='c' width='8' height='8'></canvas><script>"
+    html.push(body)
+    html.push("</script></body></html>")
+    let d = parse(html)
+    js.run_scripts_interp(move d, 16u64, 65536u64, 0u64)
+}
+
+test "canvas2d_integration: JS buffer, transform, drawImage, text and PNG toDataURL" {
+    let body = ""
+    body.push("var o = document.getElementById('out');")
+    body.push("var c = document.getElementById('c'); var ctx = c.getContext('2d');")
+    body.push("ctx.fillStyle = '#ff0000'; ctx.fillRect(0, 0, 4, 4);")
+    body.push("ctx.save(); ctx.translate(4, 4); ctx.scale(2, 2); ctx.fillStyle = 'rgba(0,0,255,1)'; ctx.fillRect(0, 0, 2, 2); ctx.restore();")
+    body.push("var d = ctx.getImageData(1, 1, 1, 1); o.setAttribute('red', d.data[0] + ',' + d.data[3]);")
+    body.push("var b = ctx.getImageData(5, 5, 1, 1); o.setAttribute('blue', b.data[0] + ',' + b.data[2]);")
+    body.push("var src = document.createElement('canvas'); src.width = 2; src.height = 2;")
+    body.push("var sctx = src.getContext('2d'); sctx.fillStyle = '#00ff00'; sctx.fillRect(0, 0, 2, 2);")
+    body.push("ctx.drawImage(src, 0, 0, 2, 2);")
+    body.push("var g = ctx.getImageData(0, 0, 1, 1); o.setAttribute('draw', g.data[0] + ',' + g.data[1]);")
+    body.push("ctx.font = 'bold 14px sans-serif'; ctx.fillText('Hi', 1, 7);")
+    body.push("var png = ctx.toDataURL('image/png'); o.setAttribute('png', png.slice(0, 22));")
+    body.push("var ex = JSON.parse(__cruor_export_canvases_json()); o.setAttribute('export', ex.length + ':' + ex[0].texts.length + ':' + ex[0].texts[0].size);")
+    let r = canvas_script(body)
+    assert r.errors.len() == 0u64
+    assert w5_attr_by_id(r.ix.dom, "out", "red") == "255,255"
+    assert w5_attr_by_id(r.ix.dom, "out", "blue") == "0,255"
+    assert w5_attr_by_id(r.ix.dom, "out", "draw") == "0,255"
+    assert w5_attr_by_id(r.ix.dom, "out", "png") == "data:image/png;base64,"
+    assert w5_attr_by_id(r.ix.dom, "out", "export") == "2:1:14"
+}
+
+test "canvas2d_integration: cross-origin drawImage taints getImageData and toDataURL" {
+    let body = ""
+    body.push("var o = document.getElementById('out');")
+    body.push("var ctx = document.getElementById('c').getContext('2d');")
+    body.push("ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, 8, 8);")
+    body.push("var img = new Image(); img.src = 'https://evil.test/pixel.png';")
+    body.push("ctx.drawImage(img, 0, 0, 2, 2);")
+    body.push("var g = false, u = false;")
+    body.push("try { ctx.getImageData(0, 0, 1, 1); } catch (e) { g = String(e.message).indexOf('SecurityError') >= 0; }")
+    body.push("try { ctx.toDataURL(); } catch (e) { u = String(e.message).indexOf('SecurityError') >= 0; }")
+    body.push("o.setAttribute('taint', String(g) + ':' + String(u));")
+    let r = canvas_script(body)
+    assert r.errors.len() == 0u64
+    assert w5_attr_by_id(r.ix.dom, "out", "taint") == "true:true"
+}
+
+test "canvas2d_integration: native blit and real vector font text onto page canvas" {
+    let ctx = Canvas2D.new(8u64, 8u64)
+    let src: [u8; 16] = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8]
+    Canvas2D.blit_rgba(mut ctx, 0u64, 0u64, 2u64, 2u64, src)
+    assert ctx.canvas.view()[1] == 0u8
+    let v = ctx.canvas.view()
+    assert v[0] == 255u8 && v[1] == 0u8 && v[5] == 255u8
+    let (tx, ty) = Canvas2DMatrix.apply(Canvas2DMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 3.0, f: 4.0 }, 2.0, 5.0)
+    assert tx == 5i64 && ty == 9i64
+    let page = Canvas.new(32u64, 32u64)
+    page.clear(Color.hex(0xFFFFFF))
+    let bm = CanvasBitmap {
+        id: 1u64, x: 4u64, y: 4u64, w: 8u64, h: 8u64,
+        pixels: ctx.canvas.pixels.clone(),
+        texts: [CanvasTextOp { text: "Ab".clone(), x: 1i64, y: 7i64, size: 10u64, color: "#000000".clone(), bold: true, align: "start" }],
+    }
+    let fonts = FontDb.none()
+    let n = paint_canvas_bitmaps(mut page, [bm], fonts)
+    assert n == 1u64
+    let pv = page.view()
+    assert pv[(4u64 * 32u64 + 4u64) * 4u64] == 255u8
+    assert pv[(4u64 * 32u64 + 4u64) * 4u64 + 1u64] == 0u8
+}

@@ -1,0 +1,182 @@
+namespace cruor
+
+// Address bar: non-spoofable URL display, the security indicator and history /
+// bookmark suggestions. The indicator is derived from the URL of the document
+// on screen, never from what is typed in the bar.
+
+pub const MARK_MIXED: u8 = 1u8
+pub const MARK_BAD: u8 = 2u8
+const MARK_CAP: u64 = 64u64
+pub const SUGGEST_MAX: u64 = 6u64
+
+@derive(Eq)
+pub struct SecurityMark {
+    pub url: str,
+    pub kind: u8,
+}
+
+fn sec_has_prefix(url: str, prefix: str) -> bool {
+    std.text.ascii_lower_str(url.clone()).starts_with(prefix)
+}
+
+/// Replaces any earlier verdict for `url` (`kind` 0 clears it).
+pub fn security_mark(mut s: State, move url: str, kind: u8) {
+    let out: Vec<SecurityMark> = []
+    for m in s.extras.marks {
+        if m.url != url && out.len() < MARK_CAP { out.push(m.clone()) }
+    }
+    if kind != 0u8 { out.push(SecurityMark { url, kind }) }
+    s.extras.marks = out
+}
+
+pub fn security_label(page_url: str, marks: Vec<SecurityMark>) -> str {
+    let kind: u8 = 0u8
+    for m in marks {
+        if m.url == page_url { kind = m.kind }
+    }
+    if sec_has_prefix(page_url, "https://") {
+        if kind == MARK_BAD { return "Not secure: error".clone() }
+        if kind == MARK_MIXED { return "Not fully secure (mixed content)".clone() }
+        return "Secure".clone()
+    }
+    if sec_has_prefix(page_url, "http://") { return "Not secure".clone() }
+    "Local".clone()
+}
+
+/// Label for the bar: nothing is vouched for while another URL is loading.
+pub fn security_indicator(s: State) -> str {
+    if s.pending is .Some(_) { return "Loading".clone() }
+    let page = if s.page_url.len() > 0u64 { s.page_url.clone() } else { s.url.clone() }
+    security_label(page, s.extras.marks.clone())
+}
+
+fn sec_insecure_ref(value: str) -> bool {
+    sec_has_prefix(value.trim().clone(), "http://")
+}
+
+fn sec_insecure_css(css: str) -> bool {
+    let low = std.text.ascii_lower_str(css.clone())
+    low.contains("url(http://") || low.contains("url(\"http://") || low.contains("url('http://")
+        || low.contains("@import \"http://") || low.contains("@import 'http://")
+}
+
+/// Whether the renderer asking for `url` makes an https document mixed.
+pub fn request_is_mixed(page_url: str, url: str) -> bool {
+    sec_has_prefix(page_url, "https://") && sec_insecure_ref(url)
+}
+
+/// Whether an https document references any cleartext subresource.
+pub fn page_has_mixed_content(page_url: str, html: str) -> bool {
+    if !sec_has_prefix(page_url, "https://") { return false }
+    let d = parse(html)
+    for i in 0..d.len() {
+        if d.kind(i) != .Element { continue }
+        let tag = d.tag(i)
+        if tag == "img" || tag == "script" || tag == "iframe" || tag == "video" || tag == "audio"
+            || tag == "source" || tag == "embed" || tag == "input" {
+            if sec_insecure_ref(d.attr(i, "src") ?? "") { return true }
+            if (d.attr(i, "srcset") ?? "").contains("http://") { return true }
+        }
+        if tag == "link" && std.text.ascii_lower_str(d.attr(i, "rel") ?? "").contains("stylesheet")
+            && sec_insecure_ref(d.attr(i, "href") ?? "") { return true }
+        if tag == "object" && sec_insecure_ref(d.attr(i, "data") ?? "") { return true }
+        if tag == "form" && sec_insecure_ref(d.attr(i, "action") ?? "") { return true }
+        if sec_insecure_css(d.attr(i, "style") ?? "") { return true }
+        if tag == "style" {
+            for c in 0..d.child_count(i) {
+                let ch = d.child(i, c)
+                if d.kind(ch) == .Text && sec_insecure_css(d.text(ch)) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn sec_percent(mut out: str, b: u8) {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4u8).to_u64()
+    let lo = (b & 15u8).to_u64()
+    out.push("%")
+    out.push(digits[hi..hi + 1u64].clone())
+    out.push(digits[lo..lo + 1u64].clone())
+}
+
+/// Code points that reorder or hide text (bidi controls, zero width, BOM) and
+/// every control character.
+fn sec_is_deceptive(c: u32) -> bool {
+    c < 32u32 || c == 127u32 || (c >= 128u32 && c <= 160u32) || c == 1564u32
+        || (c >= 8203u32 && c <= 8207u32) || (c >= 8232u32 && c <= 8238u32)
+        || (c >= 8288u32 && c <= 8303u32) || c == 65279u32
+}
+
+/// URL as shown to the user: userinfo removed, non-ASCII hosts and deceptive
+/// characters percent-encoded.
+// shortcut: internationalised hosts show as %XX, raise with punycode display.
+pub fn display_url(url: str) -> str {
+    let u = url.trim().clone()
+    let web = sec_has_prefix(u.clone(), "http://") || sec_has_prefix(u.clone(), "https://")
+    let host_start: u64 = 0u64
+    let host_end: u64 = 0u64
+    let shown = u.clone()
+    if web {
+        host_start = (u.find("://") ?? 0u64) + 3u64
+        host_end = host_start
+        while host_end < u.len() {
+            let b = u.byte(host_end)
+            if b == 47u8 || b == 63u8 || b == 35u8 || b == 92u8 { break }
+            host_end += 1u64
+        }
+        let authority = u[host_start..host_end].clone()
+        let at = authority.rfind("@") ?? authority.len()
+        let cut = if at < authority.len() { at + 1u64 } else { 0u64 }
+        shown = "${u[0u64..host_start]}${u[host_start + cut..u.len()]}".clone()
+        host_end -= cut
+    }
+    let out = ""
+    let i: u64 = 0u64
+    while i < shown.len() {
+        let dec = std.text.decode_char(shown, i)
+        if dec.len == 0u64 { break }
+        let in_host = web && i >= host_start && i < host_end
+        if sec_is_deceptive(dec.c) || (in_host && dec.c > 127u32) {
+            for k in i..i + dec.len { sec_percent(mut out, shown.byte(k)) }
+        } else {
+            out.push(shown[i..i + dec.len].clone())
+        }
+        i += dec.len
+    }
+    out
+}
+
+/// Value of the address field: the raw text while editing, otherwise the safe form.
+pub fn address_value(s: State) -> str {
+    if s.extras.typing { s.url.clone() } else { display_url(s.url.clone()) }
+}
+
+fn suggest_matches(needle: str, title: str, url: str) -> bool {
+    std.text.ascii_lower_str(url.clone()).contains(needle)
+        || std.text.ascii_lower_str(title.clone()).contains(needle)
+}
+
+/// Bookmarks first, then recent visits, matching title or URL.
+pub fn omnibox_suggest(query: str, bookmarks: Vec<Bookmark>, visits: Vec<ShellVisit>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let needle = std.text.ascii_lower_str(query.trim().clone())
+    if needle.len() == 0u64 { return out }
+    let seen = Map.new<str, bool>()
+    for b in bookmarks {
+        if out.len() >= SUGGEST_MAX { break }
+        if !seen.contains(b.url) && suggest_matches(needle, b.title, b.url) {
+            seen.insert(b.url.clone(), true)
+            out.push((b.title.clone(), b.url.clone()))
+        }
+    }
+    for v in visits {
+        if out.len() >= SUGGEST_MAX { break }
+        if !seen.contains(v.url) && suggest_matches(needle, v.title, v.url) {
+            seen.insert(v.url.clone(), true)
+            out.push((v.title.clone(), v.url.clone()))
+        }
+    }
+    out
+}

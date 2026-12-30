@@ -41,7 +41,7 @@ TEST_FOLDER = (
       "phase3_layout", "w10_layout"), "layout"),
     (("jpeg_",), "image"),
     (("font_",), "fonts"),
-    (("background", "display_", "effects", "render_visibility", "parity_fix"), "paint"),
+    (("background", "display_", "effects", "paint_effects", "render_visibility", "parity_fix"), "paint"),
     (("net_", "p0_", "p3_", "nav_tls", "charset_header", "gzip_", "resource_", "w3_cache",
       "w7_disk"), "net"),
     (("w1_security",), "isolation"),
@@ -55,15 +55,33 @@ def by_prefix(name: str, table) -> str | None:
     return next((folder for prefixes, folder in table if name.startswith(prefixes)), None)
 
 
+def owner_folder(owner: str, files: dict[str, str]) -> str:
+    return by_prefix(owner, NAME_FOLDER) or LAYER_FOLDER.get(files[owner], files[owner])
+
+
+def nearest_owner(stem: str, files: dict[str, str]) -> str | None:
+    """Production file sharing the longest ``_``-separated prefix with a test."""
+    parts = stem.removesuffix("_tests").split("_")
+    for end in range(len(parts), 0, -1):
+        owner = "_".join(parts[:end]) + ".blood"
+        if owner in files:
+            return owner
+    return None
+
+
 def folder_of(name: str, files: dict[str, str]) -> str | None:
     """Folder for one ``blood/src`` file name, or None when unclassified."""
     stem = name.removesuffix(".blood")
     owner = stem.removesuffix("_tests") + ".blood"
     if owner in files:
-        return by_prefix(owner, NAME_FOLDER) or LAYER_FOLDER.get(files[owner], files[owner])
+        return owner_folder(owner, files)
     is_test = stem.endswith("_tests") or stem.startswith(("tests_", "js_tests_", "html5lib_"))
     if is_test or stem == "core_test_helpers":
-        return by_prefix(stem, TEST_FOLDER)
+        folder = by_prefix(stem, TEST_FOLDER)
+        if folder is not None:
+            return folder
+        near = nearest_owner(stem, files)
+        return None if near is None else owner_folder(near, files)
     return None
 
 
