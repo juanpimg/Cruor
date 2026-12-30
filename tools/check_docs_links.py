@@ -30,7 +30,6 @@ ROOT_DOCS = [
     "AGENTS.md",
     "README.md",
     "CONTRIBUTING.md",
-    "PROGRESS.md",
     "SECURITY.md",
     "CHANGELOG.md",
 ]
@@ -90,7 +89,10 @@ def documents() -> list[Path]:
     docs = [REPO_ROOT / name for name in ROOT_DOCS if (REPO_ROOT / name).is_file()]
     docs_dir = REPO_ROOT / "docs"
     if docs_dir.is_dir():
-        docs.extend(sorted(p for p in docs_dir.rglob("*.md") if p.is_file()))
+        # docs/archive/ is frozen history: only its index is checked.
+        archive = docs_dir / "archive"
+        docs.extend(sorted(p for p in docs_dir.rglob("*.md")
+                           if p.is_file() and (archive not in p.parents or p == archive / "README.md")))
     return docs
 
 

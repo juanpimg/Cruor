@@ -71,10 +71,50 @@ pub fn paint_box_background(mut c: Canvas, b: LayoutBox, clip: (u64, u64, u64, u
     paint_rounded_rect_corners(mut c, clip.0, clip.1, clip.2, clip.3, rtl, rtr, rbr, rbl, color)
 }
 
+// An outer shadow is never drawn inside the border box (CSS Backgrounds 3
+// §6.1.1): keep those pixels when the background would not cover them.
+// shortcut: square boxes only; rounded ones need a mask, raise with AA clips.
+pub fn paint_outer_shadows(mut c: Canvas, b: LayoutBox) {
+    let st = b.style
+    if !st.box_shadow { return }
+    let rounded = st.border_radius > 0 || st.radius_tl > 0 || st.radius_tr > 0 || st.radius_br > 0 || st.radius_bl > 0
+    if rounded || st.background.a == 255 {
+        paint_box_shadow(mut c, b)
+        return
+    }
+    let x1 = std.num.min(std.u64.saturating_add(b.x, b.width), Canvas.width(c))
+    let y1 = std.num.min(std.u64.saturating_add(b.y, b.height), Canvas.height(c))
+    let kept: Vec<Color> = []
+    for y in b.y..y1 {
+        for x in b.x..x1 { kept.push(grad_get(c, x, y)) }
+    }
+    paint_box_shadow(mut c, b)
+    let i: u64 = 0
+    for y in b.y..y1 {
+        for x in b.x..x1 {
+            c.set(x, y, kept[i])
+            i += 1
+        }
+    }
+}
+
 pub fn paint_box_shadow(mut c: Canvas, b: LayoutBox) {
     let st = b.style
-    if !st.box_shadow || st.shadow_color.a == 0 { return }
-    shadow_box(mut c, b.x, b.y, b.width, b.height, st.shadow_blur, st.shadow_spread, st.shadow_dx, st.shadow_dy, st.shadow_color)
+    if !st.box_shadow { return }
+    // The first layer is topmost, so paint from the last one.
+    let i = std.num.min(st.shadow_more_len, SHADOW_EXTRA_LAYERS)
+    while i > 0 {
+        i -= 1
+        let layer = st.shadow_more[i]
+        let spread = if layer.spread > 0 { layer.spread.to_u64() } else { 0 }
+        let blur = if layer.blur > 0 { layer.blur.to_u64() } else { 0 }
+        if !layer.inset {
+            shadow_box(mut c, b.x, b.y, b.width, b.height, blur, spread, layer.dx.to_i64(), layer.dy.to_i64(), layer.color)
+        }
+    }
+    if !st.shadow_inset && st.shadow_color.a != 0 {
+        shadow_box(mut c, b.x, b.y, b.width, b.height, st.shadow_blur, st.shadow_spread, st.shadow_dx, st.shadow_dy, st.shadow_color)
+    }
 }
 
 /// Paints a transformed subtree offscreen and composites it with the box's
@@ -160,4 +200,78 @@ pub fn paint_transformed(mut c: Canvas, l: Layout, idx: u64, depth: u64, mut cac
         y += 1
     }
     true
+}
+
+// Gaussian CDF via Abramowitz & Stegun 7.1.27 (error below 5e-4).
+fn shadow_cdf(z: f64) -> f64 {
+    let x = if z < 0.0 { -z } else { z } * 0.7071067811865476
+    let d = 1.0 + x * (0.278393 + x * (0.230389 + x * (0.000972 + x * 0.078108)))
+    let tail = 0.5 / (d * d * d * d)
+    if z < 0.0 { tail } else { 1.0 - tail }
+}
+
+// Coverage of [lo, hi] at `p` after a Gaussian blur of `sigma`.
+fn shadow_span(p: f64, lo: f64, hi: f64, sigma: f64) -> f64 {
+    if hi <= lo { return 0.0 }
+    if sigma <= 0.0 {
+        return if p >= lo && p < hi { 1.0 } else { 0.0 }
+    }
+    shadow_cdf((p - lo) / sigma) - shadow_cdf((p - hi) / sigma)
+}
+
+// Paints one inset layer inside the padding box (x, y, w, h): the shadow is
+// everything outside the offset, spread-shrunk hole.
+fn paint_inset_layer(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, layer: ShadowLayer) {
+    if layer.color.a == 0 || w == 0 || h == 0 { return }
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    let (cx0, cy0, cx1, cy1) = c.clip_bounds()
+    let x0 = std.num.max(x, cx0)
+    let y0 = std.num.max(y, cy0)
+    let x1 = std.num.min(std.num.min(std.u64.saturating_add(x, w), cw), cx1)
+    let y1 = std.num.min(std.num.min(std.u64.saturating_add(y, h), ch), cy1)
+    let sigma = layer.blur.to_f64() / 2.0
+    let left = (layer.dx.to_i64() + layer.spread.to_i64()).to_f64()
+    let right = w.to_f64() + (layer.dx.to_i64() - layer.spread.to_i64()).to_f64()
+    let top = (layer.dy.to_i64() + layer.spread.to_i64()).to_f64()
+    let bottom = h.to_f64() + (layer.dy.to_i64() - layer.spread.to_i64()).to_f64()
+    let alpha = layer.color.a.to_f64()
+    let py = y0
+    while py < y1 {
+        let fy = shadow_span((py - y).to_f64() + 0.5, top, bottom, sigma)
+        let px = x0
+        while px < x1 {
+            let fx = shadow_span((px - x).to_f64() + 0.5, left, right, sigma)
+            let a = alpha * (1.0 - fx * fy) + 0.5
+            if a >= 1.0 {
+                let eff = if a >= 255.0 { 255u8 } else { a.to_u64().to_u8() }
+                c.fill_rect(px, py, 1, 1, Color.rgba(layer.color.r, layer.color.g, layer.color.b, eff))
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Inset shadows of `b`, painted over its background, last layer first.
+pub fn paint_inset_shadows(mut c: Canvas, b: LayoutBox) {
+    let st = b.style
+    if !st.box_shadow { return }
+    let bd = st.border
+    let w = if b.width > bd.horizontal() { b.width - bd.horizontal() } else { 0 }
+    let h = if b.height > bd.vertical() { b.height - bd.vertical() } else { 0 }
+    let i = std.num.min(st.shadow_more_len, SHADOW_EXTRA_LAYERS)
+    while i > 0 {
+        i -= 1
+        let layer = st.shadow_more[i]
+        if layer.inset { paint_inset_layer(mut c, b.x + bd.left, b.y + bd.top, w, h, layer) }
+    }
+    if st.shadow_inset {
+        paint_inset_layer(mut c, b.x + bd.left, b.y + bd.top, w, h, ShadowLayer {
+            dx: shadow_i32(st.shadow_dx), dy: shadow_i32(st.shadow_dy),
+            blur: shadow_i32(std.num.min(st.shadow_blur, 1000000).to_i64()),
+            spread: shadow_i32(std.num.min(st.shadow_spread, 1000000).to_i64()),
+            color: st.shadow_color, inset: true,
+        })
+    }
 }

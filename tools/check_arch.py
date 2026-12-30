@@ -82,7 +82,7 @@ def production_files(root: Path | str | None = None) -> list[Path]:
         return []
     return sorted(
         path
-        for path in src.glob("*.blood")
+        for path in src.rglob("*.blood")
         if path.is_file() and not is_test_only(path.name)
     )
 

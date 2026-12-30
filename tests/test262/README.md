@@ -10,34 +10,21 @@ tree**, not locally authored smoke cases.
   default and the SHA-256 digest of every vendored file. `python3 tools/test262_pin.py --check`
   verifies the digest.
 - `allowlist.toml` documents known failures. Every entry needs `reason`, `issue` and `spec`;
-  `tools/test262_gate.py` rejects unreviewed or growing allowlists.
+  the Rust gate that enforced it was removed.
 - `LICENSE` is the upstream BSD-3-Clause license (see `NOTICE.md`).
 
-The vendored subset is deliberately small. To run the **full** upstream tree instead:
+The vendored subset is deliberately small. The runner is Blood's `blood/src/test262_runner_tests.blood`:
 
 ```sh
-git clone https://github.com/tc39/test262.git /path/to/test262
-export CRUOR_TEST262_ROOT=/path/to/test262
-cargo run -p cruor-test-harness -- --test262-full
-cargo run -p cruor-test-harness -- --test262 --test262-filter language/expressions/addition
+cd blood && tools/blood1 test -k test262
 ```
 
-Without `CRUOR_TEST262_ROOT` the harness runs the vendored `tree/`; an explicit
-`--test262-root <dir>` overrides both.
+It reads `../tests/test262/tree`. To run another checkout, write its path in
+`blood/test262_root.txt` (ignored by git).
 
 ## Harness behaviour
 
-Each case runs in a fresh realm with a per-case budget. The frontmatter drives:
-
-- `flags: [module]` → ES module evaluation (relative imports resolve against the test
-  directory); `raw` → no harness includes and a single run; `noStrict`/`onlyStrict` →
-  one variant; otherwise the test runs in both sloppy and strict mode and must pass both.
-- `async` → `doneprintHandle.js` plus microtask/timer pumping until `$DONE` prints a verdict.
-- `negative: {phase, type}` → the declared constructor must be thrown in the declared
-  phase (parse/resolution/runtime).
-- `features`/`includes` → harness includes are resolved from `tree/harness`; unsupported
-  features are skipped with a reason.
-
-Documented host gaps (skipped, never reported as passing): `$262.createRealm`,
-`$262.detachArrayBuffer`, `$262.gc`, `$262.agent`, `$262.AbstractModuleSource` and
-`$262.IsHTMLDDA`.
+Each case runs in a fresh interpreter with `assert.js`, `sta.js` and its `includes`.
+`negative` tests must throw the expected error. Module, async, raw and tail-call
+tests, and unavailable includes, are skipped. The test fails if the pass count
+drops below `BASELINE_PASS`.

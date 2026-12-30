@@ -1,28 +1,16 @@
-## Summary
+## What and why
 
-<!-- What does this PR do? Link to the issue if applicable. -->
+## Verification
 
-## Checklist
+Commands run, with exit codes:
 
-Run from `blood/`:
+- [ ] `tools/blood1 check`, `test` and `build` (from `blood/`)
+- [ ] `python3 tools/check_no_compile_gates.py`
+- [ ] Visual goldens unchanged, or old and new md5 given
+- [ ] Commits are Conventional Commits, signed off (`git commit -s`)
 
-- [ ] `tools/blood1 check` passes (typecheck + ownership)
-- [ ] `tools/blood1 test` passes (0 failures)
-- [ ] `tools/blood1 build` produces the `cruor` binary
-- [ ] `tools/check_sizes.sh` passes (400-line target, 500 hard cap)
-- [ ] Goldens byte-identical (if applicable)
-- [ ] No new `unsafe` unless the package declares it in `package.blood`
-- [ ] Commit messages follow conventional format, signed off (`-s`)
-- [ ] Documentation updated (if applicable)
+## Known limitations
 
-## AI Assistance
+## AI assistance
 
-- [ ] This PR was written or assisted by AI (please disclose which tool/model)
-
-## Testing
-
-<!-- How was this tested? Paste the command output with exit codes. -->
-
-## Notes
-
-<!-- Any additional context -->
+Tool and model, or "none":
