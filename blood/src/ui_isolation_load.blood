@@ -1,0 +1,78 @@
+namespace cruor
+
+// The renderer child's resource loop: one request at a time over the worker
+// socket, following the references found in stylesheets and modules.
+
+/// What the child has received so far; `seen` keeps both passes from asking
+/// twice.
+pub struct IsoFetched {
+    pub seen: Map<str, bool>,
+    pub externals: Vec<(str, str)> = [],
+    pub resources: Vec<(str, Vec<u8>)> = [],
+    pub sheets: Vec<(str, str)> = [],
+    pub requests: u64 = 0u64,
+    pub total_bytes: u64 = 0u64,
+}
+
+/// Requests everything in `queue` and what it references; CSS images are
+/// limited to the rules `d` can use.
+pub fn iso_fetch_queue(move queue: Vec<(u32, str, str)>, d: Dom, url: str, mut got: IsoFetched) needs { WorkerProcess, std.sys.Fs } {
+    let importmap = iso_importmap_from_dom(d.clone(), resolve_doc_base(url.clone(), first_base_href(d.clone())))
+    let idx: u64 = 0u64
+    while idx < queue.len() && got.requests < ISO_MAX_REQUESTS {
+        let (kind, context, reference) = queue[idx].clone()
+        idx += 1u64
+        if reference.len() == 0 { continue }
+        let key = "${kind}|${context}|${reference}"
+        if got.seen.contains(key.clone()) { continue }
+        got.seen.insert(key.clone(), true)
+        got.requests += 1u64
+        let req_id = got.requests
+        let wire = sandbox_frame_encode_out(req_id, WorkerOut.Request {
+            req_id,
+            kind,
+            context: context.clone(),
+            url: reference.clone(),
+        })
+        if !worker_send_wire(WORKER_CHILD_FD, wire) { continue }
+        match iso_wait_resource(req_id) {
+            .Some(WorkerIn.Resource { req_id: _, kind: rkind, status, url: rurl, local_path, bytes }) => {
+                if rkind != kind || status != 0u32 { continue }
+                if bytes.len() == 0u64 || bytes.len() > ISO_MAX_RESOURCE_BYTES { continue }
+                if got.total_bytes + bytes.len() > ISO_MAX_TOTAL_BYTES { break }
+                got.total_bytes += bytes.len()
+                let write_path = iso_mem_alias(local_path.clone())
+                if !iso_mem_write(write_path.clone(), bytes.clone()) { continue }
+                got.resources.push((write_path.clone(), bytes.clone()))
+                if kind == ISO_KIND_SCRIPT {
+                    let text = match frame_try_from_utf8(bytes) {
+                        .Some(t) => t,
+                        .None => continue,
+                    }
+                    let ext_key = if iso_is_http_url(url.clone()) {
+                        if rurl.len() > 0u64 { rurl.clone() } else { reference.clone() }
+                    } else {
+                        reference.clone()
+                    }
+                    if iso_is_http_url(url.clone()) {
+                        for target in iso_import_urls(text.clone(), ext_key.clone(), importmap.clone()) { queue.push((ISO_KIND_SCRIPT, url.clone(), target.clone())) }
+                    }
+                    got.externals.push((ext_key, text))
+                } else if kind == ISO_KIND_CSS || kind == ISO_KIND_IMPORT {
+                    let css = match frame_try_from_utf8(bytes) {
+                        .Some(t) => t,
+                        .None => continue,
+                    }
+                    let next_ctx = if iso_is_http_url(url.clone()) {
+                        if rurl.len() > 0u64 { rurl.clone() } else { context.clone() }
+                    } else {
+                        write_path.clone()
+                    }
+                    got.sheets.push((css.clone(), next_ctx.clone()))
+                    iso_scan_css_in_use(css, next_ctx, d.clone(), mut queue)
+                }
+            }
+            _ => {},
+        }
+    }
+}

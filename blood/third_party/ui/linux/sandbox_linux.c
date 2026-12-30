@@ -41,6 +41,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <linux/sched.h>
 #include <sys/types.h>
 #include "sandbox_linux.h"
 #ifdef __linux__
@@ -51,6 +53,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -221,6 +224,14 @@ int64_t blood_cruor_landlock_apply(uint64_t abi, const uint8_t *buf, uint64_t le
         memset(&pb, 0, sizeof pb);
         pb.allowed_access = access_for(flags, abi) & handled;
         pb.parent_fd = fd;
+        /* A rule on a single file may only carry file rights (else EINVAL). */
+        struct stat info;
+        if (fstat(fd, &info) == 0 && !S_ISDIR(info.st_mode)) {
+            uint64_t file_rights = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |
+                                   LANDLOCK_ACCESS_FS_READ_FILE;
+            if (abi >= 3) file_rights |= LANDLOCK_ACCESS_FS_TRUNCATE;
+            pb.allowed_access &= file_rights;
+        }
         long rc = syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
         close(fd);
         if (rc < 0) { close(ruleset); return -1; }

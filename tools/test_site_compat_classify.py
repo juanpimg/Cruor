@@ -52,6 +52,13 @@ class ClassifyTest(unittest.TestCase):
         # A long article quoting a challenge phrase is not a block.
         self.assertEqual(self.cls(cruor={"text": TEXT + " access denied"}), rules.USABLE)
 
+    def test_declared_waf_challenge_is_a_block(self):
+        m = sample()
+        m["cruor"].update(status=202, error="Error: bot challenge: aws waf challenge", text="")
+        cls, why = rules.classify(m)
+        self.assertEqual(cls, rules.BLOCKED)
+        self.assertTrue(why.startswith("bot challenge"), why)
+
     def test_without_reference_nothing_is_claimed(self):
         self.assertEqual(self.cls(chrome={"ok": False}), rules.NO_REF)
         self.assertEqual(self.cls(chrome={"status": 403}), rules.NO_REF)

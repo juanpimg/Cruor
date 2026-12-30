@@ -99,6 +99,8 @@ def classify(m: dict) -> tuple[str, str]:
         return BROKEN, "timeout"
     ref_block = block_reason(chrome.get("status", 0), chrome.get("text", "")) if chrome.get("ok") else ""
     mine_block = block_reason(cruor.get("status", 0), cruor.get("text", ""))
+    if not mine_block and cruor.get("error", "").find("bot challenge") >= 0:
+        mine_block = cruor["error"][cruor["error"].find("bot challenge"):]
     if mine_block:
         also = "también a Chrome" if ref_block or not chrome.get("ok") else "Chrome sí pasa"
         return BLOCKED, f"{mine_block} ({also})"

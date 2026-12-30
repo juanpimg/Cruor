@@ -2,6 +2,14 @@
  * renderer (#33, WP P0.5). Split from sandbox_linux.c so each C translation
  * unit stays auditable and below 500 lines.
  *
+ * Argument filters: kill/tgkill/prlimit64/fcntl stay on the calling process,
+ * mmap/mprotect reject PROT_EXEC, ioctl accepts only read-only terminal/
+ * winsize requests (FIONREAD only with network), socket accepts only
+ * AF_UNIX/AF_INET/AF_INET6 SOCK_STREAM/SOCK_DGRAM with network, clone accepts
+ * only CLONE_THREAD with network, and fchmod accepts only mode 0600 in the
+ * headless renderer profile (needed by std.os.replace_file when overwriting an
+ * existing PNG). Net profile extras are never present in headless.
+ *
  * Every syscall outside the profile's allowlist (and every argument-filtered
  * syscall used against another process) traps with SIGSYS. The SIGSYS handler
  * writes only "sandbox: seccomp denied syscall=<nr>\n" to stderr - never any
@@ -17,14 +25,20 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include "sandbox_linux.h"
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <linux/seccomp.h>
 #include <linux/filter.h>
 #include <linux/audit.h>
+#include <linux/sched.h>
 
 #ifndef SYS_seccomp
 # if defined(__x86_64__)
@@ -57,6 +71,9 @@
 #ifndef TIOCGWINSZ
 #define TIOCGWINSZ 0x5413U
 #endif
+#ifndef PROT_EXEC
+#define PROT_EXEC 0x4U
+#endif
 
 #ifdef __x86_64__
 #define CRUOR_SECCOMP_ARCH AUDIT_ARCH_X86_64
@@ -84,13 +101,12 @@ static uint32_t cruor_nr(struct cruor_nr_pair p) {
  * <asm-generic/unistd.h> (aarch64). Only what the headless renderer needs:
  * file I/O, memory, signals, clocks, entropy and process bookkeeping.
  * fork/vfork/clone/clone3/ptrace/unshare/execve/mount/kexec are absent.
- * kill/tgkill/prlimit64/fcntl are filtered by argument below, not listed here.
- * fchmod is allowed only in the headless profile (allow_network == 0) and only
- * with mode 0600; ioctl is restricted to read-only terminal/winsize requests.
+ * kill/tgkill/prlimit64/fcntl/mmap/mprotect/socket/fchmod are filtered by
+ * argument below, not listed here.
  * // shortcut: allowlist headless-only, subir con P0.7 proceso por documento.
  */
 static const struct cruor_nr_pair cruor_base_nrs[] = {
-    {0, 63}, {1, 64}, {3, 57}, {7, CRUOR_NR_NONE}, {5, 80}, {8, 62}, {9, 222}, {10, 226},
+    {0, 63}, {1, 64}, {3, 57}, {7, CRUOR_NR_NONE}, {5, 80}, {8, 62},
     {11, 215}, {12, 214}, {13, 134}, {14, 135}, {15, 139}, {17, 67},
     {18, 68}, {19, 65}, {20, 66}, {24, 124}, {25, 216}, {28, 233},
     {32, 23}, {33, 24}, {35, 101}, {39, 172}, {44, 206}, {45, 207},
@@ -110,12 +126,25 @@ static const struct cruor_nr_pair cruor_base_nrs[] = {
  * EACCES when the policy denies network (defense in depth over Landlock).
  * sendto/recvfrom stay in the base allowlist because glibc implements
  * send(2)/recv(2) with them for the inherited AF_UNIX worker socket; socket
- * creation, connect, bind, listen, accept and socketpair remain denied, so no
- * new network channel can be opened. */
+ * creation is filtered by domain/type below, and connect, bind, listen, accept
+ * and socketpair remain denied, so no new network channel can be opened. */
 static const struct cruor_nr_pair cruor_net_nrs[] = {
-    {41, 198}, {42, 203}, {48, 210}, {49, 200},
+    {42, 203}, {48, 210}, {49, 200},
     {50, 201}, {51, 204}, {52, 205}, {53, 199}, {54, 208}, {55, 209},
     {288, 242},
+};
+
+/* Only the network profile (allow_network != 0), as seen on real page loads:
+ * sendmmsg and recvmsg (resolver and transport, with ioctl(FIONREAD)), eventfd2
+ * and epoll_pwait2 (async runtime), mkdir, mkdirat and unlink (HTTP cache;
+ * aarch64 has only unlinkat). Without network they are not listed at all, so
+ * the renderer is still killed. fchmod is deliberately NOT here: it belongs
+ * only to the headless renderer profile (mode 0600).
+ * The fetch thread pool also needs threads: clone(2) only with CLONE_THREAD
+ * (a new process is killed); clone3 returns ENOSYS because its flags live in
+ * memory the filter cannot read, and glibc then falls back to clone. */
+static const struct cruor_nr_pair cruor_net_profile_nrs[] = {
+    {307, 269}, {47, 212}, {290, 19}, {441, 441}, {87, 35}, {258, 34}, {83, 34},
 };
 
 /* Async-signal-safe: only the syscall number, no memory from the page. */
@@ -150,10 +179,11 @@ static void cruor_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
 /* Installs a deny-by-default classic BPF filter (seccomp(2),
  * SECCOMP_SET_MODE_FILTER). Non-matching AUDIT_ARCH_* or any syscall outside
  * the allowlist traps with SIGSYS and is logged by cruor_sigsys_handler.
- * kill/tgkill/prlimit64 only reach the sandboxed process itself and fcntl may
- * not hand signal ownership to another process; both fail with EPERM.
- * // shortcut: ioctl(2) solo TCGETS/TIOCGWINSZ con argumento alto 0; subir si
- * el headless necesita más ioctls.
+ * mmap/mprotect reject PROT_EXEC (the renderer is ahead-of-time compiled and
+ * has no JIT); socket with network allows only AF_UNIX/AF_INET/AF_INET6
+ * SOCK_STREAM/SOCK_DGRAM; argument denials fail with EPERM.
+ * // shortcut: ioctl(2) solo TCGETS/TIOCGWINSZ (petición en args[1]), más
+ * FIONREAD con red; subir si el headless necesita más ioctls.
  * // shortcut: fchmod(2) solo modo 0600 en el perfil headless; archivos
  * preexistentes con otros permisos se rechazan con EPERM, subir si se permite
  * preservar modos ajenos.
@@ -166,22 +196,30 @@ int64_t blood_cruor_install_sandbox_seccomp(uint64_t allow_network) {
         if (cruor_nr(cruor_base_nrs[i]) != CRUOR_NR_NONE) base_n++;
     }
     for (uint32_t i = 0u; i < CRUOR_NR_LEN(cruor_net_nrs); i++) net_n++;
+    uint32_t extra_n = allow_network != 0u ? (uint32_t)CRUOR_NR_LEN(cruor_net_profile_nrs) : 0u;
     uint32_t fchmod_n = allow_network == 0u ? 1u : 0u;
-    uint32_t allow_checks = base_n + (allow_network != 0u ? net_n : 0u) + fchmod_n;
-    uint32_t net_checks = allow_network == 0u ? net_n : 0u;
+    uint32_t fionread_n = allow_network != 0u ? 1u : 0u;
+    uint32_t allow_checks = base_n + (allow_network != 0u ? net_n + extra_n : 0u) + fchmod_n;
+    uint32_t net_checks = allow_network == 0u ? net_n + 1u : 0u; /* + socket */
     uint32_t check0 = 4u;
-    /* kill, tgkill, prlimit64, fcntl, ioctl */
     uint32_t arg_check = check0 + allow_checks + net_checks;
-    uint32_t ioctl_block = arg_check + 5u;
-    uint32_t pid_block = ioctl_block + 5u;    /* 2: load pid, == self */
+    uint32_t prot_block = arg_check + 2u + (allow_network != 0u ? 1u : 0u);
+    uint32_t socket_block = prot_block + 2u;
+    /* kill, tgkill, prlimit64, fcntl, ioctl */
+    uint32_t arg_chain = socket_block + (allow_network != 0u ? 8u : 0u);
+    uint32_t thread_n = allow_network != 0u ? 2u : 0u; /* clone3, clone */
+    uint32_t ioctl_block = arg_chain + 5u + thread_n;
+    uint32_t pid_block = ioctl_block + 5u + fionread_n; /* 2: load pid, == self */
     uint32_t rlimit_block = pid_block + 2u;   /* 3: load pid, == 0 or self */
     uint32_t fcntl_block = rlimit_block + 3u; /* 3: load cmd, != F_SETOWN[_EX] */
     uint32_t fchmod_block = fcntl_block + 3u; /* 4: high half 0, mode == 0600 */
     uint32_t fchmod_mode = fchmod_block + 2u;
-    uint32_t deny_idx = fchmod_block + (fchmod_n != 0u ? 4u : 0u);
+    uint32_t clone_block = fcntl_block + 3u + 4u * fchmod_n;
+    uint32_t deny_idx = clone_block + thread_n;
     uint32_t eperm_idx = deny_idx + 1u;
-    uint32_t net_errno_idx = eperm_idx + 1u;
-    uint32_t allow_idx = net_errno_idx + (net_checks > 0u ? 1u : 0u);
+    /* One more verdict: EACCES without network, ENOSYS (clone3) with it. */
+    uint32_t errno_idx = eperm_idx + 1u;
+    uint32_t allow_idx = errno_idx + 1u;
     uint32_t total = allow_idx + 1u;
     if (total > CRUOR_BPF_MAX || allow_idx > 255u) return CRUOR_HARDEN_ERR_SECCOMP;
 
@@ -201,6 +239,8 @@ int64_t blood_cruor_install_sandbox_seccomp(uint64_t allow_network) {
     CRUOR_EQ_TO(CRUOR_SECCOMP_ARCH, 3u, 2u);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_TRAP);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
+    uint32_t args0 = (uint32_t)offsetof(struct seccomp_data, args);
+    uint32_t args1 = args0 + sizeof(uint64_t);
 
     for (uint32_t i = 0u; i < CRUOR_NR_LEN(cruor_base_nrs); i++) {
         uint32_t nr = cruor_nr(cruor_base_nrs[i]);
@@ -211,27 +251,64 @@ int64_t blood_cruor_install_sandbox_seccomp(uint64_t allow_network) {
         for (uint32_t i = 0u; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
             CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), allow_idx, 0u);
         }
+        for (uint32_t i = 0u; i < extra_n; i++) {
+            CRUOR_EQ_TO(cruor_nr(cruor_net_profile_nrs[i]), allow_idx, 0u);
+        }
     } else {
         for (uint32_t i = 0u; i < CRUOR_NR_LEN(cruor_net_nrs); i++) {
-            CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), net_errno_idx, 0u);
+            CRUOR_EQ_TO(cruor_nr(cruor_net_nrs[i]), errno_idx, 0u);
         }
+        /* With network denied, no socket of any domain/type can be created. */
+        CRUOR_EQ_TO(CRUOR_NR(41, 198), errno_idx, 0u);
+        /* Headless-only fchmod (mode 0600) for atomic PNG overwrite. */
         CRUOR_EQ_TO(CRUOR_NR(91, 52), fchmod_block, 0u);
     }
+    /* mmap(addr, len, prot, ...) and mprotect(addr, len, prot): args[2] holds
+     * prot (PROT_EXEC = 0x4, asm-generic/mman-common.h). The Blood renderer is
+     * ahead-of-time compiled and has no JIT, so executable mappings are denied. */
+    CRUOR_EQ_TO(CRUOR_NR(9, 222), prot_block, 0u);
+    CRUOR_EQ_TO(CRUOR_NR(10, 226), prot_block, allow_network != 0u ? 0u : arg_chain);
+    if (allow_network != 0u) CRUOR_EQ_TO(CRUOR_NR(41, 198), socket_block, arg_chain);
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+        args0 + 2u * sizeof(uint64_t));
+    {
+        uint32_t at = n++;
+        prog[at] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (uint32_t)PROT_EXEC,
+            (uint8_t)(eperm_idx - (at + 1u)), (uint8_t)(allow_idx - (at + 1u)));
+    }
+    if (allow_network != 0u) {
+        /* socket(domain, type, protocol): args[0] domain, args[1] type with
+         * SOCK_NONBLOCK/SOCK_CLOEXEC flag bits. Only TCP/UDP/IPC sockets. */
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
+        CRUOR_EQ_TO(AF_UNIX, socket_block + 4u, 0u);
+        CRUOR_EQ_TO(AF_INET, socket_block + 4u, 0u);
+        CRUOR_EQ_TO(AF_INET6, socket_block + 4u, eperm_idx);
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_ALU | BPF_AND | BPF_K, 0x7FFU);
+        CRUOR_EQ_TO(SOCK_STREAM, allow_idx, 0u);
+        CRUOR_EQ_TO(SOCK_DGRAM, allow_idx, eperm_idx);
+    }
     /* ioctl(fd, request, arg): only the request, args[1], with a zero high
-     * half: read-only terminal/winsize (TCGETS/TIOCGWINSZ, ioctls.h). */
+     * half: read-only terminal/winsize (TCGETS/TIOCGWINSZ, ioctls.h), plus
+     * FIONREAD with network. */
     uint32_t self = (uint32_t)getpid();
-    uint32_t args0 = (uint32_t)offsetof(struct seccomp_data, args);
-    uint32_t args1 = args0 + sizeof(uint64_t);
     CRUOR_EQ_TO(CRUOR_NR(62, 129), pid_block, 0u);
     CRUOR_EQ_TO(CRUOR_NR(234, 131), pid_block, 0u);
     CRUOR_EQ_TO(CRUOR_NR(302, 261), rlimit_block, 0u);
     CRUOR_EQ_TO(CRUOR_NR(72, 25), fcntl_block, 0u);
+    if (thread_n != 0u) {
+        CRUOR_EQ_TO(CRUOR_NR(435, 435), errno_idx, 0u);
+        CRUOR_EQ_TO(CRUOR_NR(56, 220), clone_block, 0u);
+    }
     /* Anything that is not ioctl(2) here is outside the allowlist. */
     CRUOR_EQ_TO(CRUOR_NR(16, 29), ioctl_block, deny_idx);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1 + 4u);
     CRUOR_EQ_TO(0u, 0u, deny_idx);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
     CRUOR_EQ_TO((uint32_t)TCGETS, allow_idx, 0u);
+    if (fionread_n != 0u) {
+        CRUOR_EQ_TO((uint32_t)FIONREAD, allow_idx, 0u);
+    }
     CRUOR_EQ_TO((uint32_t)TIOCGWINSZ, allow_idx, deny_idx);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
     CRUOR_EQ_TO(self, allow_idx, eperm_idx);
@@ -248,13 +325,18 @@ int64_t blood_cruor_install_sandbox_seccomp(uint64_t allow_network) {
         prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args1);
         CRUOR_EQ_TO(CRUOR_FCHMOD_MODE, allow_idx, eperm_idx);
     }
+    if (thread_n != 0u) {
+        prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args0);
+        uint32_t at = n++;
+        prog[at] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, (uint32_t)CLONE_THREAD,
+            (uint8_t)(allow_idx - (at + 1u)), (uint8_t)(deny_idx - (at + 1u)));
+    }
 #undef CRUOR_EQ_TO
 
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_TRAP);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EPERM);
-    if (net_checks > 0u) {
-        prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)EACCES);
-    }
+    prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | (uint32_t)(thread_n != 0u ? ENOSYS : EACCES));
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, (uint32_t)SECCOMP_RET_ALLOW);
     if (n != total) return CRUOR_HARDEN_ERR_SECCOMP;
 
