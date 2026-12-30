@@ -42,8 +42,13 @@ fn iso_abort_for_input(h: WorkerHandle) needs { WorkerProcess } {
     let _ = worker_wait_child(h.pid, 1000i64)
 }
 
-pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) {
+pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) needs { std.sys.Fs } {
     let form = loaded.form.clone()
+    s.jar = loaded.jar.clone()
+    if loaded.storage.len() > 0u64 {
+        let page_url = if s.page_url.len() > 0u64 { s.page_url.clone() } else { s.url.clone() }
+        let _ = host_storage_write_origin(s.data_dir.clone(), page_url, loaded.storage.clone())
+    }
     s.title = loaded.title
     s.width = loaded.width
     s.height = loaded.height
@@ -51,6 +56,7 @@ pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) {
     s.links = loaded.links
     s.controls = loaded.controls
     s.hit_boxes = loaded.hit_boxes
+    s.iso_has_timers = loaded.has_timers
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
     match form {
@@ -61,7 +67,8 @@ pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) {
                 s.pending = Option.Some(req.url.clone())
                 s.status = "submitting form...".clone()
             } else {
-                s.status = "POST form submission not supported in isolated mode".clone()
+                s.pending_post = Option.Some(req)
+                s.status = "submitting POST...".clone()
             }
         }
         .None => {},
@@ -81,6 +88,26 @@ fn iso_fail_page(mut s: State, reason: str) {
     s.iso = Option.None
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
+}
+
+/// Sends a throttled tick event while the child has pending timers.
+pub fn iso_tick(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    if s.iso is .None || !s.iso_has_timers { return }
+    let now_ms = wall_secs() * 1000u64
+    if now_ms < s.iso_last_tick_ms + 50u64 { return }
+    s.iso_last_tick_ms = now_ms
+    let session_opt = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return,
+    }
+    let session = session_opt
+    let (loaded, err) = iso_send_event(mut session, "tick".clone(), 0i64, 0i64, "".clone(), now_ms, s.jar.clone())
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return
+    }
+    s.iso = Option.Some(session)
+    iso_apply_loaded(mut s, move loaded)
 }
 
 /// Click routing for `--isolated`: forwards the hit node to the child, then
@@ -116,6 +143,18 @@ pub fn iso_browser_click(mut s: State, x: f32, y: f32, jar: CookieJar) -> bool n
             let has_form = loaded.form is .Some(_)
             iso_apply_loaded(mut s, move loaded)
             if has_form { return true }
+            let focus: Option<PageControl> = Option.None
+            for c in s.controls.clone() {
+                if c.node == nid && (c.tag == "input" || c.tag == "textarea")
+                    && c.kind != "checkbox" && c.kind != "submit" && c.kind != "button" {
+                    focus = Option.Some(c.clone())
+                }
+            }
+            s.focused_control = focus
+            match s.focused_control.clone() {
+                .Some(c) => { s.status = "typing in ${c.tag}".clone() },
+                .None => {},
+            }
         }
         .None => {},
     }
@@ -138,6 +177,27 @@ pub fn iso_browser_click(mut s: State, x: f32, y: f32, jar: CookieJar) -> bool n
         .None => {},
     }
     if hit_node is .None { s.status = "no link here".clone() }
+    true
+}
+
+
+/// Pastes cleaned clipboard text into the focused form control in the child.
+pub fn iso_browser_paste(mut s: State, node: u64, form_id: u64, text: str, jar: CookieJar) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session_opt = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return false,
+    }
+    let session = session_opt
+    let (loaded, err) = iso_send_event(
+        mut session, "paste".clone(), node.to_i64(), form_id.to_i64(), text, wall_secs() * 1000u64, jar,
+    )
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return false
+    }
+    s.iso = Option.Some(session)
+    iso_apply_loaded(mut s, move loaded)
+    s.status = "pasted".clone()
     true
 }
 

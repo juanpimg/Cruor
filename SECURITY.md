@@ -60,11 +60,12 @@ after a fix is available.
 These are open, tracked limitations — not fixed behavior:
 
 - **TLS/cripto sin auditar** (`pkg/http`, `pkg/tls`): pre-alpha.
-- **Sin sandbox del shell `--ui`**: Landlock + seccomp + rlimits están
-  *enforced* en el renderer headless (`--dump`, PNG y `--mcp` con Landlock fs);
-  el shell `--ui` de un solo proceso sigue sin aislamiento (Wayland/GPU/fuentes).
-- **Sin proceso por documento**: la página y el shell comparten proceso en
-  `--ui`; el aislamiento por proceso con IPC tipado es P0.7.
+- **Shell `--ui` aislado por defecto**: un hijo por documento con Landlock
+  deny-all + seccomp + rlimits renderiza el contenido; el padre conserva
+  ventana/red/cookies/disco y valida la IPC. `--no-isolation` vuelve al proceso
+  único sin sandbox con aviso explícito.
+- **Límites del shell aislado**: `--no-isolation` sigue sin aislamiento; el
+  fetch del padre expone un único punto de adaptación para credentials/CSP/SRI.
 - **Sin fuzzing continuo**: the previous fuzz targets were retired with the
   engine rewrite; new Blood targets are pending.
 - **Fuentes web**: no WOFF2 support yet, so no font-decoder attack surface, but

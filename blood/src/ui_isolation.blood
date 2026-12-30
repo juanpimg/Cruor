@@ -19,12 +19,14 @@ pub struct IsolationSession {
     pub next_id: u64,
     pub page_url: str,
     pub base_dir: str,
+    pub doc_base_url: str = "",
     pub allow_private: bool,
     pub allowed_origins: Vec<str>,
     pub req_count: u64,
     pub req_bytes: u64,
     pub csp_header: str = "",
     pub resource_meta: Vec<(str, str, str)> = [],
+    pub jar: CookieJar = CookieJar.new(),
 }
 
 pub struct IsoLoaded {
@@ -40,6 +42,9 @@ pub struct IsoLoaded {
     pub hit_boxes: Vec<HitBox>,
     pub session: Option<IsolationSession>,
     pub form: Option<FormRequest> = .None,
+    pub storage: str = "",
+    pub has_timers: bool = false,
+    pub jar: CookieJar = CookieJar.new(),
 }
 
 pub fn IsoLoaded.empty() -> IsoLoaded {
@@ -56,6 +61,9 @@ pub fn IsoLoaded.empty() -> IsoLoaded {
         hit_boxes: [],
         session: Option.None,
         form: Option.None,
+        storage: "",
+        has_timers: false,
+        jar: CookieJar.new(),
     }
 }
 
@@ -95,6 +103,7 @@ pub fn iso_session_spawn(allow_private: bool, allowed_origins: Vec<str>) -> Resu
         next_id: 2u64,
         page_url: "".clone(),
         base_dir: "".clone(),
+        doc_base_url: "".clone(),
         allow_private,
         allowed_origins: allowed_origins.clone(),
         req_count: 0u64,
@@ -125,10 +134,12 @@ pub fn iso_collect_response(
     jar: CookieJar,
     now_secs: u64,
 ) -> (IsoLoaded, str) needs { std.sys.Fs, http.Client, WorkerProcess } {
+    session.jar = jar.clone()
     let meta: Option<IsoMeta> = Option.None
     let pixels: Vec<u8> = []
     let expected: u64 = 0u64
     let complete = false
+    let storage = "".clone()
     while !complete {
         match worker_client_recv_with(session.handle, ISO_LOAD_TIMEOUT_MS, mut session.client) {
             .None => {
@@ -144,7 +155,7 @@ pub fn iso_collect_response(
                             iso_abort_handle(session.handle)
                             return (IsoLoaded.empty(), "renderer protocol error: request id".clone())
                         }
-                        if !iso_handle_request(mut session, req_id, kind, context, url, page_url.clone(), base_dir.clone(), jar.clone(), now_secs) {
+                        if !iso_handle_request(mut session, req_id, kind, context, url, page_url.clone(), base_dir.clone(), now_secs) {
                             iso_abort_handle(session.handle)
                             return (IsoLoaded.empty(), "renderer protocol error: resource send".clone())
                         }
@@ -196,11 +207,12 @@ pub fn iso_collect_response(
                         iso_abort_handle(session.handle)
                         return (IsoLoaded.empty(), "renderer error".clone())
                     }
-                    WorkerOut.Storage { data: _ } => {
-                        if id != active_id {
+                    WorkerOut.Storage { data } => {
+                        if id != active_id || data.len() > 65_536u64 {
                             iso_abort_handle(session.handle)
-                            return (IsoLoaded.empty(), "renderer protocol error: storage id".clone())
+                            return (IsoLoaded.empty(), "renderer protocol error: storage".clone())
                         }
+                        storage = data.clone()
                     }
                     _ => {
                         iso_abort_handle(session.handle)
@@ -230,6 +242,9 @@ pub fn iso_collect_response(
         hit_boxes: m.hit_boxes.clone(),
         session: Option.None,
         form: m.form.clone(),
+        storage: storage.clone(),
+        has_timers: m.has_timers,
+        jar: session.jar.clone(),
     }
     (loaded, "".clone())
 }
@@ -259,10 +274,13 @@ pub fn iso_load_document(
     }
     session.page_url = page_url.clone()
     session.base_dir = base_dir.clone()
+    let dbase = parse(html.clone())
+    session.doc_base_url = resolve_doc_base(page_url.clone(), first_base_href(dbase))
     session.allow_private = allow_private
     session.allowed_origins = allowed_origins.clone()
     session.csp_header = csp_header.clone()
     session.resource_meta = resource_meta.clone()
+    session.jar = jar.clone()
     let load_id = session.next_id
     session.next_id += 1u64
     let html_bytes = std.bytes.of_str(html.clone())
@@ -328,8 +346,8 @@ pub fn iso_close_state(mut s: State) needs { WorkerProcess } {
 /// 1) child denies filesystem reads and socket creation, 2) static render via
 /// the child returns pixels/meta, 3) killing the child is detected and a fresh
 /// session still works (crash recovery).
-pub fn iso_probe_cli(page_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, http.Client, WorkerProcess } {
-    let session = match iso_session_spawn(false, []) {
+pub fn iso_probe_cli(page_path: str, allow_private: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, http.Client, WorkerProcess } {
+    let session = match iso_session_spawn(allow_private, []) {
         .Ok(x) => x,
         .Err(e) => {
             std.sys.Stdio.eprintln("isolation-probe: FAIL spawn: ${e}")
@@ -358,17 +376,38 @@ pub fn iso_probe_cli(page_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ht
         return 1u8
     }
     // 2) static document render through the sandboxed child
-    let html = if page_path.len() > 0u64 {
+    let is_remote = is_navigable_url(page_path.clone())
+    let html = if is_remote {
+        let raw = fetch_remote_bytes_with_cookie_policy(page_path.clone(), 8u64 * 1024u64 * 1024u64, "".clone(), allow_private)
+        match (try std.text.from_utf8(raw)) {
+            .Ok(t) => t,
+            .Err(_) => "".clone(),
+        }
+    } else if page_path.len() > 0u64 {
         read_document(page_path.clone())
     } else {
-        "<html><head><title>Isolation Probe</title><style>body{margin:8px;background:#eef}</style></head><body><h1>Isolated renderer</h1><p>static page via sandboxed child</p><form action=\"/s\"><input name=\"q\" type=\"text\"><button>Go</button></form></body></html>".clone()
+        "<html><head><title>Isolation Probe</title><style>body{margin:8px;background:#eef}</style><script>var seen = localStorage.getItem('k') || 'missing'; localStorage.setItem('seen', seen); setTimeout(function(){ localStorage.setItem('timer', 'fired'); }, 10);</script></head><body><h1>Isolated renderer</h1><p>static page via sandboxed child</p><form action=\"/s\"><input name=\"q\" type=\"text\"><button>Go</button></form></body></html>".clone()
     }
     let page_url = if page_path.len() > 0u64 { page_path.clone() } else { "probe.html".clone() }
-    let base_dir = if page_path.len() > 0u64 { dir_name(page_path.clone()) } else { ".".clone() }
-    let (il, err) = iso_load_document(move session, html, page_url, base_dir, 1000u64, 1000u64, "".clone(), CookieJar.new(), false, [], "".clone(), [])
+    let base_dir = if is_remote { materialize_base_dir(page_path.clone()) } else if page_path.len() > 0u64 { dir_name(page_path.clone()) } else { ".".clone() }
+    let storage_in = if page_path.len() == 0u64 { "{\"k\":\"v\"}".clone() } else { "".clone() }
+    let combined = iso_combined_csp("".clone(), html.clone())
+    let meta = iso_resource_meta_from_dom(parse(html.clone()), page_url.clone())
+    let child_html = csp_inject_meta(html, combined.clone())
+    let (il, err) = iso_load_document(move session, child_html, page_url, base_dir, 1000u64, 1000u64, storage_in, CookieJar.new(), allow_private, [], combined, meta)
     if err.len() > 0u64 {
         std.sys.Stdio.eprintln("isolation-probe: FAIL load: ${err}")
         return 1u8
+    }
+    if is_remote {
+        std.sys.Stdio.eprintln("isolation-probe: remote storage=${il.storage}")
+    }
+    if page_path.len() == 0u64 {
+        if !il.storage.contains("\"seen\":\"v\"") {
+            std.sys.Stdio.eprintln("isolation-probe: FAIL localStorage hydrate: ${il.storage}")
+            iso_close_opt(il.session)
+            return 1u8
+        }
     }
     if il.width == 0u64 || il.height == 0u64 || il.pixels.len() != il.width * il.height * 4u64 {
         std.sys.Stdio.eprintln("isolation-probe: FAIL render dimensions")
@@ -394,24 +433,32 @@ pub fn iso_probe_cli(page_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ht
             return 1u8
         }
     }
+    if page_path.len() == 0u64 {
+        let (tick_loaded, tick_err) = iso_send_event(mut probe_session, "tick".clone(), 0i64, 0i64, "".clone(), 5000u64, CookieJar.new())
+        if tick_err.len() > 0u64 || !tick_loaded.storage.contains("\"timer\":\"fired\"") {
+            std.sys.Stdio.eprintln("isolation-probe: FAIL timer tick: ${tick_err} ${tick_loaded.storage}")
+            iso_close_opt(il.session)
+            return 1u8
+        }
+    }
     // 3) kill the child and verify the parent detects the crash, then a fresh
     // session still renders (reload path).
     let _ = worker_kill_child(rendered_session.handle.pid, 9i32)
     let _ = worker_wait_child(rendered_session.handle.pid, 1000i64)
-    let (dead, dead_err) = iso_load_document(move rendered_session, "<html><body>after kill</body></html>".clone(), "probe2.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), false, [], "".clone(), [])
+    let (dead, dead_err) = iso_load_document(move rendered_session, "<html><body>after kill</body></html>".clone(), "probe2.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), allow_private, [], "".clone(), [])
     if dead_err.len() == 0u64 {
         std.sys.Stdio.eprintln("isolation-probe: FAIL dead child not detected")
         iso_close_opt(dead.session)
         return 1u8
     }
-    let fresh = match iso_session_spawn(false, []) {
+    let fresh = match iso_session_spawn(allow_private, []) {
         .Ok(x) => x,
         .Err(e) => {
             std.sys.Stdio.eprintln("isolation-probe: FAIL respawn: ${e}")
             return 1u8
         }
     }
-    let (ok2, err2) = iso_load_document(move fresh, "<html><head><title>Reloaded</title></head><body>ok</body></html>".clone(), "reload.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), false, [], "".clone(), [])
+    let (ok2, err2) = iso_load_document(move fresh, "<html><head><title>Reloaded</title></head><body>ok</body></html>".clone(), "reload.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), allow_private, [], "".clone(), [])
     if err2.len() > 0u64 || ok2.width == 0u64 {
         std.sys.Stdio.eprintln("isolation-probe: FAIL reload: ${err2}")
         iso_close_opt(ok2.session)

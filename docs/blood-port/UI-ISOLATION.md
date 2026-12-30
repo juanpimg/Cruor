@@ -55,7 +55,8 @@ Se mantiene la versión 1 y los mensajes existentes (`Open`, `Snapshot`,
 
 Los frames pueden superar 64 KiB: el emisor parte el wire en trozos
 `<= WORKER_MAX_MSG`; el receptor ya reensambla por longitud. El cuerpo de un
-frame sigue limitado a `SANDBOX_MAX_FRAME_BYTES` (1 MiB).
+frame está limitado a `SANDBOX_MAX_FRAME_BYTES` (16 MiB) y los píxeles viajan
+en trozos contiguos de 256 KiB con tope total de 128 MiB.
 
 ## 3. Porciones verticales (orden de implementación)
 
@@ -78,36 +79,40 @@ frame sigue limitado a `SANDBOX_MAX_FRAME_BYTES` (1 MiB).
 
 ## 4. Verificación
 
-- Tests puros de protocolo/meta/validación de recursos (sin FFI).
+- Tests puros de protocolo/meta/validación de recursos y de hijo hostil
+  (frames truncados/gigantes, tags/tipos desconocidos, origen falso y exceso
+  de peticiones/bytes).
 - Prueba con proceso real: `cruor --isolation-probe` lanza el hijo sandbox y
   comprueba que `open("/etc/passwd")` y crear/conectar sockets fallan dentro
-  del hijo, que el handshake y un render real funcionan, y que matar el hijo
-  se detecta como error recuperable.
-- `--ui --isolated <url>` manual contra fixture local.
+  del hijo, render con fuentes del padre, localStorage hidratado/exportado,
+  timer por tick, fetch por IPC, evento de entrada y kill + respawn.
+- `cruor --isolation-compare <page> [width]` compara píxeles, metadatos e
+  interacción (teclado/click) con y sin aislar. Medido: 8 fixtures, las 3
+  páginas guardadas (`arch_wiki`, `debian_intro`, `curl_se`) y fixtures e2e:
+  0 bytes distintos, misma altura/links/controles/hit-boxes e interacción igual.
 
 ## 5. Estado y límites conocidos
 
-- **Modo**: `--isolated` explícito (`cruor --ui --isolated <url|ruta>`). El
-  modo por defecto del shell sigue en un proceso porque faltan piezas de la
-  porción 4 (abajo).
-- **Porción 1 (estática) — completa**: HTML se carga en el padre y se renderiza
-  en el hijo con `MemFs`; meta + píxeles troceados vuelven validados.
-- **Porción 2 (subrecursos) — completa**: el hijo pide por IPC
-  `<link rel=stylesheet>`, `<img>`, `<script src>`, `@import` y `url(...)`; el
-  padre aplica origen/egress/cookies/límites y responde; el hijo materializa
-  en memoria.
-- **Porción 3 (entrada/scroll/formularios) — parcial**: scroll y enlaces en el
-  padre; click/tecla y edición de `input`/`textarea`, checkbox, select y
-  submit GET reenviados al hijo. Submit POST queda bloqueado explícitamente en
-  modo aislado (no se renderiza contenido POST en el padre).
-- **Porción 4 (JS vivo/fetch/localStorage) — parcial**: scripts inline y
-  externos se ejecutan en el hijo; `tick` existe en el protocolo pero el padre
-  aún no programa timers, y `fetch()`/`localStorage` no están mediados por IPC
-  (no hay fuga de red/disco: simplemente no completan/persisten).
-- **Porción 5 (crash/recarga) — completa**: timeout/muerte del hijo ⇒ página
-  de error local generada por el padre y `Reload` relanza un hijo; el bucle de
-  ventana sigue vivo. Verificado con `cruor --isolation-probe` (proceso real:
-  `fs_denied=true net_denied=true`, render, evento, kill + respawn).
-- **Límites por shortcut**: documento 512 KiB, recurso 512 KiB, meta 60 KiB,
-  bitmap 64 MiB, 64 peticiones/4 MiB por carga, timeout de carga 10 s, cap de
-  handshake 5 s. Tests puros en `ui_isolation_tests.blood`.
+- **Modo por defecto**: `--ui` aísla por defecto. `--no-isolation` vuelve al
+  proceso único con aviso explícito por stderr. `--isolated` sigue aceptado.
+- **Fuentes**: el padre lee las fuentes del sistema (y `@font-face` por
+  subrecursos) y las envía al hijo; el texto aislado sale píxel a píxel igual.
+- **Porciones 1–5**: estática, subrecursos, entrada/scroll/formularios
+  (incluido POST y `<base href>`), JS vivo (timers, fetch/XHR y localStorage
+  por IPC) y crash/recarga están cableadas. El fetch del padre tiene un único
+  punto de llamada (`iso_parent_fetch`) para adaptar credentials/CSP/SRI.
+- **Origen y red**: el padre deriva página, cookies y almacenamiento de su
+  propio estado; rechaza contextos cross-origin y orígenes de fetch del hijo.
+  `iso_parent_fetch` aplica credentials/CORS/preflight, CSP connect-src,
+  mixed content, IP validada (`CruorLookup`) y Set-Cookie (HttpOnly nunca se
+  expone al hijo).
+- **Límites por shortcut**: documento/recurso 8 MiB (CSS 2 MiB, script
+  512 KiB), frame 16 MiB, meta 500 KiB, bitmap 128 MiB, 256 peticiones y
+  64 MiB totales por carga, timeout de carga 10 s y handshake 5 s. Tests en
+  `ui_isolation_tests.blood`.
+- **Shell diario**: sesión persistente (`session.tsv`), historial persistente
+  (`history.tsv`), buscar/zoom, copiar/pegar, menú contextual (Shift+F10 y
+  botón derecho), cerrar/reabrir pestaña y atajos (Ctrl+C/V/R/Shift+R/F5,
+  Alt+←/→, Ctrl+1..9, PageUp/Down, Home/End). Tests en `shell_daily_tests.blood`.
+- **Pendiente conocido**: `--no-isolation` no aplica Landlock (comportamiento
+  legado documentado); WOFF2 sigue fuera de alcance.

@@ -6,24 +6,27 @@ namespace cruor
 // an in-memory `std.sys.MemFs`, so the existing pure render path works without
 // ever granting the child OS filesystem or network authority.
 
-// // shortcut: 512 KiB document cap, raise with chunked document streaming.
-pub const ISO_MAX_DOCUMENT_BYTES: u64 = 512u64 * 1024u64
-// // shortcut: 512 KiB per resource reply, raise with chunked resource frames.
-pub const ISO_MAX_RESOURCE_BYTES: u64 = 512u64 * 1024u64
-// // shortcut: 64 resource requests and 4 MiB total per load, tune with real pages.
-pub const ISO_MAX_REQUESTS: u64 = 64u64
-pub const ISO_MAX_TOTAL_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+// // shortcut: 8 MiB document cap (wire sent in 64 KiB chunks), raise with shared memory.
+pub const ISO_MAX_DOCUMENT_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+// // shortcut: 8 MiB per resource reply (wire sent in 64 KiB chunks), raise with shared memory.
+pub const ISO_MAX_RESOURCE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+// // shortcut: 256 requests and 64 MiB total per load, raise with per-site budgets.
+pub const ISO_MAX_REQUESTS: u64 = 256u64
+pub const ISO_MAX_TOTAL_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 // // shortcut: 256 KiB pixel chunks and 64 MiB bitmap cap, raise with streaming paint.
 pub const ISO_PIXEL_CHUNK: u64 = 256u64 * 1024u64
-pub const ISO_MAX_PIXELS: u64 = 64u64 * 1024u64 * 1024u64
+pub const ISO_MAX_PIXELS: u64 = 128u64 * 1024u64 * 1024u64
 pub const ISO_MAX_WIDTH: u64 = 4096u64
-pub const ISO_MAX_HEIGHT: u64 = 65536u64
+pub const ISO_MAX_HEIGHT: u64 = 131072u64
 pub const ISO_MAX_PATH_BYTES: u64 = 512u64
 
 pub const ISO_KIND_CSS: u32 = 0u32
 pub const ISO_KIND_IMAGE: u32 = 1u32
 pub const ISO_KIND_SCRIPT: u32 = 2u32
 pub const ISO_KIND_IMPORT: u32 = 3u32
+pub const ISO_KIND_FONT: u32 = 4u32
+pub const ISO_KIND_FETCH: u32 = 5u32
+pub const ISO_FONT_SLOTS: u64 = 13u64
 
 pub struct IsoWorkerDoc {
     pub url: str,
@@ -172,6 +175,19 @@ fn iso_collect_dom(d: Dom, page_url: str) -> Vec<(u32, str, str)> {
     out
 }
 
+
+/// Maps leading `../` segments to `_up/` so MemFs never sees parent segments.
+pub fn iso_mem_alias(path: str) -> str {
+    let rest = path.clone()
+    let prefix = ""
+    while rest.starts_with("../") {
+        prefix.push("_up/")
+        rest = rest[3..rest.len()].clone()
+    }
+    if prefix.len() == 0u64 { return path.clone() }
+    "${prefix}${rest}".clone()
+}
+
 fn iso_mem_path_ok(path: str) -> bool {
     if path.len() == 0 || path.len() > ISO_MAX_PATH_BYTES { return false }
     if path.contains("\0") { return false }
@@ -195,7 +211,7 @@ pub fn iso_mem_write(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn iso_wait_resource(req_id: u64) -> Option<WorkerIn> needs { WorkerProcess } {
+pub fn iso_wait_resource(req_id: u64) -> Option<WorkerIn> needs { WorkerProcess } {
     let loop_state = WorkerIpcLoop.new()
     let buf: Vec<u8> = []
     let k: u64 = 0u64
@@ -289,7 +305,12 @@ fn iso_worker_load(
     let frames: Vec<SandboxFrame> = []
     provide { std.sys.MemFs } {
         let d = parse(html.clone())
-        let queue = iso_collect_dom(d, url.clone())
+        let queue: Vec<(u32, str, str)> = []
+        for slot in 0..ISO_FONT_SLOTS {
+            queue.push((ISO_KIND_FONT, "".clone(), "${slot}".clone()))
+        }
+        let dom_q = iso_collect_dom(d, url.clone())
+        for q in dom_q { queue.push(q.clone()) }
         let seen = Map.new<str, bool>()
         let externals: Vec<(str, str)> = []
         let resources: Vec<(str, Vec<u8>)> = []
@@ -318,8 +339,9 @@ fn iso_worker_load(
                     if bytes.len() == 0u64 || bytes.len() > ISO_MAX_RESOURCE_BYTES { continue }
                     if total_bytes + bytes.len() > ISO_MAX_TOTAL_BYTES { break }
                     total_bytes += bytes.len()
-                    if !iso_mem_write(local_path.clone(), bytes.clone()) { continue }
-                    resources.push((local_path.clone(), bytes.clone()))
+                    let write_path = iso_mem_alias(local_path.clone())
+                    if !iso_mem_write(write_path.clone(), bytes.clone()) { continue }
+                    resources.push((write_path.clone(), bytes.clone()))
                     if kind == ISO_KIND_SCRIPT {
                         let text = match frame_try_from_utf8(bytes) {
                             .Some(t) => t,
@@ -339,7 +361,7 @@ fn iso_worker_load(
                         let next_ctx = if iso_is_http_url(url.clone()) {
                             if rurl.len() > 0u64 { rurl.clone() } else { context.clone() }
                         } else {
-                            local_path.clone()
+                            write_path.clone()
                         }
                         iso_scan_css(css, next_ctx, mut queue)
                     }
@@ -347,18 +369,33 @@ fn iso_worker_load(
                 _ => {},
             }
         }
-        let (rendered, sh) = render_document_hosted_with_externals_csp(
-            html, w, base.clone(), now_ms, externals, "".clone(), url.clone(),
+        let init_script = if storage.len() > 0u64 {
+            "__cruor_import_storage(${iso_json_quote(storage.clone())}); __cruor_storage_mark_saved();".clone()
+        } else { "".clone() }
+        let render_base = iso_mem_alias(base.clone())
+        let (rendered0, sh) = render_document_hosted_with_externals_init_csp(
+            html, w, render_base.clone(), now_ms, externals, init_script, "".clone(), url.clone(),
         )
-        let meta = iso_meta_encode(rendered.clone())
+        let settled = iso_worker_fetch_pump(mut sh, url.clone())
+        let rendered = if settled > 0u64 {
+            finish_render(sh.ix.dom.clone(), w, render_base.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone())
+        } else {
+            rendered0
+        }
+        let timers = sh.has_timers()
+        let meta = iso_meta_encode_full(rendered.clone(), Option.None, timers)
         frames.push(SandboxFrame.Out { id, msg: WorkerOut.Doc { meta } })
+        let storage_out = iso_storage_export(mut sh)
+        if storage_out.len() > 0u64 {
+            frames.push(SandboxFrame.Out { id, msg: WorkerOut.Storage { data: storage_out } })
+        }
         let px = iso_pixel_frames(id, rendered.clone())
         for f in px { frames.push(f.clone()) }
         st.html = ""
         st.width = w
         st.iso = Option.Some(IsoWorkerDoc {
             url: url.clone(),
-            base: base.clone(),
+            base: render_base.clone(),
             width: w,
             now_ms,
             dom: sh.ix.dom.clone(),
@@ -372,6 +409,18 @@ fn iso_worker_load(
     frames
 }
 
+
+pub fn iso_storage_export(mut sh: ScriptHost) -> str {
+    let dirty = match sh.ix.lookup("__cruor_storage_dirty") {
+        .Bool(true) => true,
+        _ => false,
+    }
+    if !dirty { return "".clone() }
+    let raw = sh.ix.eval_str_expr("__cruor_export_storage()")
+    if raw.len() == 0u64 || raw.len() > 65_536u64 { return "".clone() }
+    let _ = sh.ix.run_source("__cruor_storage_mark_saved();")
+    raw
+}
 
 /// In-child sandbox self-check: attempts to read /etc/passwd and to create a
 /// listening socket. Both must fail when Landlock+seccomp are installed.

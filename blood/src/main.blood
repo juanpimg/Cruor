@@ -21,19 +21,31 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         || nav_has_arg(args.clone(), "--allow-private-networks")
     let json = nav_has_arg(args.clone(), "--json")
     let pos_all = agent_strip_egress_flags(args.clone())
-    let pos = nav_args_without(pos_all, "--isolated")
+    let pos1 = nav_args_without(pos_all, "--isolated")
+    let pos = nav_args_without(pos1, "--no-isolation")
     // --once is accepted: the step runner is one-shot by design.
     if pos.len() > 0 && pos[0] == "--ui" {
         let start: str = if pos.len() > 1 { pos[1].clone() } else { "fixtures/01-simple-article.html".clone() }
+        if nav_has_arg(args.clone(), "--no-isolation") {
+            std.sys.Stdio.eprintln("warning: --no-isolation runs web content in the main process without a sandbox")
+        }
+        let explicit = pos.len() > 1
         provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), ui.WindowHost, WorkerProcess } {
-            run_browser(start)?
+            run_browser(start, !explicit)?
         }
         return 0u8
     }
+    if pos.len() > 0 && pos[0] == "--isolation-compare" && pos.len() > 1 {
+        let cw: u64 = if pos.len() > 2 { std.num.parse_u64(pos[2].clone()) ?? 1000u64 } else { 1000u64 }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), WorkerProcess } {
+            return iso_compare_cli(pos[1].clone(), cw)
+        }
+    }
     if pos.len() > 0 && pos[0] == "--isolation-probe" {
         let page: str = if pos.len() > 1 { pos[1].clone() } else { "".clone() }
+        let probe_private = allow_private || (pos.len() > 2 && pos[2] == "--allow-private")
         provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), WorkerProcess } {
-            return iso_probe_cli(page)
+            return iso_probe_cli(page, probe_private)
         }
     }
     if pos.len() > 0 && pos[0] == "--frame-probe" {
@@ -150,7 +162,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
 /// Navigation happens here, in `main`: the window callbacks cannot hold
 /// capabilities, so each action is resolved to a document first and the window
 /// only renders the state it is handed.
-pub fn run_browser(start: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, ui.WindowHost, WorkerProcess } fails { std.sys.IoError, std.Malformed } {
+pub fn run_browser(start: str, restore_session: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, ui.WindowHost, WorkerProcess } fails { std.sys.IoError, std.Malformed } {
     let initial = disk_init_state(mut State.empty())
     let (with_page, first) = load_target_cached(mut initial.clone(), start.clone())
     let h = History.push(History.new(), first.url.clone())
@@ -167,6 +179,30 @@ pub fn run_browser(start: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
         hit_boxes: first.hit_boxes,
         page_url: first.url.clone(),
         iso: first_iso,
+        iso_has_timers: first.has_timers,
+    }
+    shell_set_find_lines(mut state, first.find_lines)
+    shell_record_visit(mut state, state.url.clone(), state.title.clone(), wall_secs())
+    let visits = shell_history_load(state.data_dir.clone())
+    let sh0 = match state.shell.clone() { .Some(x) => x, .None => ShellState.empty() }
+    sh0.history_visits = visits
+    state.shell = Option.Some(sh0)
+    if restore_session {
+        match shell_session_load(state.data_dir.clone()) {
+            .Some(saved) => {
+                if saved.tabs.len() > 0u64 {
+                    let active = ShellState.active_tab(saved.clone())
+                    state.tab_pages = []
+                    state.shell = Option.Some(saved)
+                    state.url = active.url.clone()
+                    state.title = active.title.clone()
+                    state.scroll = active.scroll
+                    state.pending = Option.Some(active.url)
+                    state.history_before_pending = state.history.clone()
+                }
+            }
+            .None => {},
+        }
     }
     let outcome = provide { ui.WindowHost } {
         browser_loop(move state)
@@ -186,6 +222,8 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
     let (next_state, loaded) = load_target_cached(mut s.clone(), target.clone())
     s = next_state
     s.loading = false
+    // Network/TLS error page (daily-use networking): show the rendered error
+    // page instead of rolling back to the previous document.
     if loaded.error {
         iso_close_opt(old_iso)
         s.iso = loaded.iso
@@ -205,6 +243,7 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
         s.revision += 1
         s.budget = FrameBudget.invalidate(s.budget.clone())
         s.needs_upload = true
+        shell_set_find_lines(mut s, loaded.find_lines.clone())
         shell_sync_tab(mut s)
         return
     }
@@ -219,6 +258,7 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
     }
     iso_close_opt(old_iso)
     s.iso = loaded.iso
+    s.iso_has_timers = loaded.has_timers
     s.script_host = loaded.script_host
     s.url = loaded.url.clone()
     s.page_url = loaded.url.clone()
@@ -238,6 +278,9 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
     s.history = commit_navigation(s.history.clone(), target.clone(), loaded.url)
+    shell_set_find_lines(mut s, loaded.find_lines.clone())
+    shell_record_visit(mut s, s.url.clone(), s.title.clone(), wall_secs())
+    shell_persist_state(s)
     shell_sync_tab(mut s)
 }
 
@@ -258,14 +301,16 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
         r.sh.clear()
         r.sh.window(ui.app.MAIN, s.title.clone(), 1000.0, 760.0)
         r.reconcile_windows()
+        r.sh.every("iso-poll", std.time.millis(100), Msg.Tick)
         flush_pending(mut s)
         iso_check_alive(mut s)
+        iso_tick(mut s)
         // Audit R2 #8/#9: drive due JS timers with the same wall clock used to
         // start the page; a fired callback repaints and invalidates the frame.
         tick_script_timers(mut s, wall_secs() * 1000)
         tick_live_fetches(mut s, agent_args_allow_private(std.os.args()))
         if !opened {
-            if !r.is_open(ui.app.MAIN) { save_origin_storage_if_changed(mut s); iso_close_state(mut s); clean = true; return (2u8, s.budget.clone()) }
+            if !r.is_open(ui.app.MAIN) { save_origin_storage_if_changed(mut s); shell_persist_state(s); iso_close_state(mut s); clean = true; return (2u8, s.budget.clone()) }
             opened = true
         }
         let pump = r.begin_pre_shell()
@@ -273,7 +318,7 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
-                    if r.check_quit_after_step() { save_origin_storage_if_changed(mut s); iso_close_state(mut s); clean = true; return (0u8, s.budget.clone()) }
+                    if r.check_quit_after_step() { save_origin_storage_if_changed(mut s); shell_persist_state(s); iso_close_state(mut s); clean = true; return (0u8, s.budget.clone()) }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {
                         pump = move qp
@@ -309,6 +354,7 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
                         if stepped.2 || s.needs_upload {
                             sync_page_image(mut s, mut lw.sh)
                         }
+                        shell_process_clipboard(mut s, lw.sh)
                         ui_draw(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
@@ -326,6 +372,7 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
         clean = true
     }
     save_origin_storage_if_changed(mut s)
+    shell_persist_state(s)
     iso_close_state(mut s)
     (0u8, s.budget.clone())
 }
@@ -403,6 +450,9 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
         Msg.ShellCommand(cmd) => { let _ = browser_shell_command(mut s, cmd) },
         Msg.ShellFind(q) => shell_set_find(mut s, q),
         Msg.ShellSelect(i) => browser_shell_select(mut s, i),
+        Msg.ContextMenu(x, y) => shell_open_context_menu(mut s, x, y),
+        Msg.ContextClose => shell_close_context_menu(mut s),
+        Msg.Tick => {},
         Msg.Quit => { save_origin_storage_if_changed(mut s); cmds.quit() }
     }
 }
@@ -410,6 +460,11 @@ fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
 /// `http.Client` and `std.sys.Clock`; the message handlers cannot, so they
 /// only set `pending`.
 fn flush_pending(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, WorkerProcess } {
+    if s.iso is .Some(_) {
+        let ap = agent_args_allow_private(std.os.args())
+        let ao = agent_collect_allowed_origins(std.os.args())
+        if iso_flush_pending_post(mut s, ap, ao) { return }
+    }
     if flush_pending_post(mut s) { return }
     let target = match s.pending.clone() {
         .Some(t) => t,
