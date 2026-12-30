@@ -43,6 +43,8 @@
    - `.github/workflows/release.yml` construye `cd blood && tools/blood1 build -o out`
      y publica `cruor-<tag>-x86_64-unknown-linux-gnu.tar.gz` junto con su
      `.sha256`, consumidos por `aur.yml` y `flatpak.yml` (hallazgo #4c cerrado).
+     Ambos solo se ejecutan desde `release.yml`, tras `check`, `test` y `build`;
+     para reintentar, relanza el job fallido de esa ejecución.
 4. **Post-release**
    - Verificar el artefacto y su `*.sha256` antes de anunciar el tag.
 

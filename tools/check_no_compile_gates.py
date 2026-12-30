@@ -9,7 +9,7 @@ Gates and tools of the retired Rust tree were removed (see git history).
 
 Usage:
     python3 tools/check_no_compile_gates.py [--root /path/to/repo]
-    python3 tools/check_no_compile_gates.py --ci   # block the gates in the docs job
+    python3 tools/check_no_compile_gates.py --ci   # block the gates in the gates job
 
 ``--ci`` drops ``python_tests`` because the same modules already run as an
 explicit CI step.
@@ -162,7 +162,7 @@ def run_gates(root: Path, gates=GATES, run=subprocess.run) -> list[dict]:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=REPO_ROOT)
-    parser.add_argument("--ci", action="store_true", help="block every safe gate in the docs job")
+    parser.add_argument("--ci", action="store_true", help="block every safe gate in the gates job")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     selected = ci_gates() if args.ci else GATES
