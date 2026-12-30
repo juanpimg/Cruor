@@ -296,7 +296,7 @@ static int64_t cruor_install_seccomp(uint64_t allow_network) {
     }
     /* ioctl(2): check the high half of args[2] is zero and the request is
      * read-only terminal/winsize (TCGETS/TIOCGWINSZ, asm-generic/ioctls.h). */
-    CRUOR_EQ_TO(CRUOR_NR(16, 29), ioctl_block, 0u);
+    CRUOR_EQ_TO(CRUOR_NR(16, 29), ioctl_block, deny_idx);
     uint32_t args2 = (uint32_t)offsetof(struct seccomp_data, args) + 2u * sizeof(uint64_t);
     prog[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, args2 + 4u);
     CRUOR_EQ_TO(0u, 0u, deny_idx);
