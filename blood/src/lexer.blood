@@ -26,6 +26,8 @@ pub enum TokenKind {
     Plus,
     Minus,
     Star,
+    StarStar,
+    StarStarAssign,
     Slash,
     Percent,
     Assign,
@@ -76,6 +78,8 @@ pub struct Token {
     pub num: f64,
     // Regex literals keep their flags here; every other token leaves it empty.
     pub flags: str = "",
+    // Whether a LineTerminator preceded this token (ECMA-262 §12.9 ASI).
+    pub nl_before: bool = false,
 }
 
 struct Lexer {
@@ -84,6 +88,7 @@ struct Lexer {
     // Previous significant token, used to tell `/` division from a regex.
     prev_kind: TokenKind,
     prev_word: str,
+    saw_newline: bool = false,
 }
 
 pub fn tokenize(src: str) -> Vec<Token> {
@@ -187,12 +192,14 @@ fn Lexer.skip_space(mut l: Lexer) {
         let b = l.src.byte(l.pos)
         if b < 128 {
             if is_space(b) {
+                if b == 10 || b == 13 { l.saw_newline = true }
                 l.pos += 1
                 continue
             }
         } else {
             let (cp, w) = decode_scalar(l.src, l.pos)
             if w > 0 && is_js_space_cp(cp) {
+                if cp == 0x2028 || cp == 0x2029 { l.saw_newline = true }
                 l.pos += w
                 continue
             }
@@ -205,7 +212,9 @@ fn Lexer.skip_space(mut l: Lexer) {
         } else if b == 47 && byte_at(l.src, l.pos + 1) == 42 {
             l.pos += 2
             while l.pos < l.src.len() {
-                if l.src.byte(l.pos) == 42 && byte_at(l.src, l.pos + 1) == 47 {
+                let cb = l.src.byte(l.pos)
+                if cb == 10 || cb == 13 { l.saw_newline = true }
+                if cb == 42 && byte_at(l.src, l.pos + 1) == 47 {
                     l.pos += 2
                     break
                 }
@@ -220,7 +229,9 @@ fn Lexer.skip_space(mut l: Lexer) {
 // Wrapper that records the token as the previous one for the regex/division
 // disambiguation, then hands it back.
 fn Lexer.token(mut l: Lexer) -> Token {
+    l.saw_newline = false
     let t = l.lex_one()
+    t.nl_before = l.saw_newline
     l.prev_kind = t.kind
     if t.kind == .Ident {
         l.prev_word = t.text.clone()
@@ -238,6 +249,13 @@ fn Lexer.lex_one(mut l: Lexer) -> Token {
     let b = l.src.byte(l.pos)
     if b == 47 && l.regex_allowed() {
         return l.lex_regex()
+    }
+    if b == 35 && (is_ident_start(byte_at(l.src, l.pos + 1)) || byte_at(l.src, l.pos + 1) == 92) {
+        // ECMA-262 §12.7: #private identifiers (`#x`, `#method() {}`).
+        l.pos += 1
+        let t = l.lex_ident()
+        t.text = "#${t.text}"
+        return t
     }
     if is_ident_start(b) || b == 92 {
         // `\uHHHH` / `\u{...}` can start an IdentifierName (ECMA-262 §12.7).

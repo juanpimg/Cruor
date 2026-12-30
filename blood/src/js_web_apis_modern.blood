@@ -74,8 +74,14 @@ if (typeof window !== 'undefined') {
 }
 // --- history with entry stack, replaceState and popstate ------------------
 function __cruor_apply_location(url) {
+  var u = new URL(String(url), location.href);
+  // WHATWG HTML §7.2.3 pushState/replaceState: same origin required.
+  if (u.origin !== location.origin) {
+    var err = new Error('SecurityError: cross-origin history update');
+    err.name = 'SecurityError';
+    throw err;
+  }
   try {
-    var u = new URL(String(url), location.href);
     location.protocol = u.protocol;
     location.host = u.host;
     location.hostname = u.hostname;
@@ -162,6 +168,72 @@ function File(parts, name, options) {
 }
 File.prototype = Object.create(Blob.prototype);
 File.prototype.constructor = File;
+// shortcut: FileReader completes synchronously in the isolated interpreter;
+// raise with a task-queued progress pump when Web Workers land.
+var __cruor_file_map = {};
+function __cruor_hex_bytes(hex) {
+  var out = '';
+  for (var i = 0; i + 1 < hex.length; i += 2) {
+    out += String.fromCharCode(parseInt(hex.substr(i, 2), 16));
+  }
+  return out;
+}
+function __cruor_set_input_file(name, hex) {
+  __cruor_file_map[String(name)] = new File([__cruor_hex_bytes(String(hex))], String(name));
+}
+// WHATWG File API §8 FileReader
+function FileReader() {
+  this.readyState = 0;
+  this.result = null;
+  this.error = null;
+  this.onloadstart = null;
+  this.onprogress = null;
+  this.onload = null;
+  this.onabort = null;
+  this.onerror = null;
+  this.onloadend = null;
+}
+FileReader.EMPTY = 0;
+FileReader.LOADING = 1;
+FileReader.DONE = 2;
+FileReader.prototype._fire = function (prop) {
+  var fn = this[prop];
+  if (typeof fn === 'function') { fn.call(this, { type: prop.slice(2), target: this }); }
+};
+FileReader.prototype._read = function (blob, format) {
+  if (this.readyState === 1) { var busy = new Error('InvalidStateError'); busy.name = 'InvalidStateError'; throw busy; }
+  this.readyState = 1;
+  this.result = null;
+  this.error = null;
+  this._fire('onloadstart');
+  if (!(blob instanceof Blob)) {
+    var bad = new TypeError('Not a Blob or File'); bad.name = 'TypeError';
+    this.error = bad; this.readyState = 2;
+    this._fire('onerror'); this._fire('onloadend');
+    return;
+  }
+  var text = blob._text();
+  if (format === 'text') { this.result = text; }
+  else if (format === 'dataurl') {
+    this.result = 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + btoa(text);
+  } else {
+    var out = [];
+    for (var i = 0; i < text.length; i++) { out.push(text.charCodeAt(i) & 255); }
+    this.result = out;
+  }
+  this.readyState = 2;
+  this._fire('onprogress');
+  this._fire('onload');
+  this._fire('onloadend');
+};
+FileReader.prototype.readAsText = function (blob) { this._read(blob, 'text'); };
+FileReader.prototype.readAsDataURL = function (blob) { this._read(blob, 'dataurl'); };
+FileReader.prototype.readAsArrayBuffer = function (blob) { this._read(blob, 'bytes'); };
+FileReader.prototype.abort = function () {
+  if (this.readyState !== 1) { return; }
+  this.readyState = 2; this.result = null;
+  this._fire('onabort'); this._fire('onloadend');
+};
 function FormData(form) {
   this._entries = [];
   if (form && typeof form.querySelectorAll === 'function') {
@@ -228,34 +300,47 @@ function structuredClone(value) {
   }
   return clone(value);
 }
-// --- crypto (PRNG seeded from host clock and Math.random if present) ------
-var __cruor_crypto_state = ((Date.now() * 2654435761) ^ 0x9e3779b9) >>> 0;
-if (__cruor_crypto_state === 0) { __cruor_crypto_state = 0x12345678; }
-function __cruor_random_u32() {
-  var x = __cruor_crypto_state;
-  x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0;
-  __cruor_crypto_state = x;
-  return x;
+// --- crypto (host OS entropy only; fail closed, never a weak PRNG) --------
+// WHATWG Web Crypto §10.2.1 getRandomValues; RFC 4122 §4.4 randomUUID.
+var __cruor_hex = '0123456789abcdef';
+function __cruor_random_bytes(n) {
+  if (!(n > 0 && n <= 256)) { throw new Error('Secure entropy unavailable'); }
+  var hex = __cruor_entropy_hex(n);
+  if (typeof hex !== 'string' || hex.length !== n * 2) {
+    throw new Error('Secure entropy unavailable');
+  }
+  var out = [];
+  for (var i = 0; i < n; i++) {
+    out.push(parseInt(hex.substring(i * 2, i * 2 + 2), 16));
+  }
+  return out;
 }
 var crypto = {
   getRandomValues: function (arr) {
-    if (!arr || typeof arr.length !== 'number') { throw new TypeError('ArrayBufferView required'); }
+    if (!arr || typeof arr.length !== 'number' || typeof arr.BYTES_PER_ELEMENT !== 'number') {
+      throw new TypeError('ArrayBufferView required');
+    }
+    var bpe = arr.BYTES_PER_ELEMENT;
+    if (bpe !== 1 && bpe !== 2 && bpe !== 4 && bpe !== 8) {
+      throw new TypeError('Integer ArrayBufferView required');
+    }
+    if (arr.length > 65536 / bpe) { throw new Error('QuotaExceededError'); }
     for (var i = 0; i < arr.length; i++) {
-      var r = __cruor_random_u32();
-      var bpe = arr.BYTES_PER_ELEMENT || 4;
-      if (bpe === 1) { arr[i] = r & 255; }
-      else if (bpe === 2) { arr[i] = r & 65535; }
-      else { arr[i] = r; }
+      var b = __cruor_random_bytes(bpe);
+      var v = 0;
+      for (var j = 0; j < bpe; j++) { v += b[j] * Math.pow(2, 8 * j); }
+      arr[i] = v;
     }
     return arr;
   },
   randomUUID: function () {
-    var out = ''; var hex = '0123456789abcdef';
-    for (var i = 0; i < 36; i++) {
-      if (i === 8 || i === 13 || i === 18 || i === 23) { out = out + '-'; }
-      else if (i === 14) { out = out + '4'; }
-      else if (i === 19) { out = out + hex.charAt(8 + (__cruor_random_u32() & 3)); }
-      else { out = out + hex.charAt(__cruor_random_u32() & 15); }
+    var b = __cruor_random_bytes(16);
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    var out = '';
+    for (var i = 0; i < 16; i++) {
+      if (i === 4 || i === 6 || i === 8 || i === 10) { out = out + '-'; }
+      out = out + __cruor_hex.charAt((b[i] >> 4) & 15) + __cruor_hex.charAt(b[i] & 15);
     }
     return out;
   }
@@ -304,15 +389,31 @@ WebSocket.prototype._emit = function (type, ev) {
     for (var j = 0; j < copy.length; j++) { copy[j].call(this, ev); }
   }
 };
+// RFC 6455 §7.4.1: only 1000 and 3000-4999 are valid application close codes.
+function __cruor_ws_valid_code(code) {
+  // RFC 6455 §7.4.1/§7.4.2: 1000-1003, 1007-1011, 3000-4999.
+  return (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999);
+}
 WebSocket.prototype.send = function (data) {
   if (this.readyState !== 1) { throw new Error('WebSocket is not open'); }
-  __cruor_pending_ws_sends.push({ id: this._id, data: String(data) });
+  var isText = typeof data === 'string';
+  var payload = isText ? String(data) : [];
+  if (!isText && data && typeof data.length === 'number') {
+    for (var i = 0; i < data.length; i++) { payload.push(Number(data[i]) & 255); }
+  } else if (!isText) {
+    payload = String(data); isText = true;
+  }
+  __cruor_pending_ws_sends.push({ id: this._id, isText: isText, data: payload });
+  this.bufferedAmount += isText ? payload.length : payload.length;
 };
 WebSocket.prototype.close = function (code, reason) {
   if (this.readyState === 2 || this.readyState === 3) { return; }
+  var c = code === undefined ? 1000 : Number(code);
+  if (!__cruor_ws_valid_code(c)) { throw new Error('InvalidAccessError: invalid close code'); }
+  var r = String(reason === undefined ? '' : reason);
+  if (r.length > 123) { throw new Error('SyntaxError: close reason too long'); }
   this.readyState = 2;
-  __cruor_pending_ws_sends.push({ id: this._id, close: true, code: code === undefined ? 1000 : Number(code), reason: String(reason === undefined ? '' : reason) });
-  __cruor_websocket_close(this._id, code === undefined ? 1000 : Number(code), String(reason === undefined ? '' : reason));
+  __cruor_pending_ws_sends.push({ id: this._id, close: true, code: c, reason: r });
 };
 function __cruor_websocket_open(id, protocol) {
   var ws = __cruor_websockets[String(id)];
@@ -321,21 +422,28 @@ function __cruor_websocket_open(id, protocol) {
   ws.readyState = 1;
   ws._emit('open', {});
 }
-function __cruor_websocket_message(id, data) {
+function __cruor_websocket_message(id, data, isText) {
   var ws = __cruor_websockets[String(id)];
   if (!ws || ws.readyState !== 1) { return; }
-  ws._emit('message', { data: data });
+  if (ws.binaryType === 'arraybuffer' && isText === false) {
+    var arr = [];
+    var raw = typeof data === 'string' ? atob(data) : data;
+    for (var i = 0; i < raw.length; i++) { arr.push(raw.charCodeAt(i)); }
+    ws._emit('message', { data: arr });
+  } else {
+    ws._emit('message', { data: data });
+  }
 }
 function __cruor_websocket_error(id, message) {
   var ws = __cruor_websockets[String(id)];
   if (!ws) { return; }
   ws._emit('error', { message: String(message === undefined ? 'error' : message) });
 }
-function __cruor_websocket_close(id, code, reason) {
+function __cruor_websocket_close(id, code, reason, wasClean) {
   var ws = __cruor_websockets[String(id)];
   if (!ws) { return; }
   ws.readyState = 3;
-  ws._emit('close', { code: code === undefined ? 1000 : Number(code), reason: String(reason === undefined ? '' : reason), wasClean: true });
+  ws._emit('close', { code: code === undefined ? 1006 : Number(code), reason: String(reason === undefined ? '' : reason), wasClean: wasClean === undefined ? true : Boolean(wasClean) });
   delete __cruor_websockets[String(id)];
 }
 function __cruor_take_websockets_json() {
@@ -357,9 +465,12 @@ fn web_apis_modern_present(ix: Interp) -> bool {
 }
 
 /// Installs modern platform globals (history stack, Blob/FormData,
-/// structuredClone, crypto, WebSocket, matchMedia).
+/// structuredClone, crypto, WebSocket, matchMedia, FileReader).
+// shortcut: FileReader completes synchronously in the sandboxed interpreter;
+// raise with a task-queued progress pump when Web Workers land.
 pub fn Interp.install_web_apis_modern(mut ix: Interp) {
     if web_apis_modern_present(ix) { return }
+    ix.define("__cruor_entropy_hex", Value.Builtin(.CryptoEntropyHex))
     let _ = ix.run_source(WEB_APIS_MODERN_BOOTSTRAP)
     ix.install_web_apis_canvas()
 }

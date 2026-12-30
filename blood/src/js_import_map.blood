@@ -1,0 +1,75 @@
+namespace js
+
+// Import maps (HTML §8.1.5) and dynamic import() evaluation (ECMA-262 §13.3.10).
+// The map is supplied by the host from `<script type="importmap">`; specifier
+// resolution applies exact keys first, then the longest "/" prefix.
+
+fn import_url_like(spec: str) -> bool {
+    spec.starts_with("/") || spec.starts_with("./") || spec.starts_with("../")
+        || spec.starts_with("http://") || spec.starts_with("https://")
+}
+
+pub fn Interp.import_map_resolve(ix: Interp, spec: str, referrer: str) -> Option<str> {
+    let wanted = if import_url_like(spec.clone()) {
+        module_resolve_spec(referrer.clone(), spec.clone())
+    } else {
+        spec.clone()
+    }
+    let best: u64 = 0
+    let found: Option<str> = Option.None
+    for pair in ix.import_map.clone() {
+        if pair.0 == wanted { return Option.Some(pair.1.clone()) }
+        if pair.0.ends_with("/") && pair.0.len() > best && wanted.starts_with(pair.0.clone()) {
+            best = pair.0.len()
+            found = Option.Some("${pair.1}${wanted[pair.0.len()..wanted.len()]}")
+        }
+    }
+    match found {
+        .Some(url) => Option.Some(url.clone()),
+        .None => if import_url_like(spec.clone()) { Option.Some(wanted.clone()) } else { Option.None },
+    }
+}
+
+/// `import(specifier)`: resolves through the import map, loads/links/evaluates
+/// the module from the host-provided source table and resolves to its namespace.
+pub fn Interp.dynamic_import_builtin(mut ix: Interp, args: Vec<Value>) -> Value fails { JsError } {
+    let spec = ix.to_js_string(arg(args, 0))
+    let referrer = ix.csp_page_url.clone()
+    let resolved = match ix.import_map_resolve(spec.clone(), referrer.clone()) {
+        .Some(u) => u,
+        .None => {
+            let err = ix.make_error("TypeError", "Failed to resolve import map '${spec}'")
+            return ix.promise_reject_builtin([err])
+        },
+    }
+    let path = if resolved.starts_with("http://") || resolved.starts_with("https://") {
+        let start = match (try resolved.find("://")) {
+            .Ok(i) => i + 3u64,
+            .Err(_) => 0,
+        }
+        let slash = match (try resolved.find_from("/", start)) {
+            .Ok(i) => i,
+            .Err(_) => resolved.len(),
+        }
+        resolved[slash..resolved.len()].clone()
+    } else {
+        resolved.clone()
+    }
+    let found = module_find_source(ix.module_sources.clone(), resolved.clone(), path.clone())
+    let pair = match found {
+        .Some(p) => p,
+        .None => {
+            let err = ix.make_error("TypeError", "Failed to load module '${resolved}'")
+            return ix.promise_reject_builtin([err])
+        },
+    }
+    let err = ix.run_module_source(pair.1.clone(), pair.0.clone(), pair.0.clone())
+    match err {
+        .Some(e) => return ix.promise_reject_builtin([e]),
+        .None => {},
+    }
+    match ix.module_namespace_obj(pair.0.clone()) {
+        .Some(h) => ix.promise_resolve_builtin([Value.Obj(h)]),
+        .None => ix.promise_resolve_builtin([Value.Undefined]),
+    }
+}

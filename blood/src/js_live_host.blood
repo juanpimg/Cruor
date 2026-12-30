@@ -6,6 +6,9 @@ namespace cruor
 
 const LIVE_STORAGE_MAX_BYTES: u64 = 65_536u64
 const LIVE_FETCH_MAX_ROUNDS: u64 = 4u64
+/// Per-frame fetch I/O slice in the UI loop (WHATWG Fetch stays pending until done).
+// // shortcut: 120 ms per slow fetch per UI frame, raise with incremental streaming bodies.
+pub const LIVE_FETCH_SLICE_MS: u64 = 120u64
 
 /// Returns lowercased `scheme://host[:port]` for an http(s) URL, or "".
 pub fn origin_from_url(url: str) -> str {
@@ -247,7 +250,15 @@ pub fn host_save_origin_storage_if_changed(mut sh: ScriptHost, data_dir: str, pa
 /// CORS enforcement, and settles their Promises (up to `LIVE_FETCH_MAX_ROUNDS`).
 // shortcut: fetch init mode/redirect/signal ignored (1 option each); credentials
 // (omit/same-origin/include), cookies, CSP connect-src and mixed content are wired.
-fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now: u64, allow_private: bool) -> (u64, CookieJar) needs { http.Client } {
+fn live_settle_fetch(mut sh: ScriptHost, id: u64, ok: bool, status: u16, status_text: str, url: str, body: str, headers_json: str, streaming: bool) {
+    let ok_word = if ok { "true" } else { "false" }
+    let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, ${ok_word}, ${status}, ${agent_json_quote(status_text)}, ${agent_json_quote(url)}, ${agent_json_quote(body)}, ${headers_json});")
+    if streaming {
+        let _ = sh.ix.run_source("__cruor_drop_fetch(${id});")
+    }
+}
+
+fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now: u64, allow_private: bool, slice_ms: u64 = 0u64) -> (u64, CookieJar) needs { http.Client } {
     let settled: u64 = 0u64
     let state_jar = jar.clone()
     let csp = csp_from_header_and_dom(sh.csp.clone(), sh.ix.dom.clone())
@@ -255,15 +266,20 @@ fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now
     // WHATWG Fetch §4.9: an opaque origin serializes as "null" and still needs
     // an explicit CORS allow (fail closed).
     let page_origin = if page_origin_raw.len() > 0 { page_origin_raw } else { "null".clone() }
+    let streaming = slice_ms > 0u64
     let round: u64 = 0u64
     while round < LIVE_FETCH_MAX_ROUNDS {
-        let raw = sh.ix.eval_str_expr("__cruor_take_fetches_json()")
+        let raw = sh.ix.eval_str_expr(if streaming { "__cruor_peek_fetches_json()" } else { "__cruor_take_fetches_json()" })
         let items: Vec<JsonVal> = match json_parse(raw) {
             .Some(JsonVal.Arr(arr)) => arr,
             _ => break,
         }
         if items.len() == 0u64 { break }
+        let limit = if streaming { 1u64 } else { items.len() }
+        let idx: u64 = 0u64
         for item in items {
+            if idx >= limit { break }
+            idx += 1u64
             let id = live_json_u64_field(item.clone(), "id")
             let raw_url = live_json_str_field(item.clone(), "url")
             let method_in = live_json_str_field(item.clone(), "method")
@@ -277,7 +293,7 @@ fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now
                 .None => "".clone(),
             }
             if method.len() == 0 {
-                let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'NetworkError', {});")
+                live_settle_fetch(mut sh, id, false, 0u16, "".clone(), "".clone(), "NetworkError".clone(), "{}".clone(), streaming)
                 settled += 1u64
                 continue
             }
@@ -306,12 +322,12 @@ fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now
             let creds_low = cruor_css.to_ascii_lowercase(creds.clone())
             let with_creds = creds_low == "include"
             if mixed_content_blocks(page_url.clone(), resolved.clone(), "fetch") {
-                let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'Mixed Content blocked', {});")
+                live_settle_fetch(mut sh, id, false, 0u16, "".clone(), "".clone(), "Mixed Content blocked".clone(), "{}".clone(), streaming)
                 settled += 1u64
                 continue
             }
             if !csp_connect_allowed(csp.clone(), page_url.clone(), resolved.clone()) {
-                let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'CSP blocked', {});")
+                live_settle_fetch(mut sh, id, false, 0u16, "".clone(), "".clone(), "CSP blocked".clone(), "{}".clone(), streaming)
                 settled += 1u64
                 continue
             }
@@ -322,6 +338,7 @@ fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now
                     method.clone(),
                     non_safelisted.clone(),
                     allow_private,
+                    slice_ms,
                 )
                 let pre_ok = match pre_opt {
                     .Some(pre) => {
@@ -344,7 +361,7 @@ fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now
                     .None => false,
                 }
                 if !pre_ok {
-                    let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'CORS preflight blocked', {});")
+                    live_settle_fetch(mut sh, id, false, 0u16, "".clone(), "".clone(), "CORS preflight blocked".clone(), "{}".clone(), streaming)
                     settled += 1u64
                     continue
                 }
@@ -353,13 +370,13 @@ fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now
                 js_host_fetch_cors_with_credentials(
                     resolved, method, page_origin.clone(), header_pairs, body_bytes,
                     allow_private, state_jar.clone(), page_url.clone(), now, creds_low.clone(),
-                    csp.clone(), "connect".clone(),
+                    csp.clone(), "connect".clone(), slice_ms,
                 )
             } else {
                 js_host_fetch_with_credentials(
                     resolved, method, header_pairs, body_bytes,
                     allow_private, state_jar.clone(), page_url.clone(), now, creds_low.clone(),
-                    csp.clone(), "connect".clone(),
+                    csp.clone(), "connect".clone(), slice_ms,
                 )
             }
             state_jar = fetch_result.1.clone()
@@ -377,7 +394,7 @@ fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now
                         true
                     }
                     if !cors_ok {
-                        let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'CORS blocked', {});")
+                        live_settle_fetch(mut sh, id, false, 0u16, "".clone(), "".clone(), "CORS blocked".clone(), "{}".clone(), streaming)
                     } else {
                         let body_text_opt: Option<str> = try {
                             Option.Some(std.text.from_utf8_slice(resp.body.view_of())?)
@@ -389,11 +406,15 @@ fn host_pump_fetches_impl(mut sh: ScriptHost, page_url: str, jar: CookieJar, now
                         } else {
                             live_json_headers(resp.headers.clone())
                         }
-                        let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, true, ${resp.status}, ${agent_json_quote(resp.status_text)}, ${agent_json_quote(resp.url)}, ${agent_json_quote(body_text)}, ${hdrs_json});")
+                        live_settle_fetch(mut sh, id, true, resp.status, resp.status_text.clone(), resp.url.clone(), body_text.clone(), hdrs_json.clone(), streaming)
                     }
                 }
                 .None => {
-                    let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, false, 0, '', '', 'NetworkError', {});")
+                    if streaming {
+                        // Slow fetch: leave queued and retry in the next UI frame.
+                        continue
+                    }
+                    live_settle_fetch(mut sh, id, false, 0u16, "".clone(), "".clone(), "NetworkError".clone(), "{}".clone(), streaming)
                 }
             }
             settled += 1u64
@@ -430,21 +451,21 @@ pub fn finish_live_page_scripts(
     let (settled, next_jar) = host_pump_fetches_impl(mut sh, page_url.clone(), jar, now, allow_private)
     host_save_origin_storage(mut sh, data_dir, page_url)
     if settled > 0u64 {
-        let next = finish_render(sh.ix.dom.clone(), width, base_dir, sh.scripts_run, sh.error.clone())
+        let next = finish_render(sh.ix.dom.clone(), width, base_dir, sh.scripts_run, sh.error.clone(), "", "", DEFAULT_VIEWPORT_HEIGHT, Option.Some(sh.clone()))
         (next, sh.clone(), next_jar)
     } else {
         (rendered.clone(), sh.clone(), next_jar)
     }
 }
 
-/// Pumps pending JS `fetch()` calls during the `--ui` loop and repaints on completion.
-pub fn tick_live_fetches(mut s: State, allow_private: bool) needs { std.sys.Fs, http.Client } {
+/// Legacy/blocking pump used by non-UI hosts and policy tests.
+pub fn tick_live_fetches(mut s: State, allow_private: bool, slice_ms: u64 = 0u64) needs { std.sys.Fs, http.Client } {
     let sh = match s.script_host.clone() {
         .Some(x) => x,
         .None => return,
     }
     let page_url = if s.page_url.len() > 0 { s.page_url.clone() } else { s.url.clone() }
-    let (settled, next_jar) = host_pump_fetches_impl(mut sh, page_url.clone(), s.jar.clone(), 0, allow_private)
+    let (settled, next_jar) = host_pump_fetches_impl(mut sh, page_url.clone(), s.jar.clone(), 0, allow_private, slice_ms)
     s.jar = next_jar
     if settled > 0u64 {
         host_save_origin_storage(mut sh, s.data_dir.clone(), page_url)

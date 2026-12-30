@@ -1,7 +1,9 @@
 namespace js
 
-// Canvas 2D JS binding: a context backed by an RGBA pixel buffer and
-// matchMedia/viewport helpers.
+// Canvas 2D JS binding: a context backed by its own RGBA pixel buffer,
+// connected to the native `Canvas2D` + vector-font painter via
+// `__cruor_export_canvases_json`, plus matchMedia/viewport helpers.
+// WHATWG HTML §4.12.5 (Canvas 2D), §4.12.5.1.3 (origin cleanliness).
 
 const WEB_APIS_CANVAS_MARKER: str = "__cruor_web_apis_canvas_installed"
 
@@ -16,7 +18,6 @@ if (typeof Uint8Array !== 'function') {
     return a;
   };
 }
-// --- Canvas 2D backed by an RGBA pixel buffer ------------------------------
 function __cruor_hex_byte(pair) {
   var hex = '0123456789abcdef'; var h = String(pair).toLowerCase();
   var hi = hex.indexOf(h.charAt(0)); var lo = hex.indexOf(h.charAt(1));
@@ -42,23 +43,82 @@ function __cruor_parse_color(c, fallback) {
   }
   return [0,0,0,255];
 }
+function __cruor_page_origin() {
+  var m = String(location.href).match(/^(https?:\/\/[^/?#]+)/i);
+  return m ? m[1].toLowerCase() : 'null';
+}
+function __cruor_url_origin(u) {
+  var m = String(u).match(/^(https?:\/\/[^/?#]+)/i);
+  return m ? m[1].toLowerCase() : 'null';
+}
+function __cruor_canvas_seq_val() { return ++__cruor_canvas_seq; }
+var __cruor_canvas_seq = 0;
+var __cruor_canvas_registry = {};
+
 function CanvasRenderingContext2D(canvas) {
   this.canvas = canvas;
   this.fillStyle = '#000000';
   this.strokeStyle = '#000000';
   this.lineWidth = 1;
+  this.font = '10px sans-serif';
+  this.textAlign = 'start';
   this._path = [];
   this._buf = null; this._bw = 0; this._bh = 0;
+  this._tainted = false;
+  this._m = [1,0,0,1,0,0];
+  this._stack = [];
+  this._texts = [];
+  this._id = __cruor_canvas_seq_val();
+  __cruor_canvas_registry[String(this._id)] = this;
 }
 CanvasRenderingContext2D.prototype._ensure = function () {
   var w = Number(this.canvas.width) || 300; var h = Number(this.canvas.height) || 150;
   if (!this._buf || this._bw !== w || this._bh !== h) {
     this._bw = w; this._bh = h; this._buf = new Uint8Array(w * h * 4);
     for (var i = 0; i < w * h * 4; i++) { if (this._buf[i] === undefined) { this._buf[i] = 0; } }
+    this._texts = [];
   }
   return this._buf;
 };
+CanvasRenderingContext2D.prototype._pt = function (x, y) {
+  var m = this._m;
+  return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+};
+CanvasRenderingContext2D.prototype.save = function () {
+  this._stack.push({ m: this._m.slice(), fill: this.fillStyle, stroke: this.strokeStyle, font: this.font, align: this.textAlign, lineWidth: this.lineWidth });
+};
+CanvasRenderingContext2D.prototype.restore = function () {
+  var s = this._stack.pop(); if (!s) { return; }
+  this._m = s.m; this.fillStyle = s.fill; this.strokeStyle = s.stroke;
+  this.font = s.font; this.textAlign = s.align; this.lineWidth = s.lineWidth;
+};
+CanvasRenderingContext2D.prototype.translate = function (x, y) {
+  x = Number(x); y = Number(y); var m = this._m;
+  m[4] += m[0] * x + m[2] * y; m[5] += m[1] * x + m[3] * y;
+};
+CanvasRenderingContext2D.prototype.scale = function (x, y) {
+  x = Number(x); y = Number(y); var m = this._m;
+  m[0] *= x; m[1] *= x; m[2] *= y; m[3] *= y;
+};
+CanvasRenderingContext2D.prototype.rotate = function (rad) {
+  var c = Math.cos(Number(rad)), s = Math.sin(Number(rad)); var m = this._m;
+  var a = m[0] * c + m[2] * s, b = m[1] * c + m[3] * s;
+  var cc = m[0] * -s + m[2] * c, d = m[1] * -s + m[3] * c;
+  m[0] = a; m[1] = b; m[2] = cc; m[3] = d;
+};
+CanvasRenderingContext2D.prototype.setTransform = function (a, b, c, d, e, f) {
+  this._m = a === undefined ? [1,0,0,1,0,0] : [Number(a),Number(b),Number(c),Number(d),Number(e),Number(f)];
+};
+CanvasRenderingContext2D.prototype.transform = function (a, b, c, d, e, f) {
+  var m = this._m; a=Number(a); b=Number(b); c=Number(c); d=Number(d); e=Number(e); f=Number(f);
+  this._m = [m[0]*a+m[2]*b, m[1]*a+m[3]*b, m[0]*c+m[2]*d, m[1]*c+m[3]*d, m[0]*e+m[2]*f+m[4], m[1]*e+m[3]*f+m[5]];
+};
+CanvasRenderingContext2D.prototype.resetTransform = function () { this._m = [1,0,0,1,0,0]; };
 CanvasRenderingContext2D.prototype._put = function (x, y, rgba) {
+  var p = this._pt(x, y);
+  this._put_raw(Math.round(p[0]), Math.round(p[1]), rgba);
+};
+CanvasRenderingContext2D.prototype._put_raw = function (x, y, rgba) {
   var w = this._bw; var h = this._bh; var buf = this._buf;
   if (x < 0 || y < 0 || x >= w || y >= h) { return; }
   var i = (y * w + x) * 4;
@@ -72,22 +132,27 @@ CanvasRenderingContext2D.prototype._put = function (x, y, rgba) {
 };
 CanvasRenderingContext2D.prototype.fillRect = function (x, y, w, h) {
   this._ensure(); var c = __cruor_parse_color(this.fillStyle, '#000');
-  var x0 = Math.round(Number(x)), y0 = Math.round(Number(y)), x1 = Math.round(Number(x) + Number(w)), y1 = Math.round(Number(y) + Number(h));
-  if (x1 < x0) { var t = x0; x0 = x1; x1 = t; }
-  if (y1 < y0) { var t2 = y0; y0 = y1; y1 = t2; }
-  for (var yy = y0; yy < y1; yy++) { for (var xx = x0; xx < x1; xx++) { this._put(xx, yy, c); } }
+  var p0 = this._pt(Number(x), Number(y));
+  var p1 = this._pt(Number(x) + Number(w), Number(y) + Number(h));
+  var x0 = Math.round(Math.min(p0[0], p1[0])), y0 = Math.round(Math.min(p0[1], p1[1]));
+  var x1 = Math.round(Math.max(p0[0], p1[0])), y1 = Math.round(Math.max(p0[1], p1[1]));
+  // // shortcut: rotated fillRect uses the axis-aligned bounding box; raise with full polygon rasterization.
+  for (var yy = y0; yy < y1; yy++) { for (var xx = x0; xx < x1; xx++) { this._put_raw(xx, yy, c); } }
 };
 CanvasRenderingContext2D.prototype.clearRect = function (x, y, w, h) {
   this._ensure(); var ww = this._bw; var hh = this._bh; var buf = this._buf;
-  var x0 = Math.max(0, Math.round(Number(x))), y0 = Math.max(0, Math.round(Number(y)));
-  var x1 = Math.min(ww, Math.round(Number(x) + Number(w))), y1 = Math.min(hh, Math.round(Number(y) + Number(h)));
+  var p0 = this._pt(Number(x), Number(y));
+  var p1 = this._pt(Number(x) + Number(w), Number(y) + Number(h));
+  var x0 = Math.max(0, Math.round(Math.min(p0[0], p1[0]))), y0 = Math.max(0, Math.round(Math.min(p0[1], p1[1])));
+  var x1 = Math.min(ww, Math.round(Math.max(p0[0], p1[0]))), y1 = Math.min(hh, Math.round(Math.max(p0[1], p1[1])));
   for (var yy = y0; yy < y1; yy++) { for (var xx = x0; xx < x1; xx++) {
     var i = (yy * ww + xx) * 4; buf[i] = 0; buf[i + 1] = 0; buf[i + 2] = 0; buf[i + 3] = 0;
   } }
 };
 CanvasRenderingContext2D.prototype.strokeRect = function (x, y, w, h) {
   this._ensure(); var old = this.fillStyle; this.fillStyle = this.strokeStyle;
-  this.fillRect(x, y, w, 1); this.fillRect(x, Number(y) + Number(h) - 1, w, 1);
+  this.fillRect(x, y, w, 1);
+  this.fillRect(Number(x), Number(y) + Number(h) - 1, w, 1);
   this.fillRect(x, y, 1, h); this.fillRect(Number(x) + Number(w) - 1, y, 1, h);
   this.fillStyle = old;
 };
@@ -116,14 +181,79 @@ CanvasRenderingContext2D.prototype.fill = function () { this._path = []; };
 CanvasRenderingContext2D.prototype.arc = function (x, y, r, a0, a1) {
   this._path.push([Number(x) + Number(r), Number(y)]);
 };
+CanvasRenderingContext2D.prototype._taint_check = function () {
+  if (this._tainted) { throw new Error('SecurityError: The canvas has been tainted by cross-origin data.'); }
+};
+CanvasRenderingContext2D.prototype._source_pixels = function (img) {
+  var src = null; var sw = 0; var sh = 0; var tainted = false;
+  if (img && img.data && typeof img.width === 'number') {
+    src = img.data; sw = Number(img.width); sh = Number(img.height);
+  } else if (img && img.getContext && typeof img.getContext === 'function') {
+    var other = img.getContext('2d');
+    if (other) { other._ensure(); src = other._buf; sw = other._bw; sh = other._bh; tainted = other._tainted; }
+  } else if (img && img._cruor_ctx) {
+    var octx = img._cruor_ctx; octx._ensure(); src = octx._buf; sw = octx._bw; sh = octx._bh; tainted = octx._tainted;
+  } else if (img && typeof img.src === 'string') {
+    var origin = __cruor_url_origin(img.src);
+    var corsOk = img._corsOk === true;
+    if (origin !== 'null' && origin !== __cruor_page_origin() && !corsOk) { tainted = true; }
+    if (img._cruor_buf) { src = img._cruor_buf; sw = img._cruor_w || 0; sh = img._cruor_h || 0; }
+  }
+  return { buf: src, w: sw, h: sh, tainted: tainted };
+};
+CanvasRenderingContext2D.prototype.drawImage = function (img, dx, dy, dw, dh, sx, sy, sw, sh) {
+  this._ensure();
+  var info = this._source_pixels(img);
+  if (info.tainted) { this._tainted = true; }
+  if (!info.buf) { return; }
+  var srcX = sx === undefined ? 0 : Number(sx), srcY = sy === undefined ? 0 : Number(sy);
+  var srcW = sw === undefined ? info.w : Number(sw), srcH = sh === undefined ? info.h : Number(sh);
+  var p0 = this._pt(Number(dx), Number(dy));
+  var destW = dw === undefined ? srcW : Number(dw);
+  var destH = dh === undefined ? srcH : Number(dh);
+  var p1 = this._pt(Number(dx) + destW, Number(dy) + destH);
+  var x0 = Math.round(Math.min(p0[0], p1[0])), y0 = Math.round(Math.min(p0[1], p1[1]));
+  var x1 = Math.round(Math.max(p0[0], p1[0])), y1 = Math.round(Math.max(p0[1], p1[1]));
+  var spanX = (p1[0] - p0[0]) || 1, spanY = (p1[1] - p0[1]) || 1;
+  for (var yy = y0; yy < y1; yy++) {
+    for (var xx = x0; xx < x1; xx++) {
+      var fx = Math.floor((xx - p0[0]) * srcW / spanX);
+      var fy = Math.floor((yy - p0[1]) * srcH / spanY);
+      if (fx < 0 || fy < 0 || fx >= srcW || fy >= srcH) { continue; }
+      var si = (Math.floor(srcY + fy) * info.w + Math.floor(srcX + fx)) * 4;
+      if (si < 0 || si + 3 >= info.buf.length) { continue; }
+      this._put_raw(xx, yy, [info.buf[si], info.buf[si+1], info.buf[si+2], info.buf[si+3]]);
+    }
+  }
+};
+CanvasRenderingContext2D.prototype._font_parts = function () {
+  var f = String(this.font || '10px sans-serif');
+  var sz = f.match(/([0-9.]+)px/);
+  return { size: sz ? Math.max(1, Math.round(Number(sz[1]))) : 10, bold: /bold/i.test(f) };
+};
+CanvasRenderingContext2D.prototype.fillText = function (text, x, y) {
+  this._ensure();
+  var p = this._pt(Number(x), Number(y));
+  var fp = this._font_parts();
+  var scale = Math.abs(this._m[3]) > 0.01 ? Math.abs(this._m[3]) : 1;
+  var tw = String(text).length * fp.size * 0.6;
+  var ox = this.textAlign === 'center' ? -tw / 2 : (this.textAlign === 'right' || this.textAlign === 'end' ? -tw : 0);
+  this._texts.push({ text: String(text), x: p[0] + ox, y: p[1], size: Math.max(1, Math.round(fp.size * scale)), color: String(this.fillStyle), bold: fp.bold, align: String(this.textAlign) });
+};
+CanvasRenderingContext2D.prototype.strokeText = function (text, x, y) { this.fillText(text, x, y); };
+CanvasRenderingContext2D.prototype.measureText = function (text) {
+  var fp = this._font_parts();
+  return { width: String(text).length * fp.size * 0.6 };
+};
 CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
-  this._ensure(); var out = new Uint8Array(Number(w) * Number(h) * 4);
+  this._ensure(); this._taint_check();
+  var out = new Uint8Array(Number(w) * Number(h) * 4);
   var sw = this._bw, sh = this._bh, buf = this._buf;
-  for (var yy = 0; yy < h; yy++) {
-    for (var xx = 0; xx < w; xx++) {
+  for (var yy = 0; yy < Number(h); yy++) {
+    for (var xx = 0; xx < Number(w); xx++) {
       var sx = Math.round(Number(x)) + xx, sy = Math.round(Number(y)) + yy;
       if (sx < 0 || sy < 0 || sx >= sw || sy >= sh) { continue; }
-      var si = (sy * sw + sx) * 4, di = (yy * w + xx) * 4;
+      var si = (sy * sw + sx) * 4, di = (yy * Number(w) + xx) * 4;
       out[di] = buf[si]; out[di + 1] = buf[si + 1]; out[di + 2] = buf[si + 2]; out[di + 3] = buf[si + 3];
     }
   }
@@ -131,11 +261,11 @@ CanvasRenderingContext2D.prototype.getImageData = function (x, y, w, h) {
 };
 CanvasRenderingContext2D.prototype.putImageData = function (img, dx, dy) {
   this._ensure(); var w = this._bw, h = this._bh, buf = this._buf;
-  for (var yy = 0; yy < img.height; yy++) {
-    for (var xx = 0; xx < img.width; xx++) {
+  for (var yy = 0; yy < Number(img.height); yy++) {
+    for (var xx = 0; xx < Number(img.width); xx++) {
       var tx = Math.round(Number(dx)) + xx, ty = Math.round(Number(dy)) + yy;
       if (tx < 0 || ty < 0 || tx >= w || ty >= h) { continue; }
-      var si = (yy * img.width + xx) * 4, di = (ty * w + tx) * 4;
+      var si = (yy * Number(img.width) + xx) * 4, di = (ty * w + tx) * 4;
       buf[di] = img.data[si]; buf[di + 1] = img.data[si + 1]; buf[di + 2] = img.data[si + 2]; buf[di + 3] = img.data[si + 3];
     }
   }
@@ -143,6 +273,85 @@ CanvasRenderingContext2D.prototype.putImageData = function (img, dx, dy) {
 CanvasRenderingContext2D.prototype.createImageData = function (w, h) {
   return { width: Number(w), height: Number(h), data: new Uint8Array(Number(w) * Number(h) * 4) };
 };
+// Minimal real PNG encoder (RFC 2083 stored zlib blocks + CRC32/Adler32).
+function __cruor_crc_table() {
+  var t = []; for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) { c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1); } t[n] = c >>> 0; }
+  return t;
+}
+var __cruor_crc32_t = __cruor_crc_table();
+function __cruor_crc32(bytes) {
+  var c = 0xffffffff;
+  for (var i = 0; i < bytes.length; i++) { c = __cruor_crc32_t[(c ^ bytes[i]) & 255] ^ (c >>> 8); }
+  return (c ^ 0xffffffff) >>> 0;
+}
+function __cruor_png_chunk(type, data) {
+  var out = []; var len = data.length;
+  out.push((len >>> 24) & 255, (len >>> 16) & 255, (len >>> 8) & 255, len & 255);
+  for (var i = 0; i < 4; i++) { out.push(type.charCodeAt(i)); }
+  for (var j = 0; j < data.length; j++) { out.push(data[j]); }
+  var crc = __cruor_crc32(out.slice(4));
+  out.push((crc >>> 24) & 255, (crc >>> 16) & 255, (crc >>> 8) & 255, crc & 255);
+  return out;
+}
+CanvasRenderingContext2D.prototype.toDataURL = function () {
+  this._ensure(); this._taint_check();
+  var w = this._bw, h = this._bh, buf = this._buf;
+  var raw = []; var a = 1, b = 0;
+  for (var y = 0; y < h; y++) {
+    raw.push(0);
+    for (var x = 0; x < w * 4; x++) {
+      var v = buf[y * w * 4 + x] || 0;
+      raw.push(v); a = (a + v) % 65521; b = (b + a) % 65521;
+    }
+  }
+  var z = [120, 1]; var off = 0;
+  while (off < raw.length) {
+    var n = Math.min(65535, raw.length - off);
+    var last = (off + n) >= raw.length ? 1 : 0;
+    z.push(last, n & 255, (n >>> 8) & 255, (255 - (n & 255)) & 255, ((255 - (n >>> 8)) & 255));
+    for (var i = 0; i < n; i++) { z.push(raw[off + i]); }
+    off += n;
+  }
+  var ad = ((b << 16) | a) >>> 0;
+  z.push((ad >>> 24) & 255, (ad >>> 16) & 255, (ad >>> 8) & 255, ad & 255);
+  var png = [137,80,78,71,13,10,26,10];
+  var ihdr = [];
+  var dims = [w, h];
+  for (var d = 0; d < 2; d++) { ihdr.push((dims[d] >>> 24) & 255, (dims[d] >>> 16) & 255, (dims[d] >>> 8) & 255, dims[d] & 255); }
+  ihdr.push(8, 6, 0, 0, 0);
+  var c1 = __cruor_png_chunk('IHDR', ihdr), c2 = __cruor_png_chunk('IDAT', z), c3 = __cruor_png_chunk('IEND', []);
+  var all = png.concat(c1, c2, c3);
+  var s = '';
+  for (var k = 0; k < all.length; k += 4096) { s += String.fromCharCode.apply(null, all.slice(k, k + 4096)); }
+  return 'data:image/png;base64,' + btoa(s);
+};
+function __cruor_export_canvases_json() {
+  var out = [];
+  for (var k in __cruor_canvas_registry) {
+    var ctx = __cruor_canvas_registry[k];
+    if (!ctx.canvas || !ctx.canvas._cruor_id) { continue; }
+    var w = Number(ctx.canvas.width) || 300, h = Number(ctx.canvas.height) || 150;
+    if (w <= 0 || h <= 0 || w * h * 4 > 4 * 1024 * 1024) { continue; }
+    ctx._ensure();
+    var s = '';
+    for (var i = 0; i < ctx._buf.length; i += 4096) {
+      var slice = ctx._buf.slice(i, i + 4096);
+      var part = [];
+      for (var j = 0; j < slice.length; j++) { part.push(slice[j] || 0); }
+      s += String.fromCharCode.apply(null, part);
+    }
+    out.push({ id: Number(k), w: w, h: h, b64: btoa(s), texts: ctx._texts });
+  }
+  return JSON.stringify(out);
+}
+function Image() {
+  this._src = ''; this.crossOrigin = null; this._corsOk = false;
+  this._cruor_buf = null; this._cruor_w = 0; this._cruor_h = 0;
+}
+Object.defineProperty(Image.prototype, 'src', {
+  get: function () { return this._src; },
+  set: function (v) { this._src = String(v); }
+});
 function __cruor_attach_canvas(el) {
   if (!el || el.tagName !== 'CANVAS' || el.getContext) { return el; }
   if (!el.getAttribute('width')) { el.setAttribute('width', '300'); }
@@ -158,7 +367,12 @@ function __cruor_attach_canvas(el) {
   });
   el.getContext = function (kind) {
     if (String(kind).toLowerCase() !== '2d') { return null; }
-    if (!ctx) { ctx = new CanvasRenderingContext2D(el); }
+    if (!ctx) {
+      ctx = new CanvasRenderingContext2D(el);
+      el._cruor_id = ctx._id;
+      el._cruor_ctx = ctx;
+      el.setAttribute('data-cruor-canvas', String(ctx._id));
+    }
     return ctx;
   };
   return el;

@@ -20,12 +20,15 @@ class SeccompDns(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = os.path.join(tmp, "probe")
             subprocess.run(["cc", "-O1", "-pthread", f"-I{SANDBOX}", str(ROOT / "tools/seccomp_dns_probe.c"),
-                            str(SANDBOX / "sandbox_linux.c"), "-o", binary], check=True)
+                            str(SANDBOX / "sandbox_linux.c"), str(SANDBOX / "sandbox_seccomp.c"),
+                            "-o", binary], check=True)
             out = subprocess.run([binary], capture_output=True, text=True, check=True).stdout
         killed = f"signal={int(signal.SIGSYS)}"
         calls = ["sendmmsg", "recvmsg", "eventfd2", "epoll_pwait2", "fchmod", "unlink", "mkdirat", "fionread"]
         self.assertEqual(out.splitlines(),
-                         [f"{c} net=0 {killed}" for c in calls] + [f"{c} net=1 exit=0" for c in calls]
+                         # fchmod: headless-only (mode 0600), mode 0 -> EPERM, not SIGSYS
+                         [f"{c} net=0 {killed if c != 'fchmod' else 'exit=0'}" for c in calls]
+                         + [f"{c} net=1 {killed if c == 'fchmod' else 'exit=0'}" for c in calls]
                          + [f"thread net=0 {killed}", f"process net=0 {killed}",
                             "thread net=1 exit=0", f"process net=1 {killed}"]
                          + [f"{name} net={net} {verdict}" for net in (0, 1) for name, verdict in (
