@@ -1,4 +1,4 @@
-# H5 — Fidelidad del motor: medición real (2026-12-30, tras fusión de las cuatro ramas phase2)
+# H5 — Fidelidad del motor: medición real (2026-12-30, fase 4 + fusión de `next`)
 
 > Método: `python3 tools/measure_h5.py` (script versionado; ya no vive en
 > `/tmp/opencode`). Se renderiza el mismo fichero con **Cruor**
@@ -192,6 +192,39 @@ Además, los márgenes `em` de la hoja de estilo del agente no escalan con el
 
 Ojo con el método: `measure_h5.py` captura Chrome con la altura del PNG de
 Cruor, así que su `size` no dice nada de la altura real en Chrome.
+
+## Fase 4 (cierre): texto, tablas y fusión con `next` (2026-12-30)
+
+Medición apareada con el mismo Chrome **159.0.8154.112**, umbral 16 y los
+mismos 31 ficheros de las tres muestras. Antes: binario del CI de `next` en
+verde, commit `d99cdf12f` (run `52765088685`). Después: `phase4/layout` en
+`a768e622a` (run `52784329919`), tras fusionar `next` conservando ambos lados.
+Datos crudos: `docs/blood-port/measurements/parity-2026-12-30-phase4.json`.
+
+| Muestra | Antes | Después | Delta |
+|---|---:|---:|---:|
+| Fixtures (8) | 94.85 | **96.09** | +1.24 |
+| 3 sitios | 90.57 | **90.63** | +0.06 |
+| 20 sitios | 85.91 | **86.11** | +0.21 |
+
+Peor caso: `sqlite_locking` **75.97 → 76.87** (+0.90). El mayor avance es
+`showcase` **88.43 → 97.04** (+8.61) al añadir el `border-spacing` exterior
+del modelo de bordes separados (CSS 2.2 §17.5.2.2), seguido de
+`04-links-and-headings` **93.61 → 94.92**, `libsdl_org` **92.36 → 94.49**,
+`nginx_docs` **92.47 → 93.20** y `wiki_tls` **77.63 → 77.95**. Cuatro páginas
+bajan décimas por compensación de deriva vertical ya existente:
+`postgres_docs` −0.25, `torproject` −0.20, `wiki_webassembly` −0.05 y
+`wiki_jpeg` −0.04; el peor caso global mejora y ninguna muestra empeora.
+
+Tiempo de render (mejor de 5 por página, suma sobre las 31 páginas, medición
+intercalada antes/después para eliminar deriva de carga de la máquina):
+**2280.6 ms → 1970.5 ms** (−13.6 %; peor página `zig_learn` 611.0 → 521.8 ms).
+Tests en CI: **2991/2988 pasados, 0 fallos** (`picked=2991 executed=2991
+passed=2991 failed=0`), `check` y gates en verde.
+
+Limitaciones conocidas: JS de los fixtures no ejecutado en `sqlite_*` (menús de
+`display:none`), sin fuentes CJK de reserva (`rust_miri`, `rust_async`), y
+deriva vertical acumulada en tablas wiki y `line-height` fraccionario.
 
 ## Reproducir con el script versionado
 
