@@ -129,19 +129,53 @@ pub fn iso_probe_cli(page_path: str, allow_private: bool) -> u8 needs { std.sys.
         return 1u8
     }
     iso_close_opt(ok2.session)
-    // 4) a header CSP holds in the child even when a comment mentions <head>.
-    let strict = match iso_session_spawn(allow_private, []) {
-        .Ok(x) => x,
-        .Err(_) => return 1u8,
-    }
-    let page = "<!-- <head> --><html><head><title>kept</title></head><body><script>document.getElementsByTagName('title')[0].textContent='ran';</script></body></html>".clone()
-    let (csp_out, csp_err) = iso_load_document(move strict, page, "csp.html".clone(), ".".clone(), 800u64, 1000u64, "".clone(), CookieJar.new(), allow_private, [], "script-src 'none'".clone(), [])
-    let csp_title = csp_out.title.clone()
-    iso_close_opt(csp_out.session)
-    if csp_err.len() > 0u64 || csp_title != "kept" {
-        std.sys.Stdio.eprintln("isolation-probe: FAIL header CSP in child: title='${csp_title}' ${csp_err}")
-        return 1u8
-    }
+    // 4) response-header CSP, through the parent's load path and a real child.
+    if !iso_probe_csp() { return 1u8 }
     std.sys.Stdio.eprintln("isolation-probe: ok fs_denied=true net_denied=true render=${il.width}x${il.height} crash=${dead_err} reload=ok")
     0u8
+}
+
+/// Loads `html` served with `header` as Content-Security-Policy (stub
+/// transport, real sandboxed child) and returns the resulting title.
+fn iso_probe_csp_title(html: str, header: str) -> str needs { std.sys.Fs, std.sys.Clock, WorkerProcess } {
+    let headers = http.ClientHeaders.new()
+    headers.append("Content-Type", "text/html".clone()) ?? ()
+    if header.len() > 0u64 { headers.append("Content-Security-Policy", header) ?? () }
+    let url = "https://csp.test/p".clone()
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Url { url: url.clone() }, 200u16, headers, std.bytes.of_str(html)))
+    let base = State.empty()
+    base.view_w = 800u64
+    provide { http.Client.Stub(move cfg) } {
+        let (_, loaded) = load_target_cached_isolated(mut base, url, false, [], "Downloads".clone())
+        let title = loaded.title.clone()
+        iso_close_opt(loaded.iso)
+        title
+    }
+}
+
+fn iso_probe_csp() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, WorkerProcess } {
+    let script = "<script>document.getElementsByTagName('title')[0].textContent='ran';</script>"
+    let plain = "<title>kept</title>${script}"
+    let comment = "<!-- <head> --><html><head><title>kept</title></head><body>${script}</body></html>"
+    let header_tag = "<title>kept</title><header>x</header>${script}"
+    let meta_none = "<head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'none'\"><title>kept</title></head>${script}"
+    let meta_inline = "<head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'unsafe-inline'\"><title>kept</title></head>${script}"
+    let cases: Vec<(str, str, str, str)> = [
+        ("control".clone(), plain, "".clone(), "ran".clone()),
+        ("comment".clone(), comment, "script-src 'none'".clone(), "kept".clone()),
+        ("header-tag".clone(), header_tag, "script-src 'none'".clone(), "kept".clone()),
+        ("meta-restricts".clone(), meta_none, "script-src 'unsafe-inline'".clone(), "kept".clone()),
+        ("header-restricts".clone(), meta_inline, "script-src 'none'".clone(), "kept".clone()),
+    ]
+    let ok = true
+    for c in cases {
+        let title = iso_probe_csp_title(c.1.clone(), c.2.clone())
+        if title != c.3 {
+            std.sys.Stdio.eprintln("isolation-probe: FAIL CSP ${c.0}: title='${title}' want='${c.3}'")
+            ok = false
+        }
+    }
+    if ok { std.sys.Stdio.eprintln("isolation-probe: header CSP ok (5 cases, real child)") }
+    ok
 }
