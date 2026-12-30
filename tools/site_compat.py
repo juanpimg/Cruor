@@ -165,7 +165,7 @@ def markdown(meta: dict, rows: list[dict]) -> str:
               "ejecuta JS, maqueta y pinta. Las unidades `vh` se calculan con 600 px de alto.",
               "- Errores JS: hasta 32 de la carga; no los de timers ni promesas rechazadas. Texto: hasta 300 kB.",
               "- Cruor concede 5 s de reloj virtual a timers/fetch; Chrome, `load` + 5 s reales.",
-              "- Chrome se fija en `en-US` (Cruor no envía `Accept-Language`); la geolocalización por IP es la misma.",
+              "- Chrome se fija en `en-US` (como el `Accept-Language` de Cruor); la geolocalización por IP es la misma.",
               "- Chrome se fuerza a tema claro. Sus avisos de cookies no se cierran, y bajan la similitud.",
               "- Amazon respondió a Cruor HTTP 202 sin cuerpo (posible reto anti-bot, sin verificar); se cuenta como roto.",
               "- Chrome se identifica como headless y algún sitio puede tratarlo distinto.",
