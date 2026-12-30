@@ -10,7 +10,7 @@
 | `2dcontext/drawing-rectangles-to-the-canvas/2d.strokeRect.basic.html` | 982 | `7e0cad71eab3e17c58ac4ad08e3b34a0f837488da2898b78a1cce682c1ac1f0f` | testharness |
 | `common/canvas-tests.js` | 3393 | `7ce4817a3ce0fef3c728452f17e3ca644e914aea1ae648f2208a52d39d724c5e` | support |
 | `css/css-syntax/META.yml` | 111 | `070460b7530b80374068ab862c4f5e2b1c90c3f8e9e021ceadac9bfa6c36367f` | skip |
-| `css/css-syntax/README.md` | 4992 | `4c973b42488aad84ec305456a2815a3c36dcb0a5720bb1f3bb51db785a190455` | testharness |
+| `css/css-syntax/README.md` | 5003 | `10c7faf39c7237c3d7bbd68a01c800bb8d9e074e298416f3024252cbce258a25` | testharness |
 | `css/css-syntax/anb-parsing.html` | 3336 | `e11b74d37e03deda5595ac3a26ecfcf10c4efeb08acfed9371ca56fffe5695db` | testharness |
 | `css/css-syntax/anb-serialization.html` | 1397 | `9016b296ae079a56c21233513ac8f0fd5223837c934c37e6541715fd47a09500` | testharness |
 | `css/css-syntax/declarations-trim-whitespace.html` | 1975 | `af6e5414e18c8ce42c3d0f8614837493e7495b5a7f8f84f8bddb9d2654d4c62d` | testharness |

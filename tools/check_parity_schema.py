@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate the visual-parity baseline against the real-site manifest (Python only).
 
-Checks that every snapshot-backed site in ``docs/status/real_sites.toml`` has a
+Checks that every snapshot-backed site in ``tests/fixtures/real-sites/real_sites.toml`` has a
 metrics entry and that each entry follows the schema produced by
 ``tools/visual_parity.py``.
 
@@ -14,7 +14,7 @@ baseline; the manifest may grow with them without invalidating this file.
 Usage:
     python3 tools/check_parity_schema.py
         [--baseline tests/fixtures/visual-parity/baseline.json]
-        [--manifest docs/status/real_sites.toml]
+        [--manifest tests/fixtures/real-sites/real_sites.toml]
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ import tomllib
 from pathlib import Path
 
 DEFAULT_BASELINE = Path("tests/fixtures/visual-parity/baseline.json")
-DEFAULT_MANIFEST = Path("docs/status/real_sites.toml")
+DEFAULT_MANIFEST = Path("tests/fixtures/real-sites/real_sites.toml")
 REQUIRED = {
     "size": list,
     "threshold": int,
