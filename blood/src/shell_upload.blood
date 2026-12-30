@@ -1,0 +1,198 @@
+namespace cruor
+
+// <input type=file>: only a click by the user opens the parent's file picker.
+// The sandboxed child learns the chosen file's name, never a path; the bytes
+// stay in the parent, which adds them to the POST of that same form.
+
+// shortcut: 8 MiB per file and 200 entries per folder, raise with streaming
+// uploads and a scrolling picker.
+pub const UPLOAD_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const PICKER_MAX_ENTRIES: u64 = 200u64
+const UPLOAD_BOUNDARY_PREFIX: str = "----cruor"
+
+@derive(Eq)
+pub struct PickerEntry {
+    pub name: str,
+    pub is_dir: bool,
+}
+
+pub struct Picker {
+    pub dir: str,
+    pub entries: Vec<PickerEntry>,
+    pub node: u64,
+    pub form_id: u64,
+    pub field: str,
+    pub page_url: str,
+}
+
+@derive(Eq)
+pub struct Upload {
+    pub node: u64,
+    pub form_id: u64,
+    pub field: str,
+    pub filename: str,
+    pub page_url: str,
+    pub bytes: Vec<u8>,
+}
+
+fn picker_entries(dir: str) -> Vec<PickerEntry> needs { std.sys.Fs } {
+    let listed = try { std.sys.Fs.list(dir)? } catch { _ => [] }
+    let out: Vec<PickerEntry> = []
+    for wanted_dir in [true, false] {
+        for e in listed {
+            if out.len() >= PICKER_MAX_ENTRIES { break }
+            if e.name.starts_with(".") { continue }
+            let is_dir = e.kind == .Dir
+            if is_dir != wanted_dir || (!is_dir && e.kind != .File) { continue }
+            out.push(PickerEntry { name: e.name.clone(), is_dir })
+        }
+    }
+    out
+}
+
+pub fn parent_dir(dir: str) -> str {
+    let at = dir.rfind("/") ?? 0u64
+    if at == 0u64 { "/".clone() } else { dir[0u64..at].clone() }
+}
+
+pub fn child_path(dir: str, name: str) -> str {
+    if dir == "/" { "/${name}".clone() } else { "${dir}/${name}".clone() }
+}
+
+/// Opens the picker for a clicked file input. `start` is the user's home.
+pub fn picker_begin(mut s: State, ctrl: PageControl, start: str) needs { std.sys.Fs } {
+    let dir = if start.starts_with("/") { start.clone() } else { "/".clone() }
+    s.extras.picker = .Some(Picker {
+        dir: dir.clone(), entries: picker_entries(dir), node: ctrl.node, form_id: ctrl.form_id,
+        field: ctrl.name.clone(), page_url: s.page_url.clone(),
+    })
+    show_panel(mut s, PANEL_FILES)
+}
+
+pub fn picker_open_dir(mut s: State, dir: str) needs { std.sys.Fs } {
+    let p = match s.extras.picker.clone() { .Some(v) => v, .None => return }
+    p.dir = dir.clone()
+    p.entries = picker_entries(dir)
+    s.extras.picker = .Some(p)
+}
+
+/// Reads the one chosen file and tells the child its name.
+pub fn picker_choose(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let p = match s.extras.picker.clone() { .Some(v) => v, .None => return }
+    show_panel(mut s, PANEL_NONE)
+    if p.page_url != s.page_url { return }
+    let regular = try {
+        let st = std.sys.Fs.stat(path.clone())?
+        st.kind == .File && st.len <= UPLOAD_MAX_BYTES
+    } catch { _ => false }
+    if !regular {
+        s.status = "file is not readable or larger than 8 MiB".clone()
+        return
+    }
+    let bytes = try { std.sys.Fs.read(path.clone())? } catch { _ => [] }
+    if bytes.len() > UPLOAD_MAX_BYTES { return }
+    let at = path.rfind("/") ?? path.len()
+    let slash = if at < path.len() { at + 1u64 } else { 0u64 }
+    let filename = path[slash..path.len()].clone()
+    let kept: Vec<Upload> = []
+    for u in s.extras.uploads {
+        if u.node != p.node && u.page_url == p.page_url { kept.push(u.clone()) }
+    }
+    kept.push(Upload { node: p.node, form_id: p.form_id, field: p.field.clone(), filename: filename.clone(), page_url: p.page_url.clone(), bytes })
+    s.extras.uploads = kept
+    iso_send_filename(mut s, p.node, filename.clone())
+    s.status = "selected file: ${filename}".clone()
+}
+
+fn upload_quote(value: str) -> str {
+    value.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")
+}
+
+fn form_decode(value: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 43u8 {
+            out.push_byte(32u8)
+        } else if b == 37u8 && i + 2u64 < value.len() {
+            let hex: Vec<u8> = try { std.text.from_hex(value[i + 1u64..i + 3u64].clone())? } catch { std.Malformed { .. } => [] }
+            if hex.len() == 1u64 { out.push_byte(hex[0]); i += 2u64 }
+            else { out.push_byte(b) }
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? "".clone()
+}
+
+/// RFC 7578 body: the urlencoded fields followed by the chosen files.
+pub fn multipart_body(urlencoded: str, files: Vec<Upload>, boundary: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for pair in urlencoded.split("&") {
+        if pair.len() == 0u64 { continue }
+        let eq = pair.find("=") ?? pair.len()
+        let name = form_decode(pair[0u64..eq].clone())
+        let value = if eq < pair.len() { form_decode(pair[eq + 1u64..pair.len()].clone()) } else { "".clone() }
+        out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${upload_quote(name)}\"\r\n\r\n${value}\r\n")
+    }
+    for f in files {
+        out.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${upload_quote(f.field)}\"; filename=\"${upload_quote(f.filename)}\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        out.push_bytes(f.bytes.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("--${boundary}--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Adds the files chosen for the submitted form to a POST request.
+pub fn attach_uploads(mut s: State, move req: FormRequest) -> FormRequest {
+    if req.method != "POST" { return req }
+    let files: Vec<Upload> = []
+    for u in s.extras.uploads {
+        if u.form_id == s.extras.submit_form && u.page_url == s.page_url && u.field.len() > 0u64 {
+            files.push(u.clone())
+        }
+    }
+    if files.len() == 0u64 { return req }
+    let total: u64 = 0u64
+    for f in files { total += f.bytes.len() }
+    let boundary = "${UPLOAD_BOUNDARY_PREFIX}${s.revision}x${total}"
+    req.raw = multipart_body(req.body.clone(), files, boundary.clone())
+    req.content_type = "multipart/form-data; boundary=${boundary}".clone()
+    s.extras.uploads = []
+    req
+}
+
+fn iso_send_filename(mut s: State, node: u64, filename: str) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session = match s.iso.clone() { .Some(x) => x, .None => return }
+    let (loaded, err) = iso_send_event(mut session, "file".clone(), node.to_i64(), 0i64, filename, wall_secs() * 1000u64, s.jar.clone())
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return
+    }
+    s.iso = .Some(session)
+    iso_apply_loaded(mut s, move loaded)
+}
+
+/// Page click: file inputs open the picker in the parent, everything else goes
+/// to the renderer as before.
+pub fn page_click(mut s: State, x: f32, y: f32) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let (px, py) = pointer_page_point(s, x, y)
+    if px >= 0.0 && py >= 0.0 {
+        match control_at(s.controls.clone(), px.to_u64(), py.to_u64()) {
+            .Some(ctrl) => {
+                s.extras.submit_form = ctrl.form_id
+                if ctrl.tag == "input" && ctrl.kind == "file" {
+                    let home = parent_dir(s.extras.app_dir.clone())
+                    picker_begin(mut s, ctrl, home)
+                    return
+                }
+            }
+            .None => {},
+        }
+    }
+    let jar = s.jar.clone()
+    if !iso_browser_click(mut s, x, y, jar) { browser_handle_click(mut s, x, y) }
+}

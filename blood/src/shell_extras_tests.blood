@@ -1,0 +1,154 @@
+namespace cruor
+
+fn extras_runs() -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    runs.push(TextRun { x: 10u64, y: 10u64, w: 100u64, h: 20u64, text: "hola mundo".clone() })
+    runs.push(TextRun { x: 10u64, y: 40u64, w: 50u64, h: 20u64, text: "adios".clone() })
+    runs
+}
+
+test "drag selection copies partial runs and joins lines" {
+    let sel = Selection { ax: 60.0, ay: 20.0, fx: 40.0, fy: 50.0 }
+    assert selection_text(extras_runs(), sel) == "mundo\nadi"
+    let back = Selection { ax: 40.0, ay: 50.0, fx: 60.0, fy: 20.0 }
+    assert selection_text(extras_runs(), back) == "mundo\nadi"
+    let rects = selection_rects(extras_runs(), sel)
+    assert rects.len() == 2u64
+    assert rects[0].0 == 60u64 && rects[0].2 == 50u64
+}
+
+test "press and release without travel is a click, travel is a selection" {
+    let s = State.empty()
+    s.extras.runs = extras_runs()
+    pointer_press(mut s, 10.0, 20.0, false)
+    pointer_drag(mut s, 11.0, 21.0)
+    assert s.extras.selection is .None
+    pointer_drag(mut s, 110.0, 20.0)
+    assert s.extras.moved
+    match s.extras.selection {
+        .Some(sel) => assert selection_text(s.extras.runs.clone(), sel) == "hola mundo",
+        .None => assert false,
+    }
+}
+
+test "security label never says Secure for bad or mixed https pages" {
+    let s = State.empty()
+    assert security_label("https://a.test/".clone(), s.extras.marks.clone()) == "Secure"
+    security_mark(mut s, "https://a.test/".clone(), MARK_BAD)
+    assert security_label("https://a.test/".clone(), s.extras.marks.clone()) == "Not secure: error"
+    security_mark(mut s, "https://a.test/".clone(), MARK_MIXED)
+    assert security_label("https://a.test/".clone(), s.extras.marks.clone()).starts_with("Not fully")
+    assert security_label("http://a.test/".clone(), []) == "Not secure"
+    assert security_label("about:blank".clone(), []) == "Local"
+    s.page_url = "https://a.test/".clone()
+    s.pending = .Some("https://b.test/".clone())
+    assert security_indicator(s) == "Loading"
+}
+
+test "mixed content is found in images, styles and form actions of https pages" {
+    let page = "https://a.test/".clone()
+    assert page_has_mixed_content(page.clone(), "<img src=\"http://b.test/x.png\">".clone())
+    assert page_has_mixed_content(page.clone(), "<style>p{background:url(http://b.test/x.png)}</style>".clone())
+    assert page_has_mixed_content(page.clone(), "<form action=\"http://b.test/\"></form>".clone())
+    assert !page_has_mixed_content(page, "<a href=\"http://b.test/\">x</a><img src=\"/y.png\">".clone())
+}
+
+test "displayed URL drops userinfo and escapes deceptive characters" {
+    assert display_url("https://paypal.com@evil.test/a".clone()) == "https://evil.test/a"
+    assert display_url("https://evil.test/a\u{202E}fdp".clone()) == "https://evil.test/a%E2%80%AEfdp"
+    assert display_url("https://аpple.test/é".clone()) == "https://%D0%B0pple.test/é"
+}
+
+test "suggestions put bookmarks first and skip duplicates" {
+    let marks: Vec<Bookmark> = []
+    marks.push(Bookmark { title: "Docs".clone(), url: "https://docs.test/".clone() })
+    let visits: Vec<ShellVisit> = []
+    visits.push(ShellVisit { url: "https://docs.test/".clone(), title: "Docs".clone(), visited_at: 1u64 })
+    visits.push(ShellVisit { url: "https://other.test/docs".clone(), title: "Other".clone(), visited_at: 2u64 })
+    let found = omnibox_suggest("DOCS".clone(), marks, visits)
+    assert found.len() == 2u64
+    assert found[0].1 == "https://docs.test/"
+}
+
+test "search engine and settings round-trip" {
+    assert resolve_with_engine("two words".clone(), 1u64) == "https://www.google.com/search?q=two+words"
+    assert resolve_with_engine("example.test".clone(), 1u64) == "https://example.test"
+    let c = Settings { engine: 2u64, home_url: "https://h.test/".clone(), download_dir: "/tmp/dl".clone() }
+    assert settings_parse(settings_serialize(c)) == c
+    assert settings_parse("cruor-settings-1\ndownloads\t../x\n".clone()).download_dir == ""
+}
+
+test "private mode writes nothing and clearing data removes the files" {
+    provide { std.sys.MemFs, WorkerProcess } {
+        let s = State.empty()
+        s.data_dir = "pdata".clone()
+        s.shell = .Some(ShellState.new("about:blank".clone(), "New Tab".clone()))
+        assert shell_history_save("pdata".clone(), [])
+        assert save_jar_disk("pdata".clone(), CookieJar.new())
+        private_toggle(mut s)
+        assert s.extras.private && s.data_dir == ""
+        settings_persist(mut s)
+        private_toggle(mut s)
+        assert !s.extras.private && s.data_dir == "pdata"
+        let wrote = try { std.sys.Fs.exists("pdata/settings.tsv")? } catch { _ => true }
+        assert !wrote
+        clear_browsing_data(mut s)
+        let jar_left = try { std.sys.Fs.exists(disk_jar_path("pdata".clone()))? } catch { _ => true }
+        let history_left = try { std.sys.Fs.exists(shell_history_path("pdata".clone()))? } catch { _ => true }
+        assert !jar_left && !history_left
+    }
+}
+
+test "downloads are offered for archives only and cancel removes the part file" {
+    assert download_url_candidate("https://a.test/f.zip?x=1".clone())
+    assert !download_url_candidate("https://a.test/page.html".clone())
+    assert !download_url_candidate("https://example.zip".clone())
+    assert content_range_total("bytes 0-9/1234".clone()) == 1234u64
+    provide { std.sys.MemFs } {
+        let s = State.empty()
+        download_start(mut s, "https://a.test/f.zip".clone())
+        let d = s.extras.downloads[0].clone()
+        d.path = "dl/f.zip".clone()
+        s.extras.downloads[0] = d.clone()
+        assert (try { std.sys.Fs.make_dir_all("dl")?; std.sys.Fs.write(download_part_path(d.path.clone()), std.bytes.of_str("x"))?; true } catch { _ => false })
+        download_cancel(mut s, d.id)
+        assert s.extras.downloads[0].state == DL_CANCELLED
+        let left = try { std.sys.Fs.exists(download_part_path(d.path.clone()))? } catch { _ => true }
+        assert !left
+    }
+}
+
+test "multipart body carries fields and the chosen file" {
+    let files: Vec<Upload> = []
+    files.push(Upload { node: 1u64, form_id: 2u64, field: "doc".clone(), filename: "a\".txt".clone(), page_url: "p".clone(), bytes: std.bytes.of_str("DATA") })
+    let body = multipart_body("q=a+b%21".clone(), files, "B".clone())
+    let text = std.text.from_utf8(body) ?? "".clone()
+    assert text.contains("name=\"q\"\r\n\r\na b!\r\n")
+    assert text.contains("filename=\"a%22.txt\"")
+    assert text.contains("DATA\r\n--B--")
+}
+
+test "text runs and dialogs cross the renderer metadata boundary" {
+    let r = render_document_pure("<p>hola</p>".clone(), 300u64, "".clone())
+    assert r.runs.len() > 0u64
+    r.dialogs = "alert: hi".clone()
+    match iso_meta_decode(iso_meta_encode(r)) {
+        .Some(m) => {
+            assert m.runs.len() > 0u64 && m.runs[0].text.contains("hola")
+            assert m.dialogs == "alert: hi"
+        }
+        .None => assert false,
+    }
+}
+
+test "page dialogs are queued and permissions are denied" {
+    let html = "<p></p><script>alert('hi'); var r = confirm('sure?') + ',' + prompt('name?') + ',' + Notification.permission; document.querySelector('p').textContent = r;</script>".clone()
+    let d = parse(html.clone())
+    let out = js.run_scripts_interp_with_externals_init(
+        move d, 8u64, html.len(), 0u64, [], "".clone(), "".clone(), "".clone(),
+    )
+    let ix = out.ix
+    let queued = dialog_messages(ix.eval_str_expr("__cruor_take_dialogs()"))
+    assert queued.len() == 3u64
+    assert ix.eval_str_expr("document.querySelector('p').textContent") == "false,null,denied"
+}

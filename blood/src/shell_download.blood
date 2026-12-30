@@ -1,0 +1,211 @@
+namespace cruor
+
+// Download manager. Files are fetched in ranged chunks, one per loop turn, into
+// `<name>.part` and renamed when complete, so progress and cancel work without
+// threads. Downloaded files are data only: nothing here opens or executes them,
+// and "open folder" hands the directory (never a file) to the desktop.
+
+pub const DL_CHUNK: u64 = 512u64 * 1024u64
+// shortcut: 512 MiB per file and 64 MiB from servers without Range support,
+// raise with a streaming body reader in the loop.
+pub const DL_MAX_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const DL_WHOLE_MAX: u64 = 64u64 * 1024u64 * 1024u64
+pub const DL_MAX_ITEMS: u64 = 32u64
+
+pub const DL_RUNNING: u8 = 0u8
+pub const DL_DONE: u8 = 1u8
+pub const DL_FAILED: u8 = 2u8
+pub const DL_CANCELLED: u8 = 3u8
+
+@derive(Eq)
+pub struct Download {
+    pub id: u64,
+    pub url: str,
+    pub name: str,
+    /// Final path, chosen on the first chunk ("" before that).
+    pub path: str = "",
+    pub received: u64 = 0u64,
+    /// 0 while the size is unknown.
+    pub total: u64 = 0u64,
+    pub state: u8 = 0u8,
+}
+
+/// Whether following `url` should download instead of navigating.
+pub fn download_url_candidate(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url.trim().clone())
+    if !low.starts_with("http://") && !low.starts_with("https://") { return false }
+    let cut = low.find("?") ?? low.find("#") ?? low.len()
+    let path = low[0u64..cut].clone()
+    let host_at = (path.find("://") ?? 0u64) + 3u64
+    if !path[host_at..path.len()].contains("/") { return false }
+    for ext in [".zip", ".tar", ".gz", ".tgz", ".xz", ".bz2", ".zst", ".7z", ".rar", ".iso", ".img",
+        ".exe", ".msi", ".dmg", ".deb", ".rpm", ".apk", ".appimage", ".bin", ".pdf", ".docx", ".xlsx",
+        ".odt", ".mp3", ".mp4", ".mkv", ".flac"] {
+        if path.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn downloads_dir_for(s: State) -> str needs { std.sys.Env } {
+    if s.extras.settings.download_dir.len() > 0u64 { return s.extras.settings.download_dir.clone() }
+    downloads_dir_from_home(std.sys.Env.var("HOME") ?? "")
+}
+
+fn download_push(mut s: State, move d: Download) {
+    let out: Vec<Download> = []
+    let drop = if s.extras.downloads.len() >= DL_MAX_ITEMS { 1u64 } else { 0u64 }
+    for i in 0..s.extras.downloads.len() {
+        if i >= drop || s.extras.downloads[i].state == DL_RUNNING { out.push(s.extras.downloads[i].clone()) }
+    }
+    out.push(move d)
+    s.extras.downloads = out
+}
+
+pub fn download_start(mut s: State, move url: str) {
+    if url.len() == 0u64 { return }
+    let id = s.extras.next_download
+    s.extras.next_download += 1u64
+    let name = download_filename("".clone(), url.clone())
+    download_push(mut s, Download { id, url, name })
+    show_panel(mut s, PANEL_DOWNLOADS)
+}
+
+/// Records a file the navigation path already saved (attachment responses).
+pub fn download_note_saved(mut s: State, move url: str, move path: str) {
+    let id = s.extras.next_download
+    s.extras.next_download += 1u64
+    let at = path.rfind("/") ?? path.len()
+    let slash = if at < path.len() { at + 1u64 } else { 0u64 }
+    let name = path[slash..path.len()].clone()
+    download_push(mut s, Download { id, url, name, path, state: DL_DONE })
+}
+
+pub fn download_part_path(path: str) -> str {
+    "${path}.part".clone()
+}
+
+fn download_discard(path: str) needs { std.sys.Fs } {
+    if path.len() == 0u64 { return }
+    let _ = try { std.sys.Fs.remove(download_part_path(path))?; true } catch { _ => false }
+}
+
+pub fn download_cancel(mut s: State, id: u64) needs { std.sys.Fs } {
+    for i in 0..s.extras.downloads.len() {
+        let d = s.extras.downloads[i].clone()
+        if d.id == id && d.state == DL_RUNNING {
+            download_discard(d.path.clone())
+            d.state = DL_CANCELLED
+            s.extras.downloads[i] = d
+        }
+    }
+}
+
+/// Cancels and unlists every item from `first` on (end of a private session).
+pub fn downloads_forget_from(mut s: State, first: u64) needs { std.sys.Fs } {
+    let kept: Vec<Download> = []
+    for d in s.extras.downloads {
+        if d.id < first { kept.push(d.clone()) }
+        else if d.state == DL_RUNNING { download_discard(d.path.clone()) }
+    }
+    s.extras.downloads = kept
+}
+
+/// Total size from `Content-Range: bytes a-b/total`, 0 when unknown.
+pub fn content_range_total(value: str) -> u64 {
+    let slash = value.rfind("/") ?? value.len()
+    if slash >= value.len() { return 0u64 }
+    std.num.parse_u64(value[slash + 1u64..value.len()].trim().clone()) ?? 0u64
+}
+
+fn download_append(path: str, at: u64, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let how: std.sys.OpenHow = if at == 0u64 { .Truncate } else { .WriteOnlyNoFollow }
+    let fd = try { std.sys.Fs.open(download_part_path(path), how)? } catch { _ => return false }
+    let ok = try { let _ = std.sys.Fs.write_at(fd, at, bytes.view_of())?; true } catch { _ => false }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
+    ok && closed
+}
+
+fn download_fail(move d: Download) -> Download needs { std.sys.Fs } {
+    download_discard(d.path.clone())
+    d.state = DL_FAILED
+    d
+}
+
+/// Fetches the next chunk of one item. Returns the item and the updated jar.
+fn download_advance(move d: Download, dir: str, jar: CookieJar, page_url: str, now: u64, allow_private: bool) -> (Download, CookieJar) needs { std.sys.Env, std.sys.Fs, http.Client } {
+    let host = agent_host_from_url(d.url.clone())
+    let origins = agent_collect_allowed_origins(std.os.args())
+    if !agent_origin_allowed(host.clone(), origins) || !net_host_literal_policy(host, allow_private, allow_private) {
+        return (download_fail(move d), jar.clone())
+    }
+    let base = http.ClientRequest.get(d.url.clone()).with_max_response_bytes(DL_WHOLE_MAX)
+    let range = "bytes=${d.received}-${d.received + DL_CHUNK - 1u64}"
+    let req = match (try base.clone().with_header("Range", range)) { .Ok(r) => r, .Err(_) => base }
+    let req = match (try req.clone().with_header("User-Agent", NAV_USER_AGENT)) { .Ok(r) => r, .Err(_) => req }
+    let got = nav_execute_hops_nav(req, jar, now, allow_private, page_url, true)
+    if got.error.len() > 0u64 { return (download_fail(move d), got.jar.clone()) }
+    let status = got.resp.status
+    let partial = status == 206
+    if !partial && !(status == 200 && d.received == 0u64) { return (download_fail(move d), got.jar.clone()) }
+    let total = if partial { content_range_total(got.resp.headers.get("Content-Range") ?? "") } else { 0u64 }
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(http.ClientResponse.bytes(got.resp.clone()))
+    let body = std.bytes.Bytes.into_vec(move raw)
+    if d.path.len() == 0u64 {
+        let _ = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+        let disposition = got.resp.headers.get("Content-Disposition") ?? ""
+        d.name = download_filename(disposition, d.url.clone())
+        d.path = download_unique_path(dir, d.name.clone())
+    }
+    if total > DL_MAX_BYTES || d.received + body.len() > DL_MAX_BYTES { return (download_fail(move d), got.jar.clone()) }
+    if !download_append(d.path.clone(), d.received, body.clone()) { return (download_fail(move d), got.jar.clone()) }
+    d.received += body.len()
+    d.total = total
+    let done = !partial || (total > 0u64 && d.received >= total) || body.len() < DL_CHUNK
+    if done {
+        if total > 0u64 && d.received < total { return (download_fail(move d), got.jar.clone()) }
+        let ok = try { std.sys.Fs.rename(download_part_path(d.path.clone()), d.path.clone())?; true } catch { _ => false }
+        if !ok { return (download_fail(move d), got.jar.clone()) }
+        d.total = d.received
+        d.state = DL_DONE
+    }
+    (d, got.jar.clone())
+}
+
+pub fn downloads_step(mut s: State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, http.Client } {
+    for i in 0..s.extras.downloads.len() {
+        if s.extras.downloads[i].state != DL_RUNNING { continue }
+        let d = s.extras.downloads[i].clone()
+        let allow_private = agent_args_allow_private(std.os.args())
+        let (next, jar) = download_advance(move d, downloads_dir_for(s), s.jar.clone(), s.page_url.clone(), wall_secs(), allow_private)
+        s.jar = jar
+        s.extras.downloads[i] = next
+        s.budget = FrameBudget.invalidate(s.budget.clone())
+        return
+    }
+}
+
+pub fn download_progress_label(d: Download) -> str {
+    if d.state == DL_DONE { return "done, ${d.received} bytes".clone() }
+    if d.state == DL_FAILED { return "failed".clone() }
+    if d.state == DL_CANCELLED { return "cancelled".clone() }
+    if d.total == 0u64 { return "${d.received} bytes".clone() }
+    "${d.received * 100u64 / d.total}% of ${d.total} bytes".clone()
+}
+
+/// Shows the download folder in the desktop file manager. Only an existing
+/// absolute directory is ever passed on.
+pub fn open_folder(dir: str) needs { std.sys.Fs, std.sys.Process } {
+    if !dir.starts_with("/") { return }
+    let is_dir = try { std.sys.Fs.stat(dir.clone())?.kind == .Dir } catch { _ => false }
+    if !is_dir { return }
+    // `setsid -f` returns at once and the file manager outlives the browser;
+    // inherited streams keep no pipe open to wait on.
+    let cmd = std.sys.command("setsid")
+    cmd.args.push("-f".clone())
+    cmd.args.push("xdg-open".clone())
+    cmd.args.push(dir.clone())
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let _ = try { let _ = std.sys.Process.run_status(cmd)?; true } catch { _ => false }
+}

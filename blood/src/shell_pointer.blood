@@ -1,0 +1,280 @@
+namespace cruor
+
+// Pointer gestures over the page (click, drag-select, middle click) and text
+// selection over the laid out text runs, all in page coordinates.
+
+// shortcut: at most 4096 text runs are selectable, raise with paged metadata.
+pub const TEXT_RUN_CAP: u64 = 4096u64
+
+/// One painted line fragment of text.
+@derive(Eq)
+pub struct TextRun {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub text: str,
+}
+
+/// Anchor and focus of a drag, in page points.
+@derive(Eq, Copy)
+pub struct Selection {
+    pub ax: f32,
+    pub ay: f32,
+    pub fx: f32,
+    pub fy: f32,
+}
+
+/// The selected byte range of one run.
+@derive(Eq, Copy)
+pub struct SelSpan {
+    pub run: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn page_text_runs(l: Layout) -> Vec<TextRun> {
+    let out: Vec<TextRun> = []
+    if l.boxes.len() > 0 { text_runs_walk(l, l.root(), mut out, 0u64) }
+    out
+}
+
+fn text_runs_walk(l: Layout, idx: u64, mut out: Vec<TextRun>, depth: u64) {
+    if depth >= MAX_DOM_DEPTH || idx >= l.boxes.len() || out.len() >= TEXT_RUN_CAP { return }
+    let b = l.boxes[idx]
+    if b.width > 0 && b.height > 0 && b.text.trim().len() > 0 {
+        out.push(TextRun { x: b.x, y: b.y, w: b.width, h: b.height, text: b.text.clone() })
+    }
+    for ch in b.children.clone() {
+        text_runs_walk(l, ch, mut out, depth + 1u64)
+    }
+}
+
+fn run_distance(r: TextRun, x: f32, y: f32) -> f32 {
+    let top = r.y.to_f32()
+    let bottom = (r.y + r.h).to_f32()
+    let left = r.x.to_f32()
+    let right = (r.x + r.w).to_f32()
+    let dy = if y < top { top - y } else if y >= bottom { y - bottom + 1.0 } else { 0.0 }
+    let dx = if x < left { left - x } else if x > right { x - right } else { 0.0 }
+    // Lines win over columns: the run on the pointer's line is preferred.
+    dy * 10000.0 + dx
+}
+
+fn char_boundaries(t: str) -> Vec<u64> {
+    let out: Vec<u64> = [0u64]
+    let i: u64 = 0u64
+    while i < t.len() {
+        let dec = std.text.decode_char(t, i)
+        if dec.len == 0u64 { break }
+        i += dec.len
+        out.push(i)
+    }
+    out
+}
+
+/// (run, byte offset) under a page point.
+// shortcut: glyph advances are assumed uniform inside a run, so the caret can
+// be a character off in proportional fonts; raise when runs carry advances.
+fn run_position(runs: Vec<TextRun>, x: f32, y: f32) -> (u64, u64) {
+    let best: u64 = 0u64
+    let best_d: f32 = 1.0e30
+    for i in 0..runs.len() {
+        let d = run_distance(runs[i].clone(), x, y)
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    let r = runs[best].clone()
+    let bounds = char_boundaries(r.text.clone())
+    let count = bounds.len() - 1u64
+    let frac = std.f32.clamp((x - r.x.to_f32()) / r.w.to_f32(), 0.0, 1.0)
+    let at = if y < r.y.to_f32() { 0u64 }
+        else if y >= (r.y + r.h).to_f32() { count }
+        else { (frac * count.to_f32()).round().to_i64().to_u64() }
+    (best, bounds[if at > count { count } else { at }])
+}
+
+pub fn selection_spans(runs: Vec<TextRun>, sel: Selection) -> Vec<SelSpan> {
+    let out: Vec<SelSpan> = []
+    if runs.len() == 0u64 { return out }
+    let a = run_position(runs.clone(), sel.ax, sel.ay)
+    let f = run_position(runs.clone(), sel.fx, sel.fy)
+    let backwards = f.0 < a.0 || (f.0 == a.0 && f.1 < a.1)
+    let from = if backwards { f } else { a }
+    let to = if backwards { a } else { f }
+    for i in from.0..to.0 + 1u64 {
+        let start = if i == from.0 { from.1 } else { 0u64 }
+        let end = if i == to.0 { to.1 } else { runs[i].text.len() }
+        if end > start { out.push(SelSpan { run: i, start, end }) }
+    }
+    out
+}
+
+/// Selected text: runs on one line are joined, new lines become `\n`.
+pub fn selection_text(runs: Vec<TextRun>, sel: Selection) -> str {
+    let out = ""
+    let prev_y: u64 = 0u64
+    let prev_end: u64 = 0u64
+    let first = true
+    for sp in selection_spans(runs.clone(), sel) {
+        let r = runs[sp.run].clone()
+        if !first {
+            if r.y != prev_y { out.push("\n") }
+            else if r.x > prev_end + 1u64 && !out.ends_with(" ") { out.push(" ") }
+        }
+        out.push(r.text[sp.start..sp.end].clone())
+        prev_y = r.y
+        prev_end = r.x + r.w
+        first = false
+    }
+    out
+}
+
+/// Highlight rectangles `(x, y, w, h)` of a selection.
+pub fn selection_rects(runs: Vec<TextRun>, sel: Selection) -> Vec<(u64, u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64, u64)> = []
+    for sp in selection_spans(runs.clone(), sel) {
+        let r = runs[sp.run].clone()
+        let len = r.text.len()
+        if len == 0u64 { continue }
+        let x0 = r.x + r.w * sp.start / len
+        let x1 = r.x + r.w * sp.end / len
+        if x1 > x0 { out.push((x0, r.y, x1 - x0, r.h)) }
+    }
+    out
+}
+
+/// Blends the selection colour over the visible band of the page bitmap, which
+/// starts at page row `top` and is `width` pixels wide.
+pub fn tint_selection(mut band: Vec<u8>, width: u64, top: u64, rects: Vec<(u64, u64, u64, u64)>) {
+    if width == 0u64 { return }
+    let rows = band.len() / (width * 4u64)
+    for r in rects {
+        let y0 = if r.1 > top { r.1 - top } else { 0u64 }
+        let y1 = if r.1 + r.3 > top { r.1 + r.3 - top } else { 0u64 }
+        let x1 = if r.0 + r.2 < width { r.0 + r.2 } else { width }
+        for y in y0..(if y1 < rows { y1 } else { rows }) {
+            for x in r.0..x1 {
+                let at = (y * width + x) * 4u64
+                band[at] = (band[at].to_u64() * 3u64 / 5u64).to_u8()
+                band[at + 1u64] = ((band[at + 1u64].to_u64() * 3u64 + 240u64) / 5u64).to_u8()
+                band[at + 2u64] = ((band[at + 2u64].to_u64() * 2u64 + 765u64) / 5u64).to_u8()
+            }
+        }
+    }
+}
+
+/// Highlight for the current selection, applied before upload.
+pub fn extras_tint(s: State, mut band: Vec<u8>) {
+    match s.extras.selection {
+        .Some(sel) => tint_selection(mut band, s.width, s.scroll, selection_rects(s.extras.runs.clone(), sel)),
+        .None => {},
+    }
+}
+
+/// Viewport point to page point, honouring zoom and scroll.
+pub fn pointer_page_point(s: State, x: f32, y: f32) -> (f32, f32) {
+    let zoom = match s.shell {
+        .Some(sh) => shell_clamp_zoom(sh.zoom),
+        .None => 1.0,
+    }
+    (x / zoom, y / zoom + s.scroll.to_f32())
+}
+
+fn redraw_selection(mut s: State) {
+    s.needs_upload = true
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+}
+
+pub fn pointer_press(mut s: State, x: f32, y: f32, new_tab: bool) {
+    s.extras.dragging = true
+    s.extras.moved = false
+    s.extras.press_x = x
+    s.extras.press_y = y
+    s.extras.press_new_tab = new_tab
+    s.extras.typing = false
+    if s.extras.selection is .Some(_) {
+        s.extras.selection = .None
+        redraw_selection(mut s)
+    }
+}
+
+pub fn pointer_drag(mut s: State, x: f32, y: f32) {
+    if !s.extras.dragging { return }
+    let dx = x - s.extras.press_x
+    let dy = y - s.extras.press_y
+    if !s.extras.moved && dx * dx + dy * dy < CLICK_SLOP * CLICK_SLOP { return }
+    s.extras.moved = true
+    let (ax, ay) = pointer_page_point(s, s.extras.press_x, s.extras.press_y)
+    let (fx, fy) = pointer_page_point(s, x, y)
+    s.extras.selection = .Some(Selection { ax, ay, fx, fy })
+    redraw_selection(mut s)
+}
+
+/// A release without travel is the click; with travel it ends the selection.
+pub fn pointer_release(mut s: State, x: f32, y: f32) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    if !s.extras.dragging { return }
+    pointer_drag(mut s, x, y)
+    s.extras.dragging = false
+    if s.extras.moved { return }
+    if s.extras.press_new_tab && open_link_in_new_tab(mut s, x, y) { return }
+    page_click(mut s, x, y)
+}
+
+/// The link under a viewport point, resolved and validated; "" when none.
+pub fn link_under(s: State, x: f32, y: f32) -> str {
+    let (px, py) = pointer_page_point(s, x, y)
+    let href = match link_at(s.links.clone(), px.to_i64(), py.to_i64()) {
+        .Some(h) => h,
+        .None => return "".clone(),
+    }
+    if href.starts_with("#") { return "".clone() }
+    let base = if s.page_url.len() > 0u64 { s.page_url.clone() } else { s.url.clone() }
+    resolve_click_nav(base, href) ?? "".clone()
+}
+
+/// Opens `url` in a tab right after the active one without switching to it;
+/// it loads when first selected.
+pub fn open_background_tab(mut s: State, url: str) {
+    if url.len() == 0u64 { return }
+    let sh = match s.shell.clone() { .Some(v) => v, .None => return }
+    if sh.tabs.len() >= SHELL_MAX_TABS { return }
+    let active = sh.active_index()
+    tab_save_active(mut s)
+    let next = ShellState.new_tab(move sh, url.clone(), url.clone())
+    next.active = active
+    next.context_menu = false
+    s.shell = .Some(next)
+    tab_insert_slot(mut s, active + 1u64)
+    s.status = "opened in new tab: ${display_url(url)}".clone()
+    s.budget = FrameBudget.invalidate(s.budget.clone())
+}
+
+pub fn open_link_in_new_tab(mut s: State, x: f32, y: f32) -> bool {
+    let url = link_under(s, x, y)
+    if url.len() == 0u64 { return false }
+    open_background_tab(mut s, url)
+    true
+}
+
+/// Same-document `#fragment` jump: keeps the loaded page and history intact,
+/// scrolling to a known anchor or reporting it gracefully (audit R2 #10).
+pub fn jump_to_fragment(mut s: State, href: str) {
+    let frag = href[1..href.len()].clone()
+    match fragment_y(s.links.clone(), frag.clone()) {
+        .Some(y) => {
+            let vh = if s.view_h > 0 { s.view_h } else { VIEW_H }
+            let next = clamp_scroll(s.height, vh, y.to_i64())
+            if next != s.scroll {
+                s.budget = FrameBudget.invalidate(s.budget.clone())
+                s.needs_upload = true
+            }
+            s.scroll = next
+            s.dy_carry = 0.0
+            s.status = "jumped to #${frag}".clone()
+        }
+        .None => { s.status = "anchor #${frag} not found".clone() }
+    }
+}
