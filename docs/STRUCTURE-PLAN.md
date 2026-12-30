@@ -45,7 +45,7 @@ python3 tools/migrate_src_layout.py > docs/structure-map.tsv
 2. Clasificar en `[files]` los archivos nuevos y correr `python3 tools/check_arch.py`.
 3. Árbol limpio y `python3 tools/migrate_src_layout.py --apply`. Si hay archivos sin
    carpeta, aborta antes de mover. Solo hace `git mv` y reescribe rutas
-   `blood/src/<archivo>` en los `.md` vigentes.
+   `blood/src/<archivo>` en los `.md` vigentes y en `architecture-baseline.toml`.
 4. Gates, `tools/blood1 check` y `test`, y comparar el número de tests con el de antes.
 5. Un commit solo con el movimiento; regenerar después el mapa no es necesario.
 6. Las ramas que queden fuera se rebasan: git sigue los renombrados.

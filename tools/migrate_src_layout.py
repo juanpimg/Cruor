@@ -100,7 +100,8 @@ def apply(root: Path, moves: dict[str, str]) -> None:
         (root / "blood/src" / folder).mkdir(exist_ok=True)
     for name, folder in moves.items():
         git("mv", f"blood/src/{name}", f"blood/src/{folder}/{name}")
-    for doc in git("ls-files", "*.md").splitlines():
+    # The architecture baseline keys frozen violations by path.
+    for doc in git("ls-files", "*.md", "docs/architecture-baseline.toml").splitlines():
         if doc.startswith(SKIP_DOCS):
             continue
         path = root / doc
