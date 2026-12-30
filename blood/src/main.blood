@@ -31,7 +31,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         }
         let explicit = pos.len() > 1
         provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), ui.WindowHost, WorkerProcess } {
-            run_browser(start, !explicit)?
+            run_browser(start, !explicit, allow_private)?
         }
         return 0u8
     }
@@ -46,6 +46,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         let probe_private = allow_private || (pos.len() > 2 && pos[2] == "--allow-private")
         provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), WorkerProcess } {
             return iso_probe_cli(page, probe_private)
+        }
+    }
+    if pos.len() > 0 && (pos[0] == "--ws-probe" || pos[0] == "--ws-hostile-probe" || pos[0] == "--stream-probe") {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), WorkerProcess } {
+            match iso_probe_cli_dispatch(pos.clone(), allow_private) {
+                .Some(code) => return code,
+                .None => {},
+            }
         }
     }
     if pos.len() > 0 && pos[0] == "--frame-probe" {
@@ -79,6 +87,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             return worker_serve_ipc()
         }
     }
+    if pos.len() > 0 && pos[0] == "--ws-hostile-worker" { provide { WorkerProcess } { return iso_ws_hostile_worker() } }
     if pos.len() < 1 {
         std.sys.Stdio.eprintln("usage: cruor [--allow-private-ips] page.html [out.png] [width] | --dump page.html | audit <page.html> | --audit <page.html> | --ui [url] | --frame-probe | --mcp | --bidi | [--json] [--once] open <url-or-path> [then <cmd> [args...]]...")
         return 0u8
@@ -162,7 +171,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
 /// Navigation happens here, in `main`: the window callbacks cannot hold
 /// capabilities, so each action is resolved to a document first and the window
 /// only renders the state it is handed.
-pub fn run_browser(start: str, restore_session: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, ui.WindowHost, WorkerProcess } fails { std.sys.IoError, std.Malformed } {
+pub fn run_browser(start: str, restore_session: bool, allow_private: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, http.HostLookup, ui.WindowHost, WorkerProcess } fails { std.sys.IoError, std.Malformed } {
     let initial = disk_init_state(mut State.empty())
     let (with_page, first) = load_target_cached(mut initial.clone(), start.clone())
     let h = History.push(History.new(), first.url.clone())
@@ -205,7 +214,7 @@ pub fn run_browser(start: str, restore_session: bool) needs { std.sys.Env, std.s
         }
     }
     let outcome = provide { ui.WindowHost } {
-        browser_loop(move state)
+        browser_loop(move state, allow_private, agent_collect_allowed_origins(std.os.args()))
     }
     let code = outcome.0
     let budget = outcome.1
@@ -289,10 +298,12 @@ fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.
 /// with http(s) references, and writes the painted page to `out_path`.
 /// Drives the window: draws the page, uploads the bitmap once per navigation
 /// and routes messages. Mirrors `ui.app.run`, adding the image upload step.
-fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, http.Client, std.sys.Env, WorkerProcess } {
+fn browser_loop(move state: State, allow_private: bool, allowed_origins: Vec<str>) -> (u8, FrameBudget) needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, http.Client, http.HostLookup, std.sys.Env, WorkerProcess } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let s = move state
+    let ws_hub = IsoWsHub.new()
+    let ws_revision = s.revision
     let opened = false
     let clean = true
     defer { if !clean { r.abort_turn() } }
@@ -305,12 +316,19 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
         flush_pending(mut s)
         iso_check_alive(mut s)
         iso_tick(mut s)
+        // Navigation, tab close or child death closes all RFC 6455 sockets.
+        if ws_revision != s.revision || s.iso is .None {
+            iso_ws_close_all(move ws_hub)
+            ws_hub = IsoWsHub.new()
+            ws_revision = s.revision
+        }
+        iso_ws_tick(mut ws_hub, mut s, allow_private, allowed_origins.clone())
         // Audit R2 #8/#9: drive due JS timers with the same wall clock used to
         // start the page; a fired callback repaints and invalidates the frame.
         tick_script_timers(mut s, wall_secs() * 1000)
-        tick_live_fetches(mut s, agent_args_allow_private(std.os.args()))
+        tick_live_fetches_stream(mut s, agent_args_allow_private(std.os.args()), LIVE_FETCH_SLICE_MS)
         if !opened {
-            if !r.is_open(ui.app.MAIN) { save_origin_storage_if_changed(mut s); shell_persist_state(s); iso_close_state(mut s); clean = true; return (2u8, s.budget.clone()) }
+            if !r.is_open(ui.app.MAIN) { iso_ws_close_all(move ws_hub); let b = browser_exit_state(mut s); clean = true; return (2u8, b) }
             opened = true
         }
         let pump = r.begin_pre_shell()
@@ -318,7 +336,7 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
-                    if r.check_quit_after_step() { save_origin_storage_if_changed(mut s); shell_persist_state(s); iso_close_state(mut s); clean = true; return (0u8, s.budget.clone()) }
+                    if r.check_quit_after_step() { iso_ws_close_all(move ws_hub); let b = browser_exit_state(mut s); clean = true; return (0u8, b) }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {
                         pump = move qp
@@ -371,11 +389,11 @@ fn browser_loop(move state: State) -> (u8, FrameBudget) needs { ui.WindowHost, s
         }
         clean = true
     }
-    save_origin_storage_if_changed(mut s)
-    shell_persist_state(s)
-    iso_close_state(mut s)
-    (0u8, s.budget.clone())
+    iso_ws_close_all(move ws_hub)
+    let b = browser_exit_state(mut s)
+    (0u8, b)
 }
+
 /// Applies one message to the browser state.
 fn browser_update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
     shell_sync_tab(mut s)

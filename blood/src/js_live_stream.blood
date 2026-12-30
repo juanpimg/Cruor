@@ -1,0 +1,166 @@
+namespace cruor
+
+// Incremental UI-loop fetch pump: reads a slow response across bounded
+// per-frame slices (RFC 9110 §14.2 Range), keeping timers and painting alive.
+// Each slice holds at most `slice_ms`, so the parent UI loop never freezes on
+// a slow network response.
+
+pub struct LiveFetchStream {
+    pub id: u64,
+    pub url: str,
+    pub method: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub creds: str,
+    pub page_url: str,
+    pub csp: Csp,
+    pub total: u64,
+    pub got: Vec<u8>,
+    pub slices: u64,
+}
+
+fn lfs_json_str(v: JsonVal, key: str) -> str {
+    match json_get(v, key) { .Some(JsonVal.Str(s)) => s.clone(), _ => "".clone() }
+}
+
+fn lfs_json_u64(v: JsonVal, key: str) -> u64 {
+    match json_get(v, key) {
+        .Some(JsonVal.Num(n)) => if n.is_finite() && n >= 0.0 { n.to_u64() } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+fn lfs_header_pairs(v: JsonVal) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match v {
+        .Obj(entries) => {
+            for (k, val) in entries {
+                match val {
+                    .Str(s) => out.push((k.clone(), s.clone())),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+fn lfs_has(streams: Vec<LiveFetchStream>, id: u64) -> bool {
+    for s in streams { if s.id == id { return true } }
+    false
+}
+
+fn lfs_settle(mut sh: ScriptHost, id: u64, ok: bool, status: u16, status_text: str, url: str, body: str, hdrs_json: str) {
+    let ok_word = if ok { "true" } else { "false" }
+    let _ = sh.ix.run_source("__cruor_settle_fetch(${id}, ${ok_word}, ${status}, ${agent_json_quote(status_text)}, ${agent_json_quote(url)}, ${agent_json_quote(body)}, ${hdrs_json});")
+    let _ = sh.ix.run_source("__cruor_drop_fetch(${id});")
+}
+
+/// Advances every pending JS fetch by one bounded I/O slice. Returns
+/// `(streams, settled, jar)`.
+pub fn live_fetch_step(
+    move streams: Vec<LiveFetchStream>,
+    mut sh: ScriptHost,
+    page_url: str,
+    jar: CookieJar,
+    allow_private: bool,
+    slice_ms: u64,
+) -> (Vec<LiveFetchStream>, u64, CookieJar) needs { http.Client, std.sys.Clock } {
+    let csp = csp_from_header_and_dom(sh.csp.clone(), sh.ix.dom.clone())
+    let page_origin_raw = origin_from_url(page_url.clone())
+    let page_origin = if page_origin_raw.len() > 0 { page_origin_raw } else { "null".clone() }
+    let state_jar = jar.clone()
+    let settled: u64 = 0u64
+    let raw = sh.ix.eval_str_expr("__cruor_peek_fetches_json()")
+    let items = match json_parse(raw) { .Some(JsonVal.Arr(a)) => a, _ => [] }
+    let streams = move streams
+    for item in items {
+        let id = lfs_json_u64(item.clone(), "id")
+        if id == 0u64 || lfs_has(streams.clone(), id) { continue }
+        let raw_url = lfs_json_str(item.clone(), "url")
+        let resolved = live_resolve_fetch_url(page_url.clone(), raw_url)
+        let method = lfs_json_str(item.clone(), "method")
+        if method.len() == 0u64 || resolved.len() > 8192u64
+            || mixed_content_blocks(page_url.clone(), resolved.clone(), "fetch")
+            || !csp_connect_allowed(csp.clone(), page_url.clone(), resolved.clone()) {
+            lfs_settle(mut sh, id, false, 0u16, "".clone(), "".clone(), "NetworkError".clone(), "{}".clone())
+            settled += 1u64
+            continue
+        }
+        streams.push(LiveFetchStream {
+            id, url: resolved, method,
+            headers: lfs_header_pairs(json_get(item.clone(), "headers") ?? JsonVal.Null),
+            body: std.bytes.of_str(lfs_json_str(item.clone(), "body")),
+            creds: lfs_json_str(item.clone(), "credentials"),
+            page_url: page_url.clone(), csp: csp.clone(),
+            total: 0u64, got: [], slices: 0u64,
+        })
+    }
+    let next: Vec<LiveFetchStream> = []
+    for st in streams {
+        if st.slices >= 16u64 {
+            lfs_settle(mut sh, st.id, false, 0u16, "".clone(), "".clone(), "NetworkError".clone(), "{}".clone())
+            settled += 1u64
+            continue
+        }
+        let target_origin = origin_from_url(st.url.clone())
+        let cross = !cors_same_origin(page_origin.clone(), target_origin)
+        let req = fetch_request_new(st.url.clone(), st.method.clone())
+        for h in st.headers.clone() {
+            fetch_headers_append(mut req.headers, h.0.clone(), h.1.clone())
+        }
+        fetch_headers_append(mut req.headers, "Range", "bytes=${st.got.len()}-")
+        if st.body.len() > 0u64 {
+            req.body = st.body.clone()
+        }
+        if cross && page_origin.len() > 0u64 {
+            fetch_headers_append(mut req.headers, "Origin", page_origin.clone())
+        }
+        let target_origin = origin_from_url(st.url.clone())
+        let cross = !cors_same_origin(page_origin.clone(), target_origin)
+        let hdrs: Vec<(str, str)> = []
+        for h in st.headers.clone() { hdrs.push(h.clone()) }
+        hdrs.push(("Range".clone(), "bytes=${st.got.len()}-".clone()))
+        let fetched = if cross {
+            js_host_fetch_cors_with_credentials(
+                st.url.clone(), st.method.clone(), page_origin.clone(), hdrs, st.body.clone(),
+                allow_private, state_jar.clone(), st.page_url.clone(), 0u64, st.creds.clone(),
+                st.csp.clone(), "connect".clone(), slice_ms,
+            )
+        } else {
+            js_host_fetch_with_credentials(
+                st.url.clone(), st.method.clone(), hdrs, st.body.clone(),
+                allow_private, state_jar.clone(), st.page_url.clone(), 0u64, st.creds.clone(),
+                st.csp.clone(), "connect".clone(), slice_ms,
+            )
+        }
+        let next_jar = fetched.1.clone()
+        match fetched.0 {
+            .None => next.push(LiveFetchStream { slices: st.slices + 1u64, ..st }),
+            .Some(resp) => {
+                let cl = match fetch_headers_get(resp.headers.clone(), "content-length") {
+                    .Some(v) => std.num.parse_u64(v.trim().clone()) ?? 0u64,
+                    .None => 0u64,
+                }
+                let total = if cl > 0u64 { cl } else { st.total }
+                let got: Vec<u8> = []
+                if st.got.len() == 0u64 || resp.status != 206u16 {
+                    for b in resp.body { got.push(b) }
+                } else {
+                    for b in st.got.clone() { got.push(b) }
+                    for b in resp.body { got.push(b) }
+                }
+                let hdrs_json = live_json_headers(resp.headers.clone())
+                if (total > 0u64 && got.len() >= total) || (total == 0u64 && got.len() > 0u64) {
+                    let body_text = match frame_try_from_utf8(got) { .Some(t) => t, .None => "".clone() }
+                    lfs_settle(mut sh, st.id, true, resp.status, resp.status_text.clone(), resp.url.clone(), body_text, hdrs_json)
+                    settled += 1u64
+                } else {
+                    next.push(LiveFetchStream { total, got, slices: st.slices + 1u64, ..st })
+                }
+            },
+        }
+    }
+    (next, settled, state_jar)
+}
