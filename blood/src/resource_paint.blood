@@ -1,0 +1,119 @@
+namespace cruor
+
+// ---------- painting ----------
+
+fn blend_px(sc: u8, sa: u64, dc: u8, da: u64, out_a: u64) -> u8 {
+    ((sc.to_u64() * sa + dc.to_u64() * da * (255 - sa) / 255) / out_a).to_u8()
+}
+
+// Nearest-neighbour scaled blit of one decoded image, alpha-blended and
+// clipped to the canvas. The sampling uses the full (w, h) even when clipped.
+fn blit_image(mut c: Canvas, img: Image, x: u64, y: u64, w: u64, h: u64) {
+    if img.width == 0 || img.height == 0 || w == 0 || h == 0 || x >= c.width || y >= c.height { return }
+    let vis_w = if w > c.width - x { c.width - x } else { w }
+    let vis_h = if h > c.height - y { c.height - y } else { h }
+    let iw = img.width
+    let ih = img.height
+    let row: u64 = 0
+    while row < vis_h {
+        let dy = y + row
+        if dy < c.clip_y0 || dy >= c.clip_y1 { row += 1; continue }
+        let sy = row * ih / h
+        let col: u64 = 0
+        while col < vis_w {
+            let dx = x + col
+            if dx < c.clip_x0 || dx >= c.clip_x1 { col += 1; continue }
+            let sx = col * iw / w
+            let si = (sy * iw + sx) * 4
+            let sa = img.pixels[si + 3].to_u64()
+            if sa > 0 {
+                let di = (dy * c.width + dx) * 4
+                let sr = img.pixels[si]
+                let sg = img.pixels[si + 1]
+                let sb = img.pixels[si + 2]
+                if sa == 255 {
+                    c.pixels[di] = sr
+                    c.pixels[di + 1] = sg
+                    c.pixels[di + 2] = sb
+                    c.pixels[di + 3] = 255
+                } else {
+                    let dr = c.pixels[di]
+                    let dg = c.pixels[di + 1]
+                    let db = c.pixels[di + 2]
+                    let da = c.pixels[di + 3].to_u64()
+                    let out_a = sa + da * (255 - sa) / 255
+                    if out_a > 0 {
+                        c.pixels[di] = blend_px(sr, sa, dr, da, out_a)
+                        c.pixels[di + 1] = blend_px(sg, sa, dg, da, out_a)
+                        c.pixels[di + 2] = blend_px(sb, sa, db, da, out_a)
+                        c.pixels[di + 3] = out_a.to_u8()
+                    }
+                }
+            }
+            col += 1
+        }
+        row += 1
+    }
+}
+
+/// Draws the image registered for `node` scaled into the w x h box at
+/// (x, y) with nearest-neighbour sampling, alpha-blended onto the canvas.
+pub fn Resources.paint_image(r: Resources, mut c: Canvas, node: u64, x: u64, y: u64, w: u64, h: u64) {
+    if !r.has_image(node) || w == 0 || h == 0 { return }
+    blit_image(mut c, r.images[node], x, y, w, h)
+}
+
+/// Attaches a decoded image to `node`, growing the resource slots as needed.
+pub fn Resources.set_image(mut r: Resources, node: u64, move img: Image) {
+    let ok = img.width > 0 && img.height > 0
+    while r.images.len() <= node { r.images.push(Image { width: 0, height: 0, pixels: [] }) }
+    while r.present.len() <= node { r.present.push(false) }
+    r.images[node] = img
+    r.present[node] = ok
+}
+
+/// Draws a replaced element's image honouring `object-fit` (CSS Images 3 §4.5)
+/// inside the element's content box, clipped to that content box.
+pub fn Resources.paint_image_fit(r: Resources, mut c: Canvas, node: u64, x: u64, y: u64, w: u64, h: u64, st: Style) {
+    if !r.has_image(node) || w == 0 || h == 0 { return }
+    let img = r.images[node]
+    if st.object_fit == 0 {
+        blit_image(mut c, img, x, y, w, h)
+        return
+    }
+    let pad_l = st.border.left + st.padding.left
+    let pad_t = st.border.top + st.padding.top
+    let pad_r = st.border.right + st.padding.right
+    let pad_b = st.border.bottom + st.padding.bottom
+    let cw = if w > pad_l + pad_r { w - pad_l - pad_r } else { 0 }
+    let ch = if h > pad_t + pad_b { h - pad_t - pad_b } else { 0 }
+    if cw == 0 || ch == 0 { return }
+    let sw = cw.to_f64() / img.width.to_f64()
+    let sh = ch.to_f64() / img.height.to_f64()
+    let s = if st.object_fit == 2 {
+        if sw > sh { sw } else { sh }
+    } else if st.object_fit == 1 {
+        if sw < sh { sw } else { sh }
+    } else if st.object_fit == 3 {
+        1.0
+    } else {
+        let m = if sw < sh { sw } else { sh }
+        if m < 1.0 { m } else { 1.0 }
+    }
+    let dw = (img.width.to_f64() * s + 0.5).to_u64()
+    let dh = (img.height.to_f64() * s + 0.5).to_u64()
+    let dx = x + pad_l + if cw > dw { (cw - dw) / 2 } else { 0 }
+    let dy = y + pad_t + if ch > dh { (ch - dh) / 2 } else { 0 }
+    let (ox0, oy0, ox1, oy1) = c.clip_bounds()
+    c.intersect_clip(x + pad_l, y + pad_t, x + w - pad_r, y + h - pad_b)
+    if c.clip_nonempty() {
+        blit_image(mut c, img, dx, dy, dw, dh)
+    }
+    c.set_clip(ox0, oy0, ox1, oy1)
+}
+
+/// Draws one CSS background-image tile registered for `node`.
+pub fn Resources.paint_bg_image(r: Resources, mut c: Canvas, node: u64, x: u64, y: u64, w: u64, h: u64) {
+    if !r.has_bg_image(node) || w == 0 || h == 0 { return }
+    blit_image(mut c, r.bg_images[node], x, y, w, h)
+}

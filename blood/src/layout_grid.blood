@@ -27,6 +27,24 @@ fn grid_style_token(tok: str, base: u64, ctx: UnitCtx) -> Option<GridStyleTrack>
             let n = std.num.parse_u64(num) ?? 0
             if n > 0 { .Some(GridStyleTrack.fr(n)) } else { .None }
         }
+    } else if t.starts_with("minmax(") && t.ends_with(")") {
+        // CSS Grid §7.2: minmax(<length>, <flex>) or minmax(<length>, <length>).
+        let inner = t[7..t.len() - 1]
+        let comma = inner.find(",") ?? return .None
+        let lo = inner[0..comma].trim()
+        let hi = inner[comma + 1..].trim()
+        let min_px = if lo == "auto" || lo == "min-content" || lo == "max-content" {
+            0
+        } else {
+            parse_len_ctx(lo, base, ctx)
+        }
+        if hi.ends_with("fr") {
+            let n = std.num.parse_u64(hi[0..hi.len() - 2].trim()) ?? 0
+            if n > 0 { .Some(GridStyleTrack.minmax(min_px, n)) } else { .None }
+        } else {
+            let max_px = parse_len_ctx(hi, base, ctx)
+            .Some(GridStyleTrack.px(if max_px > min_px { max_px } else { min_px }))
+        }
     } else {
         let px = parse_len_ctx(tok, base, ctx)
         if px > 0 { .Some(GridStyleTrack.px(px)) } else { .None }
@@ -61,6 +79,19 @@ fn grid_style_parse_tracks_at(s: str, base: u64, ctx: UnitCtx, depth: u64) -> Gr
         if tok.len() > 7 && ascii_lower(tok[0..7]) == "repeat(" && tok.ends_with(")") {
             let body = tok[7..tok.len() - 1]
             let comma = body.find(",") ?? body.len()
+            let auto_repeat = ascii_lower(body[0..comma].trim())
+            if comma < body.len() && (auto_repeat == "auto-fit" || auto_repeat == "auto-fill") {
+                // CSS Grid §7.2.1: resolve the number of repetitions against
+                // the grid content box at layout time (grid_tracks_of).
+                let inner = grid_style_parse_tracks_at(body[comma + 1..], base, ctx, depth + 1)
+                if GridStyleTracks.len(inner) > 0 {
+                    let t = GridStyleTracks.at(inner, 0)
+                    let r = t
+                    r.auto_fit = t.min_px > 0
+                    out = GridStyleTracks.push(out, r)
+                }
+                continue
+            }
             let times = std.num.parse_u64(body[0..comma].trim()) ?? 0
             if comma < body.len() && times > 0 {
                 let inner = grid_style_parse_tracks_at(body[comma + 1..], base, ctx, depth + 1)
@@ -115,13 +146,24 @@ pub fn Style.apply_grid_decl(mut s: Style, name: str, value: str, ctx: UnitCtx) 
     }
 }
 
-fn grid_tracks_of(t: GridStyleTracks, available: u64) -> Vec<GridTrack> {
+fn grid_tracks_of(t: GridStyleTracks, available: u64, gap: u64) -> Vec<GridTrack> {
     let out: Vec<GridTrack> = []
     let i: u64 = 0
     while i < GridStyleTracks.len(t) {
         let s = GridStyleTracks.at(t, i)
-        let size = if s.pct > 0 { available * s.pct / 100 } else { s.size }
-        out.push(GridTrack.new(s.is_auto, size, s.fr))
+        if s.auto_fit && s.min_px > 0 {
+            // CSS Grid §7.2.1: fit as many minmax(min, ..) tracks as possible.
+            let denom = s.min_px + gap
+            let rep = if denom == 0 { 1 } else { (available + gap) / denom }
+            let k: u64 = 0
+            while k < rep && out.len() < GRID_STYLE_TRACK_CAP {
+                out.push(GridTrack.new(s.fr == 0, s.size, s.fr))
+                k += 1
+            }
+        } else {
+            let size = if s.pct > 0 { available * s.pct / 100 } else { s.size }
+            out.push(GridTrack.new(s.is_auto, size, s.fr))
+        }
         i += 1
     }
     out
@@ -154,12 +196,13 @@ fn layout_grid_text_item(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, p
     (aw, l.boxes[idx].height)
 }
 
-fn grid_measure_item(d: Dom, styles: Vec<Style>, node: u64, aw: u64, res: Resources, fonts: FontDb) -> (u64, u64) {
-    if d.kind(node) != .Text { return measure_node(d, styles, node, aw, res, fonts) }
+fn grid_measure_item(d: Dom, styles: Vec<Style>, node: u64, aw: u64, res: Resources, fonts: FontDb, depth: u64) -> (u64, u64) {
+    if d.kind(node) != .Text { return measure_node(d, styles, node, aw, res, fonts, depth) }
     let tmp = Layout.new()
     tmp.res = Resources.metrics_only(res)
     tmp.fonts = fonts.clone()
     tmp.measuring = true
+    tmp.depth = if depth < MAX_DOM_DEPTH - 16 { MAX_DOM_DEPTH - 16 } else { MAX_DOM_DEPTH }
     let r = add_box(mut tmp, 0, true, 0, 0, aw, 0, Style.default(), "")
     let pending: Vec<AbsoluteItem> = []
     let (_, h) = layout_grid_text_item(mut tmp, d, styles, node, r, 0, 0, aw, 0, mut pending, r)
@@ -218,7 +261,7 @@ fn layout_grid(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box:
         let ist = styles[it]
         requests.push(GridRequest.new(ist.grid_column_start, ist.grid_column_span, ist.grid_row_start, ist.grid_row_span))
     }
-    let col_tracks = grid_tracks_of(st.grid_cols, content_w)
+    let col_tracks = grid_tracks_of(st.grid_cols, content_w, gap_x)
     let (areas, ncols, nrows) = grid_place_items(requests, col_tracks.len())
     // shortcut: implicit columns are 1fr and multi-row spans contribute their
     // height to the first row only, raise with CSS Grid §12.6 span distribution.
@@ -233,7 +276,7 @@ fn layout_grid(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box:
     while i < items.len() {
         let a = areas[i]
         let aw = grid_area_span(col_widths, gap_x, a.col, a.col_span)
-        let (_, mh) = grid_measure_item(d, styles, items[i], aw, l.res, l.fonts)
+        let (_, mh) = grid_measure_item(d, styles, items[i], aw, l.res, l.fonts, l.depth)
         let hint = mh + styles[items[i]].margin.vertical()
         if a.row < row_hints.len() && hint > row_hints[a.row] { row_hints[a.row] = hint }
         i += 1
@@ -241,7 +284,7 @@ fn layout_grid(mut l: Layout, d: Dom, styles: Vec<Style>, node: u64, parent_box:
     let row_avail = if own_h > st.padding.vertical() + st.border.vertical() {
         own_h - st.padding.vertical() - st.border.vertical()
     } else { 0 }
-    let row_tracks = grid_tracks_of(st.grid_rows, row_avail)
+    let row_tracks = grid_tracks_of(st.grid_rows, row_avail, gap_y)
     while row_tracks.len() < nrows { row_tracks.push(GridTrack.new(true, 0, 0)) }
     k = 0
     while k < row_tracks.len() {
