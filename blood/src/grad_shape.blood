@@ -1,0 +1,147 @@
+namespace cruor
+
+// Radial and conic gradients (CSS Images 3 §3.2-3.3), sampled per pixel with
+// the same stop ramp as grad.blood. Only the visible part of the tile is
+// visited.
+
+pub const GRAD_LINEAR: u64 = 0
+pub const GRAD_RADIAL: u64 = 1
+pub const GRAD_CONIC: u64 = 2
+
+fn grad_at(l: BgLength, size: f64) -> f64 {
+    match l {
+        .Px(v) => v.to_f64(),
+        .Percent(p) => size * p.to_f64() / 100.0,
+        .Auto => size / 2.0,
+    }
+}
+
+/// Ending-shape radii for a centre at (cx, cy) in a `w` x `h` box
+/// (CSS Images 3 §3.2.1).
+pub fn grad_radii(layer: BgLayer, cx: f64, cy: f64, w: f64, h: f64) -> (f64, f64) {
+    if layer.grad_extent == 4 {
+        return (layer.grad_rx.to_f64(), layer.grad_ry.to_f64())
+    }
+    let left = if cx < 0.0 { -cx } else { cx }
+    let right = if w - cx < 0.0 { cx - w } else { w - cx }
+    let top = if cy < 0.0 { -cy } else { cy }
+    let bottom = if h - cy < 0.0 { cy - h } else { h - cy }
+    // 1 = closest-side, 2 = closest-corner, 3 = farthest-side, 0 = farthest-corner.
+    let closest = layer.grad_extent == 1 || layer.grad_extent == 2
+    let corner = layer.grad_extent == 0 || layer.grad_extent == 2
+    let sx = if closest { std.num.min(left, right) } else { std.num.max(left, right) }
+    let sy = if closest { std.num.min(top, bottom) } else { std.num.max(top, bottom) }
+    if layer.grad_circle {
+        let r = if corner { (sx * sx + sy * sy).sqrt() }
+            else if closest { std.num.min(sx, sy) }
+            else { std.num.max(sx, sy) }
+        return (r, r)
+    }
+    // An ellipse through the corner keeps the side ellipse's aspect ratio.
+    let k = if corner { 1.4142135623730951 } else { 1.0 }
+    (sx * k, sy * k)
+}
+
+// Position on the stop ramp in 0..10000, wrapping repeating gradients between
+// their first and last stop.
+fn grad_wrap(t: f64, stops: Vec<GradStop>, repeating: bool) -> u64 {
+    let u = t * 10000.0
+    if repeating && stops.len() > 1 {
+        let first = grad_stop_off(stops[0]).to_f64()
+        let period = grad_stop_off(stops[stops.len() - 1]).to_f64() - first
+        if period > 0.0 {
+            let turns = ((u - first) / period).floor()
+            u = u - turns * period
+        }
+    }
+    if u <= 0.0 { 0 } else if u >= 10000.0 { 10000 } else { u.to_u64() }
+}
+
+pub fn grad_fill_shape(mut c: Canvas, x: u64, y: u64, w: u64, h: u64, layer: BgLayer, raw: Vec<cruor_css.GradientStop>) {
+    let cw = Canvas.width(c)
+    let ch = Canvas.height(c)
+    if w == 0 || h == 0 || x >= cw || y >= ch { return }
+    let (cx0, cy0, cx1, cy1) = c.clip_bounds()
+    let x0 = std.num.max(x, cx0)
+    let y0 = std.num.max(y, cy0)
+    let x1 = std.num.min(std.num.min(std.u64.saturating_add(x, w), cw), cx1)
+    let y1 = std.num.min(std.num.min(std.u64.saturating_add(y, h), ch), cy1)
+    if x0 >= x1 || y0 >= y1 { return }
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let cx = grad_at(layer.grad_x, wf)
+    let cy = grad_at(layer.grad_y, hf)
+    let (rx, ry) = grad_radii(layer, cx, cy, wf, hf)
+    // Pixel stops resolve against the gradient ray (radial) or turn (conic).
+    let axis = if layer.grad_kind == GRAD_RADIAL { rx } else { 360.0 }
+    let stops = bg_grad_stops_raw(raw, axis.to_f32())
+    if stops.len() == 0 { return }
+    let from = layer.grad_from.to_f64() / 360.0
+    let py = y0
+    while py < y1 {
+        let dy = (py - y).to_f64() + 0.5 - cy
+        let px = x0
+        while px < x1 {
+            let dx = (px - x).to_f64() + 0.5 - cx
+            let t = if layer.grad_kind == GRAD_RADIAL {
+                if rx <= 0.0 || ry <= 0.0 { 1.0 } else {
+                    ((dx / rx) * (dx / rx) + (dy / ry) * (dy / ry)).sqrt()
+                }
+            } else {
+                // 0deg points up and angles grow clockwise.
+                let turn = dx.atan2(-dy) / 6.283185307179586 - from
+                turn - turn.floor()
+            }
+            grad_put(mut c, px, py, grad_sample(stops, grad_wrap(t, stops, layer.grad_repeat)))
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Copies the parsed gradient geometry into a background layer.
+fn bg_grad_geometry(mut l: BgLayer, g: Option<cruor_css.Gradient>) {
+    let grad = match g { .Some(x) => x, .None => return }
+    l.grad_repeat = grad.repeating
+    match grad.kind {
+        .Linear(_) => l.grad_kind = GRAD_LINEAR,
+        .Radial(r) => {
+            l.grad_kind = GRAD_RADIAL
+            l.grad_x = bg_len(r.position.x)
+            l.grad_y = bg_len(r.position.y)
+            l.grad_circle = match r.shape { .Some(s) => s == .Circle, .None => false }
+            l.grad_extent = 0
+            match r.extent {
+                .Some(.ClosestSide) => l.grad_extent = 1,
+                .Some(.ClosestCorner) => l.grad_extent = 2,
+                .Some(.FarthestSide) => l.grad_extent = 3,
+                .Some(.Explicit(rx, ry)) => {
+                    l.grad_extent = 4
+                    l.grad_rx = rx
+                    l.grad_ry = ry
+                },
+                _ => {},
+            }
+        },
+        .Conic(k) => {
+            l.grad_kind = GRAD_CONIC
+            l.grad_x = bg_len(k.position.x)
+            l.grad_y = bg_len(k.position.y)
+            l.grad_from = k.from_angle
+        },
+    }
+}
+
+fn bg_grad_angle(kind: cruor_css.GradientKind) -> u64 {
+    let deg = match kind {
+        .Linear(lin) => match lin.direction {
+            .Angle(a) => a, .ToTop => 0.0, .ToTopRight => 45.0, .ToRight => 90.0,
+            .ToBottomRight => 135.0, .ToBottom => 180.0, .ToBottomLeft => 225.0,
+            .ToLeft => 270.0, .ToTopLeft => 315.0,
+        },
+        _ => 180.0,
+    }
+    // CSS 0deg points up; grad_fill_linear 0deg points right.
+    let norm = if deg < 0.0 { deg + 360.0 } else { deg }
+    ((((norm.to_i64() % 360 + 360) % 360) + 270) % 360).to_u64()
+}
