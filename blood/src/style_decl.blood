@@ -164,24 +164,56 @@ fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) 
         if key == "center" { s.justify = .Center }
         else if key == "flex-end" || key == "end" || key == "right" { s.justify = .End }
         else if key == "space-between" { s.justify = .SpaceBetween }
+        else if key == "space-around" { s.justify = .SpaceAround }
+        else if key == "space-evenly" { s.justify = .SpaceEvenly }
         else { s.justify = .Start }
     } else if name == "align-items" {
         if key == "center" { s.align_items = .Center }
         else if key == "flex-end" || key == "end" { s.align_items = .End }
         else if key == "flex-start" || key == "start" || key == "baseline" { s.align_items = .Start }
         else { s.align_items = .Stretch }
+    } else if name == "align-self" {
+        // CSS Flexbox §9.4: 0 = auto, 1 = start, 2 = center, 3 = end, 4 = stretch.
+        if key == "auto" { s.align_self = 0 }
+        else if key == "center" { s.align_self = 2 }
+        else if key == "flex-end" || key == "end" { s.align_self = 3 }
+        else if key == "stretch" { s.align_self = 4 }
+        else { s.align_self = 1 }
+    } else if name == "order" {
+        let t = value.trim()
+        if t.len() > 0 && (t.byte(0) == 45 || (t.byte(0) >= 48 && t.byte(0) <= 57)) {
+            s.order = parse_len_signed(t, 1, ctx)
+        }
+    } else if name == "flex-shrink" {
+        s.flex_shrink = std.num.parse_u64(value.trim()) ?? 1
+    } else if name == "aspect-ratio" {
+        apply_aspect_ratio(mut s, key)
     } else if name == "gap" || name == "column-gap" || name == "row-gap" {
         s.gap = parse_len_ctx(value, base, ctx)
     } else if name == "flex-grow" {
         s.flex_grow = std.num.parse_u64(value.trim()) ?? 0
     } else if name == "flex" {
-        // `flex: 1`, `flex: 1 1 0%`, `flex: auto`: only the grow factor matters.
-        let first = first_token(value)
-        let fk = ascii_lower(first)
-        if fk == "auto" || fk == "none" {
-            if fk == "auto" { s.flex_grow = 1 }
-        } else if first.len() > 0 && first.byte(0) >= 48 && first.byte(0) <= 57 {
-            s.flex_grow = std.num.parse_u64(first) ?? 0
+        // CSS Flexbox §7.1: `flex: grow shrink basis` (keywords auto/none/initial).
+        let parts = value.trim().split(" ")
+        let fk = ascii_lower(first_token(value))
+        if fk == "none" {
+            s.flex_grow = 0
+            s.flex_shrink = 0
+        } else if fk == "auto" {
+            s.flex_grow = 1
+            s.flex_shrink = 1
+        } else {
+            let seen: u64 = 0
+            for p in parts {
+                let t = ascii_lower(p.trim())
+                if t.len() > 0 && t.byte(0) >= 48 && t.byte(0) <= 57
+                    && !t.contains(".") && !t.contains("%") {
+                    let n = std.num.parse_u64(t) ?? 0
+                    if seen == 0 { s.flex_grow = n; s.flex_shrink = 1 }
+                    else if seen == 1 { s.flex_shrink = n }
+                    seen += 1
+                }
+            }
         }
     } else if name == "color" {
         let c = parse_color(value)
@@ -299,91 +331,6 @@ fn apply_decl(mut s: Style, name: str, value: str, parent: Style, ctx: UnitCtx) 
     Style.apply_grid_decl(mut s, name, value, ctx)
 }
 
-// width/height: 0 is the auto sentinel. Explicit `auto` resets to it; a value
-// that is not a length (inherit, fit-content, ...) or an invalid calc() leaves
-// the current value alone instead of clobbering it with 0. Percentages need
-// the containing block, which style computation does not know, so they too
-// are left alone.
-fn apply_size(mut s: Style, is_width: bool, value: str, ctx: UnitCtx) {
-    let t = value.trim()
-    let low = ascii_lower(t)
-    if low == "auto" {
-        if is_width { s.width = 0; s.width_pct = 0 } else { s.height = 0; s.height_pct = 0; s.height_set = false }
-        return
-    }
-    if t.len() == 0 { return }
-    if low.starts_with("calc(") {
-        // CSS Values 4 §10.1: a valid calc() overrides the previous value;
-        // a malformed one is invalid and leaves it untouched.
-        if calc_eval_opt(t, ctx.vp.width, s.font_size) is .Some(v) {
-            if is_width { s.width = v; s.width_pct = 0 } else { s.height = v; s.height_pct = 0; s.height_set = true }
-        }
-        return
-    }
-    if t.byte(0) < 48 || t.byte(0) > 57 { return }
-    if t.ends_with("%") {
-        // The containing block is only known at layout time.
-        let pct = std.num.parse_u64(t[0..t.len() - 1]) ?? 0
-        if is_width { s.width = 0; s.width_pct = pct } else { s.height = 0; s.height_pct = pct; s.height_set = false }
-        return
-    }
-    let v = parse_len_ctx(t, s.font_size, ctx)
-    if is_width { s.width = v; s.width_pct = 0 } else { s.height = v; s.height_pct = 0; s.height_set = true }
-}
-
-// margin/padding (and their per-side longhands): percentages are kept for
-// layout, which resolves them against the containing block width.
-fn apply_spacing(mut s: Style, name: str, value: str, base: u64, ctx: UnitCtx) {
-    let (px, pct) = parse_edges_ctx(value, base, ctx)
-    if name == "margin" {
-        s.margin = px
-        s.margin_pct = pct
-        let toks: Vec<str> = []
-        for p in value.trim().split(" ") {
-            let t = ascii_lower(p.trim())
-            if t.len() > 0 { toks.push(t) }
-        }
-        if toks.len() == 1 {
-            s.margin_left_auto = toks[0] == "auto"
-            s.margin_right_auto = toks[0] == "auto"
-        } else if toks.len() == 2 || toks.len() == 3 {
-            s.margin_left_auto = toks[1] == "auto"
-            s.margin_right_auto = toks[1] == "auto"
-        } else if toks.len() >= 4 {
-            s.margin_right_auto = toks[1] == "auto"
-            s.margin_left_auto = toks[3] == "auto"
-        }
-    } else if name == "margin-top" {
-        s.margin.top = px.top
-        s.margin_pct.top = pct.top
-    } else if name == "margin-right" {
-        s.margin.right = px.right
-        s.margin_pct.right = pct.right
-        s.margin_right_auto = ascii_lower(value.trim()) == "auto"
-    } else if name == "margin-bottom" {
-        s.margin.bottom = px.bottom
-        s.margin_pct.bottom = pct.bottom
-    } else if name == "margin-left" {
-        s.margin.left = px.left
-        s.margin_pct.left = pct.left
-        s.margin_left_auto = ascii_lower(value.trim()) == "auto"
-    } else if name == "padding" {
-        s.padding = px
-        s.padding_pct = pct
-    } else if name == "padding-top" {
-        s.padding.top = px.top
-        s.padding_pct.top = pct.top
-    } else if name == "padding-right" {
-        s.padding.right = px.right
-        s.padding_pct.right = pct.right
-    } else if name == "padding-bottom" {
-        s.padding.bottom = px.bottom
-        s.padding_pct.bottom = pct.bottom
-    } else if name == "padding-left" {
-        s.padding.left = px.left
-        s.padding_pct.left = pct.left
-    }
-}
 fn pow10(n: u64) -> u64 {
     let p: u64 = 1
     for _ in 0..n {
