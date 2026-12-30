@@ -57,6 +57,13 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(self.cls(chrome={"status": 403}), rules.NO_REF)
         self.assertEqual(self.cls(recall=None), rules.NO_REF)
 
+    def test_human_proof_page_in_reference_is_not_a_reference(self):
+        self.assertEqual(self.cls(chrome={"text": "Prove your humanity. I am not a robot"}), rules.NO_REF)
+
+    def test_module_resolution_errors_group_into_one_cause(self):
+        self.assertEqual(rules.js_cause("{message: Failed to resolve module './a.js'}"),
+                         rules.js_cause("{message: Failed to resolve module '/b.js'}"))
+
     def test_text_recall_counts_repeats(self):
         ref = "alpha " * 10 + "beta " * 10
         self.assertEqual(rules.text_recall("alpha " * 10, ref), 0.5)

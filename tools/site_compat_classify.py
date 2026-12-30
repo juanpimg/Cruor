@@ -31,7 +31,7 @@ CHALLENGES = (
     "just a moment", "attention required", "verify you are human",
     "verifying you are human", "robot check", "unusual traffic",
     "access denied", "are you a robot", "enable javascript and cookies",
-    "please verify you", "blocked by network security",
+    "please verify you", "blocked by network security", "prove your humanity",
 )
 # Grid for the visual metric: 16x16 px cells of the 1024x768 viewport.
 GRID = (64, 48)
@@ -131,6 +131,8 @@ def js_cause(message: str) -> tuple[str, str]:
     msg = re.sub(r"^\{message: |\}$", "", message.strip())
     if re.match(r"(expected |unexpected )", msg, re.I):
         return "JS: error de sintaxis (parser)", "js parser/tokenizer"
+    if msg.startswith("Failed to resolve module"):
+        return "JS: módulo ES no resuelto", "js_module / browser (carga de módulos)"
     missing = re.match(r"(\S+) is not defined", msg)
     if missing:
         return f"JS: `{missing.group(1)}` no definido", "js builtins / js_web_apis"

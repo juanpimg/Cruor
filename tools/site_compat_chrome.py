@@ -129,6 +129,10 @@ def chrome_load(chrome: str, url: str, png_path: str,
         cdp.call("Emulation.setDeviceMetricsOverride",
                  {"width": WIDTH, "height": HEIGHT, "deviceScaleFactor": 1,
                   "mobile": False}, session=session)
+        # Headless Chrome inherits the desktop theme; Cruor renders light.
+        cdp.call("Emulation.setEmulatedMedia",
+                 {"features": [{"name": "prefers-color-scheme", "value": "light"}]},
+                 session=session)
         nav = cdp.call("Page.navigate", {"url": url}, session=session,
                        timeout=load_limit)
         if nav.get("errorText"):
