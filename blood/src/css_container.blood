@@ -1,0 +1,201 @@
+namespace cruor
+
+// `@container` size conditions (CSS Containment 3 §5-6). Anything outside the
+// supported grammar marks the block as never applying.
+// shortcut: 4 feature tests per rule, `rem` = 16px; raise with a rule arena.
+
+pub const CQ_CAP: u64 = 4
+const CQ_MIN: u8 = 0
+const CQ_MAX: u8 = 1
+const CQ_OVER: u8 = 2
+const CQ_UNDER: u8 = 3
+const CQ_EQ: u8 = 4
+
+@derive(Copy)
+pub struct ContainerTest {
+    pub name: u32,  // 0 = any container
+    pub group: u8,  // tests of one `@container` head ask one container
+    pub height: bool,
+    pub op: u8,
+    pub value: u32, // 1/100 px, or 1/100 em
+    pub em: bool,
+}
+
+@derive(Copy)
+pub struct ContainerCond {
+    pub len: u64,
+    pub groups: u8,
+    pub never: bool,
+    pub tests: [ContainerTest; 4],
+}
+
+/// A measured query container. `kind`: 0 none, 1 inline-size, 2 size.
+@derive(Copy, Eq)
+pub struct ContainerSize { pub kind: u8, pub name: u32, pub w: u32, pub h: u32, pub font: u32 }
+
+pub fn ContainerSize.none() -> ContainerSize { ContainerSize { kind: 0, name: 0, w: 0, h: 0, font: 16 } }
+
+fn cq_no_test() -> ContainerTest { ContainerTest { name: 0, group: 0, height: false, op: CQ_MIN, value: 0, em: false } }
+
+pub fn ContainerCond.none() -> ContainerCond {
+    ContainerCond { len: 0, groups: 0, never: false, tests: [cq_no_test(); 4] }
+}
+
+pub fn container_name_hash(name: str) -> u32 {
+    (font_family_hash(name) % 0xFFFFFFFF).to_u32() + 1
+}
+
+fn cq_is_ident_byte(b: u8) -> bool { b != 32 && b != 40 && b != 41 && b != 44 && b != 9 && b != 10 }
+
+fn cq_value(text: str) -> Option<(u32, bool)> {
+    let v = text.trim()
+    let (number, scale, em) = if v.ends_with("px") {
+        (v[0..v.len() - 2].clone(), 1.0, false)
+    } else if v.ends_with("rem") {
+        (v[0..v.len() - 3].clone(), 16.0, false)
+    } else if v.ends_with("em") {
+        (v[0..v.len() - 2].clone(), 1.0, true)
+    } else if v == "0" {
+        ("0".clone(), 1.0, false)
+    } else {
+        return .None
+    }
+    match (try std.num.parse_f64(number.trim())) {
+        .Ok(n) => {
+            let out = n * scale * 100.0
+            if out >= 0.0 && out <= 100000000.0 { .Some((out.to_u64().to_u32(), em)) } else { .None }
+        }
+        .Err(_) => .None,
+    }
+}
+
+// One `feature` between parentheses.
+fn cq_feature(body: str) -> Option<ContainerTest> {
+    let t = cq_no_test()
+    let colon = body.find(":")
+    let name = ""
+    let value = ""
+    if colon is .Some(at) {
+        name = body[0..at].trim().clone()
+        value = body[at + 1..body.len()].trim().clone()
+        if name.starts_with("min-") {
+            name = name[4..name.len()].clone()
+        } else if name.starts_with("max-") {
+            name = name[4..name.len()].clone()
+            t.op = CQ_MAX
+        } else {
+            t.op = CQ_EQ
+        }
+    } else {
+        let i: u64 = 0
+        while i < body.len() && body.byte(i) != 60 && body.byte(i) != 62 && body.byte(i) != 61 { i += 1 }
+        if i == body.len() { return .None }
+        let j = i + 1
+        let inclusive = j < body.len() && body.byte(j) == 61
+        if inclusive { j += 1 }
+        name = body[0..i].trim().clone()
+        value = body[j..body.len()].trim().clone()
+        t.op = if body.byte(i) == 62 {
+            if inclusive { CQ_MIN } else { CQ_OVER }
+        } else if body.byte(i) == 60 {
+            if inclusive { CQ_MAX } else { CQ_UNDER }
+        } else {
+            CQ_EQ
+        }
+    }
+    if name == "height" || name == "block-size" {
+        t.height = true
+    } else if name != "width" && name != "inline-size" {
+        return .None
+    }
+    let (v, em) = cq_value(value)?
+    t.value = v
+    t.em = em
+    .Some(t)
+}
+
+/// `outer` AND the lowercased head of one more `@container` rule.
+pub fn ContainerCond.and_head(outer: ContainerCond, head: str) -> ContainerCond {
+    let out = outer
+    let text = head.trim()
+    let i: u64 = 0
+    let name: u32 = 0
+    if text.len() > 0 && text.byte(0) != 40 {
+        while i < text.len() && cq_is_ident_byte(text.byte(i)) { i += 1 }
+        let word = text[0..i].clone()
+        // `not (...)` and functions such as `style(...)` are not supported.
+        if word == "not" || (i < text.len() && text.byte(i) == 40) { out.never = true; return out }
+        name = container_name_hash(word)
+    }
+    let group = out.groups
+    out.groups = std.num.min(group.to_u64() + 1, 200).to_u8()
+    let found: u64 = 0
+    while i < text.len() {
+        while i < text.len() && !cq_is_ident_byte(text.byte(i)) && text.byte(i) != 40 && text.byte(i) != 41 && text.byte(i) != 44 { i += 1 }
+        if i >= text.len() { break }
+        if found > 0 {
+            if !text[i..text.len()].starts_with("and") { out.never = true; return out }
+            i += 3
+            while i < text.len() && text.byte(i) == 32 { i += 1 }
+        }
+        if i >= text.len() || text.byte(i) != 40 { out.never = true; return out }
+        let start = i + 1
+        while i < text.len() && text.byte(i) != 41 { i += 1 }
+        if i >= text.len() || out.len >= CQ_CAP { out.never = true; return out }
+        match cq_feature(text[start..i].clone()) {
+            .Some(parsed) => {
+                let t = parsed
+                t.name = name
+                t.group = group
+                out.tests[out.len] = t
+                out.len += 1
+                found += 1
+            }
+            .None => { out.never = true; return out }
+        }
+        i += 1
+    }
+    if found == 0 { out.never = true }
+    out
+}
+
+fn cq_test_holds(t: ContainerTest, c: ContainerSize) -> bool {
+    let have = (if t.height { c.h } else { c.w }).to_u64() * 100
+    let want = if t.em { t.value.to_u64() * c.font.to_u64() } else { t.value.to_u64() }
+    if t.op == CQ_MIN { have >= want }
+    else if t.op == CQ_MAX { have <= want }
+    else if t.op == CQ_OVER { have > want }
+    else if t.op == CQ_UNDER { have < want }
+    else { have == want }
+}
+
+/// Whether the rule's conditions hold for `node`. `sizes` is indexed by node
+/// and empty while nothing has been laid out, so conditional rules stay off.
+pub fn container_cond_holds(cond: ContainerCond, d: Dom, sizes: Vec<ContainerSize>, node: u64) -> bool {
+    if cond.never { return false }
+    if cond.len == 0 { return true }
+    if sizes.len() == 0 { return false }
+    let i: u64 = 0
+    while i < cond.len && i < CQ_CAP {
+        let first = cond.tests[i]
+        let needs_height = false
+        for j in 0..cond.len {
+            if cond.tests[j].group == first.group && cond.tests[j].height { needs_height = true }
+        }
+        // Nearest ancestor that can answer every feature of the group.
+        let at = d.parent(node)
+        let found = false
+        while at != NO_PARENT && at < sizes.len() {
+            let c = sizes[at]
+            if c.kind != 0 && (first.name == 0 || c.name == first.name) && (!needs_height || c.kind == 2) {
+                found = true
+                if !cq_test_holds(first, c) { return false }
+                break
+            }
+            at = d.parent(at)
+        }
+        if !found { return false }
+        i += 1
+    }
+    true
+}
