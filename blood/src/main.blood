@@ -1,9 +1,9 @@
 namespace cruor
-
 // Entry point for the Blood engine.
 //
 //   cruor page.html [out.png] [width]      render one file to PNG
 //   cruor --dump page.html                 print the box tree
+//   cruor --capture url out.png rep.json   viewport PNG + load report (capture.blood)
 //   cruor --ui [url-or-path]               open the browser window
 //   cruor [--json] [--once] open <url-or-path> [then <cmd> [args...]]...
 //   cruor --mcp                            MCP JSON-RPC 2.0 NDJSON on stdio
@@ -11,7 +11,6 @@ namespace cruor
 //
 // The shell owns every side effect (filesystem, network, window); the engine
 // itself stays pure (bytes in, bitmap + layout out).
-
 // SSRF guard: loopback/private IP targets are denied by default. To opt in for
 // local harness probes, pass `--allow-private-ips` anywhere on the CLI.
 pub const ALLOW_PRIVATE_IPS: bool = false
@@ -48,14 +47,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             return iso_probe_cli(page, probe_private)
         }
     }
-    if pos.len() > 0 && (pos[0] == "--ws-probe" || pos[0] == "--ws-hostile-probe" || pos[0] == "--stream-probe") {
+    if pos.len() > 0 && (pos[0] == "--ws-probe" || pos[0] == "--ws-hostile-probe" || pos[0] == "--stream-probe" || pos[0] == "--ws-hostile-worker") {
         provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), WorkerProcess } {
-            match iso_probe_cli_dispatch(pos.clone(), allow_private) {
-                .Some(code) => return code,
-                .None => {},
-            }
+            match iso_probe_cli_dispatch(pos.clone(), allow_private) { .Some(code) => return code, .None => {} }
         }
     }
+    if pos.len() > 0 && pos[0] == "--capture" { provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), WorkerProcess } { return capture_cli(pos, allow_private)? } }
     if pos.len() > 0 && pos[0] == "--frame-probe" {
         frame_probe()?
         return 0u8
@@ -87,9 +84,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
             return worker_serve_ipc()
         }
     }
-    if pos.len() > 0 && pos[0] == "--ws-hostile-worker" { provide { WorkerProcess } { return iso_ws_hostile_worker() } }
     if pos.len() < 1 {
-        std.sys.Stdio.eprintln("usage: cruor [--allow-private-ips] page.html [out.png] [width] | --dump page.html | audit <page.html> | --audit <page.html> | --ui [url] | --frame-probe | --mcp | --bidi | [--json] [--once] open <url-or-path> [then <cmd> [args...]]...")
+        std.sys.Stdio.eprintln("usage: cruor [--allow-private-ips] page.html [out.png] [width] [height] | --dump page.html | audit <page.html> | --audit <page.html> | --ui [url] | --frame-probe | --mcp | --bidi | [--json] [--once] open <url-or-path> [then <cmd> [args...]]...")
         return 0u8
     }
     if pos[0] == "audit" || pos[0] == "--audit" {
@@ -153,11 +149,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
     let in_path = pos[0].clone()
     let out_path: str = if pos.len() > 1 { pos[1].clone() } else { "out.png" }
     let width: u64 = if pos.len() > 2 { std.num.parse_u64(pos[2]) ?? 1024 } else { 1024 }
+    let height: u64 = if pos.len() > 3 { std.num.parse_u64(pos[3]) ?? DEFAULT_VIEWPORT_HEIGHT } else { DEFAULT_VIEWPORT_HEIGHT }
     provide { std.tasks.Tasks = std.tasks.PoolTasks, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: allow_private, max_conns_per_host: 6u64, max_idle_per_host: 6u64, max_idle_total: 24u64 }), CruorLookup(allow_private), ui.Landlock } {
         // Fail closed (audit R2 #1): never render if Landlock could not be
         // installed, rather than silently continuing unsandboxed.
         match cruor_sandbox.apply_headless_sandbox(in_path.clone(), out_path.clone()) {
-            .Ok(_) => render_to_png(in_path, out_path, width, allow_private)?,
+            .Ok(_) => render_to_png(in_path, out_path, width, allow_private, height)?,
             .Err(e) => {
                 std.sys.Stdio.eprintln("sandbox: ${e.message}")
                 return 1u8
@@ -173,6 +170,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
 /// only renders the state it is handed.
 pub fn run_browser(start: str, restore_session: bool, allow_private: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Clock, http.Client, http.HostLookup, ui.WindowHost, WorkerProcess } fails { std.sys.IoError, std.Malformed } {
     let initial = disk_init_state(mut State.empty())
+    // The window: 1000x760 minus the chrome, until its first draw says more.
+    initial.view_w = 984
+    initial.view_h = VIEW_H
     let (with_page, first) = load_target_cached(mut initial.clone(), start.clone())
     let h = History.push(History.new(), first.url.clone())
     let first_iso = first.iso
@@ -188,6 +188,7 @@ pub fn run_browser(start: str, restore_session: bool, allow_private: bool) needs
         hit_boxes: first.hit_boxes,
         page_url: first.url.clone(),
         iso: first_iso,
+        blocked_hosts: with_page.blocked_hosts.clone(),
         iso_has_timers: first.has_timers,
     }
     shell_set_find_lines(mut state, first.find_lines)
@@ -220,7 +221,6 @@ pub fn run_browser(start: str, restore_session: bool, allow_private: bool) needs
     let budget = outcome.1
     std.sys.Stdio.eprintln("ui exit ${code} · frames=${budget.frames} repaints=${budget.repaints} skipped=${budget.skipped} (${budget.repaint_pct()}%)")
 }
-
 /// Navigates the window state to `target`, committing history only on success.
 fn navigate(mut s: State, target: str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Env, WorkerProcess } {
     save_origin_storage_if_changed(mut s)
@@ -353,7 +353,7 @@ fn browser_loop(move state: State, allow_private: bool, allowed_origins: Vec<str
                         let vp = ui.View.vp(lw.session.scene.draft)
                         if vp.h > 220.0 {
                             let nvh = (vp.h - 150.0).to_u64()
-                            if nvh != s.view_h { s.view_h = nvh; s.needs_upload = true; s.budget = FrameBudget.invalidate(s.budget.clone()) }
+                            if nvh != s.view_h { s.view_h = nvh; s.needs_upload = true; s.needs_relayout = s.script_host is .Some(_); s.budget = FrameBudget.invalidate(s.budget.clone()) }
                         }
                         if vp.w > 340.0 {
                             let nvw = (vp.w - 16.0).to_u64()
@@ -363,6 +363,7 @@ fn browser_loop(move state: State, allow_private: bool, allowed_origins: Vec<str
                             s.needs_relayout = false
                             relayout_script_dom(mut s)
                         }
+                        iso_sync_viewport(mut s)
                         // Frame budget: only upload and repaint when the visible
                         // content actually changed (H6 no-redundant-repaint proof).
                         let key = frame_key_state(s)

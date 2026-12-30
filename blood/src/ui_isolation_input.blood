@@ -13,20 +13,20 @@ pub fn iso_send_event(
     value: str,
     now_ms: u64,
     jar: CookieJar,
-) -> (IsoLoaded, str) needs { std.sys.Fs, http.Client, WorkerProcess } {
+) -> (IsoLoaded, str) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
     let id = session.next_id
     session.next_id += 1u64
-    if !worker_client_send(session.handle, id, WorkerIn.Event {
+    if !iso_send_bounded(session.handle, id, WorkerIn.Event {
         kind: kind.clone(),
         x,
         y,
         value: value.clone(),
         now_ms,
-    }) {
+    }, session.total_timeout_ms) {
         iso_abort_for_input(session.handle)
         return (IsoLoaded.empty(), "renderer crashed or timed out".clone())
     }
-    iso_collect_response(
+    let (loaded, err) = iso_collect_response(
         mut session,
         id,
         session.page_url.clone(),
@@ -34,6 +34,20 @@ pub fn iso_send_event(
         jar,
         now_ms / 1000u64,
     )
+    loaded.gesture = kind == "click" || (kind == "key" && value == "enter")
+    (loaded, err)
+}
+
+/// Whether a form request reported by the (hostile) child may be followed.
+/// http(s) targets follow the normal navigation rules; a local path needs a
+/// local document, a GET, a user activation and stays inside its directory.
+pub fn iso_form_target_allowed(page_url: str, req: FormRequest, gesture: bool) -> bool {
+    let low = iso_lower_ascii(req.url.clone())
+    if low.starts_with("http://") || low.starts_with("https://") { return true }
+    if req.method != "GET" || !gesture || is_navigable_url(page_url.clone()) { return false }
+    let path = strip_query_fragment(req.url.clone())
+    if has_url_scheme(path.clone()) { return false }
+    iso_path_confined(dir_name(page_url), path)
 }
 
 fn iso_abort_for_input(h: WorkerHandle) needs { WorkerProcess } {
@@ -59,10 +73,13 @@ pub fn iso_apply_loaded(mut s: State, move loaded: IsoLoaded) needs { std.sys.Fs
     s.iso_has_timers = loaded.has_timers
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
+    let gesture = loaded.gesture
     match form {
         .Some(req) => {
             s.focused_control = Option.None
-            if req.method == "GET" {
+            if !iso_form_target_allowed(s.page_url.clone(), req.clone(), gesture) {
+                s.status = "blocked form action".clone()
+            } else if req.method == "GET" {
                 s.history_before_pending = s.history.clone()
                 s.pending = Option.Some(req.url.clone())
                 s.status = "submitting form...".clone()
@@ -88,6 +105,25 @@ fn iso_fail_page(mut s: State, reason: str) {
     s.iso = Option.None
     s.budget = FrameBudget.invalidate(s.budget.clone())
     s.needs_upload = true
+}
+
+/// Re-renders the isolated page when the window size differs from the one its
+/// child has (first draw, resize, tab switch).
+pub fn iso_sync_viewport(mut s: State) needs { std.sys.Fs, std.sys.Clock, http.Client, WorkerProcess } {
+    let session = match s.iso.clone() {
+        .Some(x) => x,
+        .None => return,
+    }
+    if session.view_w == s.view_w && session.view_h == s.view_h { return }
+    session.view_w = s.view_w
+    session.view_h = s.view_h
+    let (loaded, err) = iso_send_event(mut session, "resize".clone(), s.view_w.to_i64(), s.view_h.to_i64(), "".clone(), wall_secs() * 1000u64, s.jar.clone())
+    if err.len() > 0u64 {
+        iso_fail_page(mut s, err)
+        return
+    }
+    s.iso = Option.Some(session)
+    iso_apply_loaded(mut s, move loaded)
 }
 
 /// Sends a throttled tick event while the child has pending timers.

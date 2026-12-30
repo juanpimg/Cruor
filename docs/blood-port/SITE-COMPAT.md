@@ -1,71 +1,87 @@
 # Compatibilidad con webs reales (30 sitios)
 
-Fecha: 2026-12-29. Commit: `9ea27717f`. Binario: `/home/jp/.cache/cruor-audit/net-security` (headless, límite 30 s, una carga por sitio, sin login/formularios).
-Lista fija versionada: `tools/site_compat_list.txt`; script: `tools/site_compat.py`.
-Capturas Chrome de referencia (fuera del repo): `/tmp/opencode/site-compat-shots/` (solo referencia; el CLI headless de Cruor no expone PNG de URL).
+Fecha: 2026-12-30. Commit: `59def60b3`. Chrome: Chrome/159.0.8154.112. Límite de Cruor: 30 s. Datos completos: `SITE-COMPAT.json`.
+
+Una carga por sitio y navegador, perfil vacío, sin login, formularios ni evasión de bloqueos. Lista: `tools/site_compat_list.txt`; script: `tools/site_compat.py`. Capturas (fuera del repo): `/tmp/opencode/site-compat-shots/`.
+
+## Umbrales (fijados antes de medir)
+
+- **usable**: texto recuperado >= 0.8, similitud visual >= 0.6 y sin errores JS.
+- **roto**: crash, timeout, carga fallida que Chrome sí hace, viewport en blanco o texto recuperado < 0.4.
+- **legible con defectos**: el resto de cargas comparables.
+- **bloqueado por el sitio**: HTTP 401/403/429/451/503 o reto anti-bot en una página corta.
+- **sin referencia**: Chrome no sirve de referencia (bloqueado, falló o casi sin texto).
+- Similitud: fracción de celdas de 16x16 px con contenido (en cualquiera de las dos capturas 1024x768) cuyo color medio coincide.
+- Texto recuperado: fracción de las palabras de `innerText` de Chrome presentes en el texto maquetado por Cruor (página completa).
 
 ## Recuento
 
-- **usable**: 7
-- **legible con defectos**: 17
-- **roto**: 4
+- **usable**: 1
+- **legible con defectos**: 15
+- **roto**: 9
 - **bloqueado por el sitio**: 2
+- **sin referencia**: 3
 
 ## Resultados
 
-| Sitio | Categoría | Clase | Causa | Carga | ms | RSS MB | Error JS / API ausente | Recursos fallidos | Chrome |
-|---|---|---|---|---|---:|---:|---|---|---|
-| example | referencia | usable |  | loaded https://example.com/ · 200 · 984x290 · 0 links · 1 scripts | 157 | 22.7 |  | n/d | sí |
-| google | buscador | legible con defectos | JS: {message: Unexpected token: TokenKind.Colon} | loaded https://www.google.com/ · 200 · 984x512 · 3 links · scripts: {message: Unexpected token: TokenKind.Colo | 950 | 102.1 | {message: Unexpected token: TokenKind.Colon} | n/d | sí |
-| duckduckgo | buscador | legible con defectos | JS: {message: WeakMap is not defined} | loaded https://duckduckgo.com/ · 200 · 984x1 · 0 links · scripts: {message: WeakMap is not defined} | 1319 | 56.4 | {message: WeakMap is not defined} | n/d | sí |
-| bing | buscador | legible con defectos | JS: {message: Uint8Array is not defined} | loaded https://www.bing.com/ · 200 · 984x1004 · 6 links · scripts: {message: Uint8Array is not defined} | 558 | 51.0 | {message: Uint8Array is not defined} | n/d | sí |
-| es_wikipedia | wiki | usable |  | loaded https://es.wikipedia.org/wiki/Wikipedia:Portada · 200 · 984x8811 · 315 links · 4 scripts | 1463 | 116.7 |  | n/d | sí |
-| en_wikipedia | wiki | usable |  | loaded https://en.wikipedia.org/wiki/Web_browser · 200 · 984x10304 · 1006 links · 4 scripts | 1585 | 159.1 |  | n/d | sí |
-| hackernews | noticias_foro | usable |  | loaded https://news.ycombinator.com/ · 200 · 984x925 · 169 links · 1 scripts | 3355 | 35.7 |  | n/d | sí |
-| bbc_news | noticias | legible con defectos | JS: {message: expected TokenKind.RParen, got TokenKind.Ident} | loaded https://www.bbc.com/news · 200 · 984x9230 · 132 links · scripts: {message: expected TokenKind.RParen, g | 1663 | 151.7 | {message: expected TokenKind.RParen, got TokenKind.Ident} | n/d | sí |
-| elpais | noticias | legible con defectos | JS: {message: Unexpected token: TokenKind.Colon} | loaded https://elpais.com/ · 200 · 984x18742 · 433 links · scripts: {message: Unexpected token: TokenKind.Colo | 2855 | 206.9 | {message: Unexpected token: TokenKind.Colon} | n/d | sí |
-| guardian | noticias | legible con defectos | JS: {message: Unexpected token: TokenKind.Colon} | loaded https://www.theguardian.com/international · 200 · 984x43970 · 134 links · scripts: {message: Unexpected | 4226 | 254.5 | {message: Unexpected token: TokenKind.Colon} | n/d | sí |
-| mdn | documentacion | legible con defectos | JS: {message: expected TokenKind.RParen, got TokenKind.Dot} | loaded https://developer.mozilla.org/en-US/ · 200 · 984x5056 · 55 links · scripts: {message: expected TokenKin | 722 | 79.3 | {message: expected TokenKind.RParen, got TokenKind.Dot} | n/d | sí |
-| python_docs | documentacion | legible con defectos | JS: {message: Invalid URL} | loaded https://docs.python.org/3/ · 200 · 984x1813 · 61 links · scripts: {message: Invalid URL} | 464 | 44.0 | {message: Invalid URL} | n/d | sí |
-| rust_book | documentacion | legible con defectos | JS: {message: HTMLElement is not defined} | loaded https://doc.rust-lang.org/book/ · 200 · 984x711 · 6 links · scripts: {message: HTMLElement is not defin | 708 | 62.1 | {message: HTMLElement is not defined} | n/d | sí |
-| react_dev | spa_react | legible con defectos | JS: {message: expected TokenKind.RParen, got TokenKind.Ident} | loaded https://react.dev/ · 200 · 984x11073 · 83 links · scripts: {message: expected TokenKind.RParen, got Tok | 2054 | 145.3 | {message: expected TokenKind.RParen, got TokenKind.Ident} | n/d | sí |
-| vuejs | spa_vue | legible con defectos | JS: {message: expected TokenKind.Colon, got TokenKind.Ident} | loaded https://vuejs.org/ · 200 · 984x2922 · 110 links · scripts: {message: expected TokenKind.Colon, got Toke | 683 | 57.7 | {message: expected TokenKind.Colon, got TokenKind.Ident} | n/d | sí |
-| github | github | legible con defectos | JS: {message: performance is not defined} | loaded https://github.com/ · 200 · 984x9185 · 140 links · scripts: {message: performance is not defined} | 6191 | 613.0 | {message: performance is not defined} | n/d | sí |
-| gitlab | github | usable |  | loaded https://about.gitlab.com/ · 200 · 984x10552 · 111 links · 6 scripts | 3345 | 184.6 |  | n/d | sí |
-| stackoverflow | foro | bloqueado por el sitio | http 403 | http 403 | 108 | 24.4 |  | n/d | sí |
-| discuss_python | foro | legible con defectos | JS: {message: expected TokenKind.RParen, got TokenKind.Ident} | loaded https://discuss.python.org/ · 200 · 984x460 · 33 links · scripts: {message: expected TokenKind.RParen,  | 2599 | 119.6 | {message: expected TokenKind.RParen, got TokenKind.Ident} | n/d | no |
-| reddit | foro | roto | blank/near-blank (text<40) | loaded https://www.reddit.com/ · 200 · 984x608 · 0 links · 1 scripts | 147 | 26.6 |  | n/d | sí |
-| amazon | tienda | bloqueado por el sitio | undecodable body | undecodable body | 82 | 24.4 |  | n/d | sí |
-| ebay | tienda | roto | crash: blood trap: bounds_check in cruor:cruor.compute_all_vp at src/style_cascade.blood:138: index 2185 out of bounds f |  | 3356 | 71.1 |  | n/d | sí |
-| ikea | tienda | legible con defectos | JS: {message: encodeURIComponent is not defined} | loaded https://www.ikea.com/us/en/ · 200 · 984x12284 · 181 links · scripts: {message: encodeURIComponent is no | 4857 | 223.1 | {message: encodeURIComponent is not defined} | n/d | sí |
-| aliexpress | tienda | roto | blank/near-blank (text<40) | loaded https://www.aliexpress.com/ · 200 · 984x8 · 0 links · 1 scripts | 284 | 24.6 |  | n/d | sí |
-| medium | blog | legible con defectos | JS: {message: ReadableStream is not defined} | loaded https://medium.com/ · 200 · 984x624 · 17 links · scripts: {message: ReadableStream is not defined} | 772 | 29.0 | {message: ReadableStream is not defined} | n/d | sí |
-| devto | blog | legible con defectos | JS: {message: expected TokenKind.RParen, got TokenKind.Colon} | loaded https://dev.to/ · 200 · 984x6222 · 293 links · scripts: {message: expected TokenKind.RParen, got TokenK | 5086 | 187.5 | {message: expected TokenKind.RParen, got TokenKind.Colon} | n/d | sí |
-| mozilla_blog | blog | usable |  | loaded https://blog.mozilla.org/en/ · 200 · 984x6912 · 52 links · 6 scripts | 2867 | 132.2 |  | n/d | sí |
-| youtube | video | legible con defectos | JS: {message: Unexpected token: TokenKind.Colon} | loaded https://www.youtube.com/ · 200 · 984x572 · 0 links · scripts: {message: Unexpected token: TokenKind.Col | 2131 | 45.9 | {message: Unexpected token: TokenKind.Colon} | n/d | sí |
-| vimeo | video | usable |  | loaded https://vimeo.com/ · 200 · 984x7245 · 168 links · 64 scripts | 2097 | 127.9 |  | n/d | sí |
-| twitch | video | roto | blank + JS: {message: performance is not defined} | loaded https://www.twitch.tv/ · 200 · 984x72 · 0 links · scripts: {message: performance is not defined} | 667 | 40.9 | {message: performance is not defined} | n/d | sí |
+| Sitio | Clase | Motivo | Similitud | Texto | Pedidos | Fallidos | Errores JS | ms | RSS MB (padre + hijo) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---|
+| example | roto | texto recuperado 0.18 | 0.872 | 0.179 | 2 | 0 | 0 | 187 | 24.1 + 36.6 |
+| google | roto | texto recuperado 0.02 | 0.388 | 0.025 | 14 | 0 | 4 | 8066 | 25.1 + 644.9 |
+| duckduckgo | roto | carga: timeout: TimeoutPhase.Connect | — | 0.0 | 1 | 1 | 0 | 5202 | 18.0 + 0.0 |
+| bing | roto | texto recuperado 0.00 | 0.065 | 0.0 | 13 | 0 | 1 | 2313 | 26.9 + 82.3 |
+| es_wikipedia | legible con defectos | similitud 0.27 | 0.266 | 0.943 | 245 | 75 | 0 | 13727 | 76.5 + 123.7 |
+| en_wikipedia | legible con defectos | similitud 0.25 | 0.254 | 0.97 | 144 | 1 | 0 | 15587 | 97.4 + 160.0 |
+| hackernews | usable |  | 0.83 | 0.999 | 6 | 0 | 0 | 2309 | 24.3 + 44.6 |
+| bbc_news | legible con defectos | similitud 0.29, errores JS 1 | 0.288 | 0.977 | 105 | 1 | 1 | 5233 | 118.0 + 256.4 |
+| elpais | bloqueado por el sitio | http 403 (también a Chrome) | — | — | 2 | 2 | 0 | 234 | 19.0 + 0.0 |
+| guardian | legible con defectos | similitud 0.08, errores JS 2 | 0.077 | 0.988 | 189 | 1 | 2 | 8841 | 188.0 + 302.1 |
+| mdn | legible con defectos | similitud 0.02, errores JS 2 | 0.017 | 1.0 | 68 | 0 | 2 | 4263 | 57.2 + 101.8 |
+| python_docs | legible con defectos | texto 0.78, errores JS 1 | 0.631 | 0.785 | 20 | 0 | 1 | 709 | 36.7 + 61.1 |
+| rust_book | legible con defectos | similitud 0.48, errores JS 2 | 0.484 | 1.0 | 32 | 0 | 2 | 1247 | 27.1 + 97.8 |
+| react_dev | legible con defectos | similitud 0.17, errores JS 1 | 0.166 | 0.998 | 95 | 1 | 1 | 6440 | 101.8 + 182.3 |
+| vuejs | legible con defectos | errores JS 1 | 0.651 | 0.979 | 21 | 0 | 1 | 1773 | 55.7 + 87.2 |
+| github | roto | captura en blanco | 0.286 | 0.861 | 54 | 0 | 3 | 4603 | 89.5 + 624.6 |
+| gitlab | legible con defectos | similitud 0.46 | 0.46 | 0.946 | 54 | 1 | 0 | 7359 | 97.0 + 173.3 |
+| stackoverflow | bloqueado por el sitio | http 403 (Chrome sí pasa) | — | 0.0 | 1 | 1 | 0 | 90 | 19.0 + 0.0 |
+| discuss_python | legible con defectos | similitud 0.49, errores JS 3 | 0.491 | 0.825 | 41 | 0 | 3 | 3392 | 25.6 + 143.2 |
+| reddit | sin referencia | Chrome bloqueado: prove your humanity | 0.372 | 0.0 | 1 | 0 | 0 | 374 | 23.8 + 38.0 |
+| amazon | roto | carga: undecodable body | — | 0.0 | 1 | 0 | 0 | 81 | 21.1 + 0.0 |
+| ebay | roto | crash: blood trap: bounds_check in cruor:cruor.compute_all_vp at src/style_cascade.blood:138: index 2206 out of bounds f | — | 0.0 | 71 | 0 | 0 | 4141 | 22.4 + 0.0 |
+| ikea | legible con defectos | texto 0.74, similitud 0.33, errores JS 9 | 0.335 | 0.737 | 218 | 0 | 9 | 15735 | 124.4 + 248.4 |
+| aliexpress | roto | captura en blanco | 0.144 | 0.0 | 1 | 0 | 0 | 304 | 19.8 + 32.1 |
+| medium | sin referencia | Chrome bloqueado: http 403 | 0.599 | 0.051 | 4 | 0 | 2 | 487 | 28.8 + 46.8 |
+| devto | legible con defectos | similitud 0.51, errores JS 1 | 0.507 | 0.989 | 56 | 0 | 1 | 10920 | 99.0 + 348.5 |
+| mozilla_blog | legible con defectos | similitud 0.41 | 0.414 | 1.0 | 47 | 0 | 0 | 6270 | 69.7 + 242.4 |
+| youtube | roto | texto recuperado 0.00 | 0.343 | 0.0 | 13 | 0 | 4 | 3938 | 25.5 + 52.7 |
+| vimeo | legible con defectos | similitud 0.08 | 0.078 | 0.812 | 55 | 50 | 0 | 2946 | 85.3 + 149.5 |
+| twitch | sin referencia | referencia con muy poco texto | 0.812 | — | 112 | 0 | 2 | 3340 | 21.3 + 91.5 |
 
-## Causas principales (12, por sitios afectados)
+## Causas principales (por sitios afectados)
 
-| # | Causa | Sitios | Módulo responsable |
-|---:|---|---:|---|
-| 1 | Errores de sintaxis JS (`expected TokenKind...`, `Unexpected token: TokenKind.Colon`) | 10 | `js` parser/tokenizer |
-| 2 | Bloqueo del sitio (HTTP 403 / WAF / captcha) | 2 | ninguno (sitio) |
-| 3 | Shell SPA/anti-bot en blanco (texto < 40) | 2 | `js`/DOM/layout |
-| 4 | `performance is not defined` | 2 | `js/builtins_globals` |
-| 5 | `WeakMap is not defined` | 1 | `js/builtins_collections` |
-| 6 | `Uint8Array is not defined` | 1 | `js/typedarr` |
-| 7 | `HTMLElement is not defined` | 1 | `js/js_dom_builtins` |
-| 8 | `encodeURIComponent is not defined` | 1 | `js/builtins_globals` |
-| 9 | `ReadableStream is not defined` | 1 | `js/js_web_apis_extra` |
-| 10 | `Invalid URL` en constructor/API URL | 1 | `js/js_web_apis` |
-| 11 | Crash CSS `bounds_check` en `compute_all_vp` | 1 | `css/style_cascade` |
-| 12 | TLS 1.2-only en `www` (mitigado con fallback a apex; queda soporte TLS 1.2) | 1 | `pkg/tls` / `net` |
+| # | Causa | Sitios | Módulo |
+|---:|---|---|---|
+| 1 | Disposición/pintado distinto de Chrome | 18: google, bing, es_wikipedia, en_wikipedia, bbc_news, guardian, mdn, rust_book, react_dev, github, gitlab, discuss_python, ikea, aliexpress, devto, mozilla_blog, youtube, vimeo | css / layout / paint |
+| 2 | Texto visible perdido | 10: example, google, duckduckgo, bing, python_docs, amazon, ebay, ikea, aliexpress, youtube | js (DOM generado) / css / layout |
+| 3 | JS: error de sintaxis (parser) | 7: bbc_news, guardian, mdn, react_dev, github, discuss_python, ikea | js parser/tokenizer |
+| 4 | JS: módulo ES no resuelto | 4: vuejs, github, discuss_python, ikea | js_module / browser (carga de módulos) |
+| 5 | Subrecursos con HTTP >= 400 | 3: es_wikipedia, en_wikipedia, bbc_news | net (cabeceras) / sitio |
+| 6 | Bloqueo o reto anti-bot del sitio | 2: elpais, stackoverflow | ninguno (sitio) |
+| 7 | Carga fallida: timeout: TimeoutPhase.Connect | 1: duckduckgo | net / pkg http |
+| 8 | Carga fallida: undecodable body | 1: amazon | net / pkg http |
+| 9 | Crash (trap) del motor | 1: ebay | src/style_cascade.blood |
+| 10 | JS: Cannot find global object | 1: youtube | js |
+| 11 | JS: Invalid URL | 1: python_docs | js |
+| 12 | JS: Maximum step count exceeded [>>e>] | 1: google | js |
 
-## Notas de método
+## Límites
 
-- Tiempo y RSS: pared del proceso hijo (`open --json`) y `ru_maxrss` por hijo.
-- Recursos fallidos: `n/d` porque el CLI headless no expone el contador de subrecursos fallidos.
-- Clasificación: bloqueado por HTTP 403/429/503 o reto/captcha; roto si falla, timeout o texto < 40; legible con defectos si carga con error JS; usable si carga limpia.
-- Sin eludir captchas/bloqueos; sin login ni envío de formularios; User-Agent fijo del binario (sin datos personales).
+- `--capture` usa la ruta de `--ui`: el padre descarga (sin Landlock) y el hijo sin red ejecuta JS, maqueta y pinta. Las unidades `vh` se calculan con 600 px de alto.
+- Errores JS: hasta 32 de la carga; no los de timers ni promesas rechazadas. Texto: hasta 300 kB.
+- Cruor concede 5 s de reloj virtual a timers/fetch; Chrome, `load` + 5 s reales.
+- Chrome se fija en `en-US` (Cruor no envía `Accept-Language`); la geolocalización por IP es la misma.
+- Chrome se fuerza a tema claro. Sus avisos de cookies no se cierran, y bajan la similitud.
+- Amazon respondió a Cruor HTTP 202 sin cuerpo (posible reto anti-bot, sin verificar); se cuenta como roto.
+- Chrome se identifica como headless y algún sitio puede tratarlo distinto.
+- Recursos: no se registran fallos al leer el cuerpo ni recursos de CSS (fuentes, fondos) que no llegan al cliente HTTP; solo se listan como no pedidos hasta 200 referencias del DOM.
+- Una sola carga: las páginas cambian entre visitas.

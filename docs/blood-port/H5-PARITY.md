@@ -162,6 +162,37 @@ no se declara ninguna puerta sobre ella.
   cabeceras `Set-Cookie` por respuesta (`src/http_disk.blood`, `src/nav.blood`).
 - Flag CLI `--allow-private-ips` (opt-in, default `false`).
 
+## Fase 4: texto, ajuste de línea y CSS (2026-12-30)
+
+Antes y después medidos con el mismo Chrome sobre la rama que une seguridad y
+maquetación.
+
+| Muestra | Antes | Después |
+|---|---|---|
+| Fixtures | 94.34 | 94.85 |
+| 3 sitios | 88.61 | 90.57 |
+| 20 sitios | 86.51 | 85.91 |
+
+Peor caso: `sqlite_locking` 75.97 (antes `wiki_tls` 77.61, ahora 77.63).
+Tiempo de render, mejor de 5 sobre las 31 páginas: 2.64 s → 2.88 s (+9 %;
+máximo por página `sqlite_faq`, 68 → 85 ms).
+
+La bajada de los 20 sitios es real. En las páginas de Wikipedia los márgenes de
+listas anidadas inflaban el índice lateral unos 500 px, y ese exceso compensaba
+déficits que siguen abiertos; la suma del error de altura sobre las 31 páginas
+pasa de 16405 a 17756 px. Los déficits son:
+
+- la altura de línea no usa las métricas de la fuente de reserva de cada
+  escritura;
+- no hay columnas CSS (referencias);
+- cajas de ficha e imágenes más bajas que en Chrome.
+
+Además, los márgenes `em` de la hoja de estilo del agente no escalan con el
+`font-size` del elemento, y `@container` sigue aplicándose sin condición.
+
+Ojo con el método: `measure_h5.py` captura Chrome con la altura del PNG de
+Cruor, así que su `size` no dice nada de la altura real en Chrome.
+
 ## Reproducir con el script versionado
 
 ```bash

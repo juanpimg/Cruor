@@ -46,7 +46,7 @@ except ModuleNotFoundError:  # imported as tools.live_parity from the repo root
     from visual_parity import compare_images, side_by_side
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST = ROOT / "docs/status/real_sites.toml"
+MANIFEST = ROOT / "tests/fixtures/real-sites/real_sites.toml"
 RENDER = ROOT / "target/release/render"
 WIDTH, HEIGHT = 1024, 768
 TILE_COLUMNS, TILE_ROWS = 8, 6

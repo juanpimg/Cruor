@@ -1,0 +1,160 @@
+namespace cruor
+
+// Disk layer of the HTTP cache (RFC 9111): one file per response under
+// <data>/http, named by the SHA-256 of its URL, and an LRU index (least
+// recently used first). Every file is replaced atomically (temp + rename).
+// Entry format: a tab-separated header line, then the body bytes verbatim.
+//
+// shortcut: two processes writing at once share the temp name and may lose one
+// update (never a torn index reader: rename is atomic), raise with a lock file.
+
+pub const DISK_CACHE_DEFAULT_BYTES: u64 = 268_435_456
+pub const DISK_MAX_BODY_BYTES: u64 = 8_388_608
+const DISK_INDEX_MAX_BYTES: u64 = 16_777_216
+
+pub struct DiskIndexRow {
+    pub key: str,
+    pub size: u64,
+    pub stored_at: u64,
+}
+
+/// Cap in bytes from the CRUOR_DISK_CACHE_MB value; unset or invalid keeps the
+/// 256 MiB default and 0 disables the disk cache.
+pub fn disk_cache_cap(mb: str) -> u64 {
+    let n = disk_num(mb.trim().clone(), 268_435_456)
+    if n == 268_435_456 { return DISK_CACHE_DEFAULT_BYTES }
+    if n > 1_048_576 { return 1_048_576 * 1_048_576 }
+    n * 1_048_576
+}
+
+pub fn disk_entry_encode(e: CacheEntry) -> Vec<u8> {
+    let head = "${disk_hex_str(e.url.clone())}\t${disk_hex_str(e.etag.clone())}\t${disk_hex_str(e.last_modified.clone())}\t${e.stored_at}\t${e.max_age}\t${disk_bit(e.no_cache)}\t${disk_hex_str(e.csp.clone())}\n"
+    let out = std.bytes.of_str(head)
+    for b in e.body.clone() { out.push(b) }
+    out
+}
+
+pub fn disk_entry_decode(data: Vec<u8>) -> Option<CacheEntry> {
+    let nl: u64 = 0
+    while nl < data.len() && data[nl] != 10u8 { nl += 1 }
+    if nl >= data.len() || data.len() - nl - 1 > DISK_MAX_BODY_BYTES { return .None }
+    let head: str = try { std.text.from_utf8_slice(data[0..nl])? } catch { std.Malformed { .. } => "" }
+    let cols = head.split("\t")
+    if cols.len() != 7 { return .None }
+    let url = disk_unhex_str(cols[0])
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
+    let body: Vec<u8> = []
+    for i in nl + 1..data.len() { body.push(data[i]) }
+    .Some(CacheEntry {
+        url, etag: disk_unhex_str(cols[1]), last_modified: disk_unhex_str(cols[2]), body,
+        stored_at: disk_num(cols[3], 0), max_age: disk_num(cols[4], 0),
+        no_store: false, no_cache: disk_from_bit(cols[5]), csp: disk_unhex_str(cols[6]),
+    })
+}
+
+/// Drops the least recently used rows until the total is within `max_bytes`.
+/// Returns the rows kept and the keys evicted.
+pub fn disk_lru_evict(rows: Vec<DiskIndexRow>, max_bytes: u64) -> (Vec<DiskIndexRow>, Vec<str>) {
+    let total: u64 = 0
+    for r in rows.clone() { total += r.size }
+    let kept: Vec<DiskIndexRow> = []
+    let gone: Vec<str> = []
+    for r in rows {
+        if total > max_bytes {
+            total -= r.size
+            gone.push(r.key.clone())
+        } else {
+            kept.push(r.clone())
+        }
+    }
+    (kept, gone)
+}
+
+fn disk_key(url: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(url)))
+}
+
+fn disk_entry_path(dir: str, key: str) -> str {
+    disk_data_path(dir, "http/${key}".clone())
+}
+
+fn disk_index_load(dir: str) -> Vec<DiskIndexRow> needs { std.sys.Fs } {
+    let rows: Vec<DiskIndexRow> = []
+    for line in disk_read_capped(disk_data_path(dir, "http/index.tsv"), DISK_INDEX_MAX_BYTES).split("\n") {
+        let cols = line.split("\t")
+        if cols.len() != 3 || cols[0].len() != 64 { continue }
+        rows.push(DiskIndexRow { key: cols[0].clone(), size: disk_num(cols[1], 0), stored_at: disk_num(cols[2], 0) })
+    }
+    rows
+}
+
+fn disk_index_save(dir: str, rows: Vec<DiskIndexRow>) -> bool needs { std.sys.Fs } {
+    let out = ""
+    for r in rows { out.push("${r.key}\t${r.size}\t${r.stored_at}\n") }
+    disk_write_atomic(disk_data_path(dir, "http/index.tsv"), std.bytes.of_str(out))
+}
+
+fn disk_index_without(rows: Vec<DiskIndexRow>, key: str) -> Vec<DiskIndexRow> {
+    let out: Vec<DiskIndexRow> = []
+    for r in rows { if r.key != key { out.push(r.clone()) } }
+    out
+}
+
+/// Stores the entries that are new or newer than their file, then evicts the
+/// least recently used ones beyond `max_bytes`.
+pub fn disk_cache_put(dir: str, entries: Vec<CacheEntry>, max_bytes: u64) -> bool needs { std.sys.Fs } {
+    if max_bytes == 0 || disk_entry_path(dir.clone(), "x").len() == 0 { return false }
+    let rows = disk_index_load(dir.clone())
+    let changed = false
+    let made = try {
+        std.sys.Fs.make_dir_all(disk_data_path(dir.clone(), "http"))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made { return false }
+    for e in entries {
+        if e.no_store || e.body.len() > DISK_MAX_BODY_BYTES { continue }
+        let key = disk_key(e.url.clone())
+        let known = false
+        for r in rows.clone() { if r.key == key && r.stored_at == e.stored_at { known = true } }
+        if known { continue }
+        let data = disk_entry_encode(e.clone())
+        let size = data.len()
+        if size > max_bytes || !disk_write_atomic(disk_entry_path(dir.clone(), key.clone()), data) { continue }
+        rows = disk_index_without(rows, key.clone())
+        rows.push(DiskIndexRow { key, size, stored_at: e.stored_at })
+        changed = true
+    }
+    if !changed { return true }
+    let (kept, gone) = disk_lru_evict(rows, max_bytes)
+    for key in gone {
+        let _ = try { std.sys.Fs.remove(disk_entry_path(dir.clone(), key))? } catch { std.sys.IoError { .. } => {} }
+    }
+    disk_index_save(dir, kept)
+}
+
+/// The stored response for `url`, marked as most recently used.
+pub fn disk_cache_get(dir: str, url: str) -> Option<CacheEntry> needs { std.sys.Fs } {
+    let key = disk_key(url.clone())
+    let rows = disk_index_load(dir.clone())
+    let hit: Option<DiskIndexRow> = .None
+    for r in rows.clone() { if r.key == key { hit = .Some(r.clone()) } }
+    let row = match hit { .Some(r) => r, .None => return .None }
+    let path = disk_entry_path(dir.clone(), key.clone())
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+    let entry = match disk_entry_decode(data) { .Some(e) => e, .None => return .None }
+    if entry.url != url { return .None }
+    let next = disk_index_without(rows, key)
+    next.push(row)
+    let _ = disk_index_save(dir, next)
+    .Some(entry)
+}
+
+/// Brings the stored response for `url` into the in-memory cache of `s`.
+pub fn disk_cache_recall(mut s: State, url: str) needs { std.sys.Fs } {
+    if s.data_dir.len() == 0 || s.disk_cache_max == 0 { return }
+    for e in s.cache.clone() { if e.url == url { return } }
+    match disk_cache_get(s.data_dir.clone(), url) {
+        .Some(e) => s.cache.push(e),
+        .None => {},
+    }
+}

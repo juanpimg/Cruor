@@ -36,6 +36,8 @@ pub struct ScriptHost {
     pub csp: str = "",
     /// Final page URL for CSP 'self' / source matching.
     pub page_url: str = "",
+    /// Every uncaught script error of the load, in order (`error` is the first).
+    pub errors: Vec<str> = [],
 }
 
 /// Parses nothing: runs the inline `<script>` elements already in `d` under
@@ -43,7 +45,7 @@ pub struct ScriptHost {
 pub fn ScriptHost.new(move d: Dom, now_ms: u64) -> ScriptHost {
     let out = js.run_scripts_interp(move d, W5_MAX_SCRIPTS, W5_MAX_SCRIPT_BYTES, now_ms)
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
-    ScriptHost { ix: out.ix, scripts_run: out.count, error, dcl_fired: 0, dcl_dispatched: false }
+    ScriptHost { ix: out.ix, scripts_run: out.count, error, dcl_fired: 0, dcl_dispatched: false, errors: out.errors.clone() }
 }
 
 /// Convenience for hosts that start from raw HTML bytes.
@@ -61,6 +63,7 @@ pub fn ScriptHost.dispatch_dom_content_loaded(move sh: ScriptHost) -> ScriptHost
     let count = sh.scripts_run
     let error = sh.error.clone()
     let dcl_before = sh.dcl_fired
+    let errors = sh.errors.clone()
     let d = ix.dom.clone()
     let (ix2, fired) = js.dispatch_dom_content_loaded(mut ix, d)
     ScriptHost {
@@ -69,6 +72,7 @@ pub fn ScriptHost.dispatch_dom_content_loaded(move sh: ScriptHost) -> ScriptHost
         error,
         dcl_fired: dcl_before + fired,
         dcl_dispatched: true,
+        errors,
     }
 }
 
@@ -82,6 +86,12 @@ pub fn ScriptHost.run_due(move sh: ScriptHost, now_ms: u64) -> (ScriptHost, Vec<
 /// Whether any timer callback is still pending (for frame/sleep decisions).
 pub fn ScriptHost.has_timers(sh: ScriptHost) -> bool {
     sh.ix.timers_pending()
+}
+
+/// Tells the page its viewport changed: innerWidth/innerHeight, matchMedia
+/// listeners and the `resize` event (CSSOM View §13.1). No-op when unchanged.
+pub fn script_resize(mut sh: ScriptHost, width: u64, view_h: u64) {
+    let _ = sh.ix.run_source("if (window.innerWidth !== ${width} || window.innerHeight !== ${view_h}) { __cruor_set_viewport(${width}, ${view_h}); window.dispatchEvent(new Event('resize')); }".clone())
 }
 
 /// Current DOM arena, for style/layout/paint after the script run.
@@ -158,9 +168,10 @@ pub fn render_document_hosted_with_externals_csp(
     external_sources: Vec<(str, str)>,
     csp_header: str,
     page_url: str,
+    view_h: u64 = DEFAULT_VIEWPORT_HEIGHT,
 ) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     render_document_hosted_with_externals_init_csp(
-        html, width, base, now_ms, external_sources, "".clone(), csp_header, page_url,
+        html, width, base, now_ms, external_sources, "".clone(), csp_header, page_url, view_h,
     )
 }
 
@@ -173,31 +184,34 @@ pub fn render_document_hosted_with_externals_init_csp(
     init_script: str,
     csp_header: str,
     page_url: str,
+    view_h: u64 = DEFAULT_VIEWPORT_HEIGHT,
 ) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     let d0 = parse(html)
     let csp = csp_from_header_and_dom(csp_header.clone(), d0.clone())
     let d = csp_filter_dom(move d0, csp.clone(), page_url.clone())
     let cap = if html.len() < W5_MAX_SCRIPT_BYTES { html.len() } else { W5_MAX_SCRIPT_BYTES }
+    // The page sees the same viewport as CSS and layout.
+    let init = "__cruor_set_viewport(${width}, ${view_h});\n${init_script}".clone()
     let out = js.run_scripts_interp_with_externals_init(
-        move d, W5_MAX_SCRIPTS, cap, now_ms, external_sources, init_script,
+        move d, W5_MAX_SCRIPTS, cap, now_ms, external_sources, init,
         csp_header.clone(), page_url.clone(),
     )
     let count = out.count
     let error = if out.errors.len() > 0 { out.errors[0].clone() } else { "" }
-    let sh = ScriptHost { ix: out.ix, scripts_run: count, error, dcl_fired: 0, dcl_dispatched: false, csp: csp_header.clone(), page_url: page_url.clone() }
+    let sh = ScriptHost { ix: out.ix, scripts_run: count, error, dcl_fired: 0, dcl_dispatched: false, csp: csp_header.clone(), page_url: page_url.clone(), errors: out.errors.clone() }
     let sh = sh.dispatch_dom_content_loaded()
     let dom_after = sh.ix.dom.clone()
     let d = csp_filter_dom(move dom_after, csp, page_url.clone())
-    let rendered = finish_render(d, width, base, sh.scripts_run, sh.error.clone(), csp_header.clone(), page_url, Option.Some(sh.clone()))
+    let rendered = finish_render(d, width, base, sh.scripts_run, sh.error.clone(), csp_header.clone(), page_url, view_h, Option.Some(sh.clone()))
     (rendered, sh)
 }
 
 /// Runs inline scripts with the host's wall clock, dispatches DOMContentLoaded
 /// once, paints the document and returns both the render and the live host.
 /// Audit R2 #9: keeps the interpreter alive so `--ui` can drive timers.
-pub fn render_document_hosted(html: str, width: u64, base: str, now_ms: u64) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
+pub fn render_document_hosted(html: str, width: u64, base: str, now_ms: u64, view_h: u64 = DEFAULT_VIEWPORT_HEIGHT) -> (Rendered, ScriptHost) needs { std.sys.Fs } {
     let none_ext: Vec<(str, str)> = []
-    render_document_hosted_with_externals(html, width, base, now_ms, none_ext)
+    render_document_hosted_with_externals_csp(html, width, base, now_ms, none_ext, "".clone(), "".clone(), view_h)
 }
 
 /// Repaints the document carried by `s.script_host` after script-driven DOM
@@ -209,7 +223,7 @@ fn refresh_scripted_document(mut s: State, fired: u64) needs { std.sys.Fs } {
     }
     let d = sh.ix.dom.clone()
     let width = if s.view_w > 0 { s.view_w } else if s.width > 0 { s.width } else { 1000 }
-    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone(), Option.Some(sh.clone()))
+    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone(), s.view_h, Option.Some(sh.clone()))
     s.width = rendered.width
     s.height = rendered.height
     s.pixels = rendered.pixels
@@ -225,13 +239,15 @@ fn refresh_scripted_document(mut s: State, fired: u64) needs { std.sys.Fs } {
 /// Immediately re-runs style, layout, paint, links and form controls from the
 /// live `s.script_host` DOM after a UI/DOM mutation (reactive reflow/repaint).
 pub fn relayout_script_dom(mut s: State) needs { std.sys.Fs } {
-    let sh = match s.script_host {
+    let sh = match s.script_host.clone() {
         .Some(x) => x,
         .None => return,
     }
-    let d = sh.ix.dom.clone()
     let width = if s.view_w > 0 { s.view_w } else if s.width > 0 { s.width } else { 1000 }
-    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone(), Option.Some(sh.clone()))
+    script_resize(mut sh, width, s.view_h)
+    s.script_host = .Some(sh.clone())
+    let d = sh.ix.dom.clone()
+    let rendered = finish_render(d, width, s.doc_url.clone(), sh.scripts_run, sh.error.clone(), sh.csp.clone(), sh.page_url.clone(), s.view_h, Option.Some(sh.clone()))
     s.width = rendered.width
     s.height = rendered.height
     s.pixels = rendered.pixels

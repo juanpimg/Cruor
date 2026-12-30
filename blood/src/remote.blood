@@ -28,7 +28,7 @@ pub fn is_remote_ref(reference: str) -> bool {
 }
 
 /// Pure fallback root: `<app-data>/remote`, a safe CWD-relative directory in
-/// the same tree as `disk_cache_path`/`disk_jar_path` when Env is unavailable.
+/// the same tree as `disk_jar_path` when Env is unavailable.
 pub fn remote_cache_root_default() -> str {
     join_path(disk_app_dir(), REMOTE_CACHE_DIR)
 }
@@ -240,12 +240,28 @@ pub fn materialize_remote_policy(d: Dom, _base: str, allow_private: bool) -> u64
     materialize_remote_at_policy(d, "", 0, allow_private)
 }
 
+/// `Cookie` header for one hop of a redirect chain that started at `first`.
+pub fn remote_hop_cookie(first: str, target: str, cookie: str, jar: CookieJar, page_url: str, now: u64) -> str {
+    if jar.cookies.len() > 0u64 { return iso_resource_cookie_header(jar, target, page_url, now) }
+    if origin_from_url(first) == origin_from_url(target) { cookie } else { "".clone() }
+}
+
 /// CSP-aware single-hop redirect loop for subresources (style/img): every
 /// Location target is checked against `directive` (style/img) and mixed
 /// content before following, so an allowed URL cannot redirect to a forbidden
 /// origin. Same egress and decoding policy as the wrapper above.
 pub fn fetch_remote_bytes_with_cookie_csp(
     url: str, max_bytes: u64, cookie: str, allow_private: bool,
+    csp: Csp, page_url: str, directive: str,
+) -> Vec<u8> needs { http.Client } {
+    fetch_remote_bytes_with_jar_csp(url, max_bytes, cookie, CookieJar.new(), 0u64, allow_private, csp, page_url, directive)
+}
+
+/// Like `fetch_remote_bytes_with_cookie_csp`, recomputing `Cookie` from `jar`
+/// for every hop (RFC 9110 §15.4). With an empty jar the explicit `cookie` is
+/// only sent to the origin of the first URL.
+pub fn fetch_remote_bytes_with_jar_csp(
+    url: str, max_bytes: u64, cookie: str, jar: CookieJar, now: u64, allow_private: bool,
     csp: Csp, page_url: str, directive: str,
 ) -> Vec<u8> needs { http.Client } {
     let empty: Vec<u8> = []
@@ -257,7 +273,8 @@ pub fn fetch_remote_bytes_with_cookie_csp(
         let base = http.ClientRequest.get(target.clone())
             .with_timeout(remote_timeout())
             .with_max_response_bytes(max_bytes)
-        let req = nav_with_header(base, "Cookie", cookie.clone())
+        let hop_cookie = remote_hop_cookie(cur.clone(), target.clone(), cookie.clone(), jar.clone(), page_url.clone(), now)
+        let req = nav_with_header(base, "Cookie", hop_cookie)
         let req = nav_with_header(req, "Accept-Encoding", http_accept_encoding())
         let req = nav_with_header(req, "User-Agent", NAV_USER_AGENT)
         let resp_opt: Option<http.ClientResponse> = try { .Some(http.Client.execute(req)?) } catch { _ => .None }

@@ -1,0 +1,181 @@
+namespace cruor
+
+// Pure helpers for `--capture`: viewport framing, visible text, resources the
+// engine never requested and the JSON report.
+
+pub const CAPTURE_WIDTH: u64 = 1024
+pub const CAPTURE_HEIGHT: u64 = 768
+
+pub struct SkippedResource {
+    pub url: str,
+    pub kind: str,
+    pub reason: str,
+}
+
+pub struct CapturePhase {
+    pub name: str,
+    pub ms: u64,
+}
+
+pub struct CaptureReport {
+    pub url: str,
+    pub final_url: str = "",
+    pub status: u64 = 0,
+    pub error: str = "",
+    pub page_height: u64 = 0,
+    pub requests: Vec<NetRecord> = [],
+    pub skipped: Vec<SkippedResource> = [],
+    pub js_errors: Vec<str> = [],
+    pub phases: Vec<CapturePhase> = [],
+    pub peak_rss_kb: u64 = 0,
+    pub renderer_rss_kb: u64 = 0,
+    pub text: str = "",
+}
+
+/// Top `CAPTURE_WIDTH`x`CAPTURE_HEIGHT` of a full-page RGBA bitmap; rows past
+/// the page end are white, matching a browser viewport screenshot.
+pub fn capture_viewport_rgba(pixels: [u8], width: u64, height: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(CAPTURE_WIDTH * CAPTURE_HEIGHT * 4)
+    for y in 0..CAPTURE_HEIGHT {
+        for x in 0..CAPTURE_WIDTH {
+            let at = (y * width + x) * 4
+            if x < width && y < height && at + 4 <= pixels.len() {
+                out.push_bytes(pixels[at..at + 4])
+            } else {
+                out.push_u32_le(0xFFFFFFFFu32)
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Text of every laid-out box of `d`, styled as `finish_render` does.
+pub fn capture_visible_text(d: Dom, width: u64, base: str, csp_header: str, page_url: str) -> str needs { std.sys.Fs } {
+    let vp = Viewport.width_only(width)
+    let csp = csp_from_header_and_dom(csp_header, d.clone())
+    let css_url = if page_url.len() > 0 { page_url.clone() } else { base.clone() }
+    let sheet_text = load_sheet_with_imports(d, base.clone(), vp)
+    let rules = parse_stylesheet(csp_filter_css(sheet_text.clone(), csp, css_url), vp)
+    let styles = compute_all_vp(d, rules.clone(), vp)
+    let res = load_images_with_styles(d, base.clone(), vp, rules, styles.clone())
+    let fonts = load_font_db_styles(base.clone(), sheet_text, styles.clone())
+    let tree = layout_res_fonts(d, styles, width, move res, move fonts)
+    let out = std.bytes.Bytes.new()
+    for i in 0..Layout.box_count(tree) {
+        let t = Layout.text_at(tree, i)
+        if t.len() == 0 { continue }
+        out.push_str(t)
+        out.push_byte(32u8)
+    }
+    out.to_str() ?? ""
+}
+
+fn capture_was_requested(rows: Vec<NetRecord>, url: str) -> bool {
+    for i in 0..rows.len() {
+        if rows[i].url == url { return true }
+    }
+    false
+}
+
+/// Why a referenced subresource never reached the transport.
+pub fn capture_skip_reason(doc_url: str, url: str, kind: str, csp: Csp) -> str {
+    if kind != "img" && mixed_content_blocks(doc_url, url.clone(), kind) { return "blocked: mixed content".clone() }
+    let allowed = if kind == "script" {
+        csp_script_allowed(csp, doc_url, url.clone(), "".clone(), "".clone(), false)
+    } else if kind == "style" {
+        csp_style_allowed(csp, doc_url, url.clone(), "".clone(), "".clone(), false)
+    } else {
+        csp_img_allowed(csp, doc_url, url.clone())
+    }
+    if !allowed { return "blocked: csp".clone() }
+    "not requested: count/time budget or inserted by script".clone()
+}
+
+/// HTTP status of the last response for `url` (0 when none arrived).
+pub fn capture_document_status(rows: Vec<NetRecord>, url: str) -> u64 {
+    let status: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].url == url { status = rows[i].status }
+    }
+    status
+}
+
+/// Referenced `(kind, url)` resources with no transport record.
+pub fn capture_skipped(refs: Vec<(str, str)>, doc_url: str, csp: Csp, rows: Vec<NetRecord>) -> Vec<SkippedResource> {
+    let out: Vec<SkippedResource> = []
+    for i in 0..refs.len() {
+        let kind = refs[i].0.clone()
+        let url = refs[i].1.clone()
+        if capture_was_requested(rows.clone(), url.clone()) { continue }
+        let reason = capture_skip_reason(doc_url, url.clone(), kind.clone(), csp.clone())
+        out.push(SkippedResource { url, kind, reason })
+    }
+    out
+}
+
+/// `VmHWM` (peak resident set, kB) from the text of `/proc/self/status`.
+pub fn capture_peak_rss_kb(status: str) -> u64 {
+    for line in status.lines() {
+        if !line.starts_with("VmHWM:") { continue }
+        let rest = line[6..line.len()].trim().clone()
+        let end: u64 = 0
+        while end < rest.len() && rest.byte(end) >= 48u8 && rest.byte(end) <= 57u8 { end += 1 }
+        return std.num.parse_u64(rest[0..end].clone()) ?? 0
+    }
+    0
+}
+
+fn capture_field(mut out: str, name: str, value: str) {
+    out.push("\"")
+    out.push(name)
+    out.push("\":")
+    out.push(value)
+}
+
+fn capture_request_json(r: NetRecord) -> str {
+    let failed = if r.outcome == .Failed { "true" } else { "false" }
+    "{\"url\":${agent_json_quote(r.url.clone())},\"status\":${r.status},\"failed\":${failed},\"reason\":${agent_json_quote(r.failure.clone())},\"ms\":${r.ms}}".clone()
+}
+
+pub fn capture_report_json(r: CaptureReport) -> str {
+    let requests: Vec<str> = []
+    for i in 0..r.requests.len() { requests.push(capture_request_json(r.requests[i].clone())) }
+    let skipped: Vec<str> = []
+    for i in 0..r.skipped.len() {
+        let s = r.skipped[i].clone()
+        skipped.push("{\"url\":${agent_json_quote(s.url)},\"kind\":${agent_json_quote(s.kind)},\"reason\":${agent_json_quote(s.reason)}}".clone())
+    }
+    let errors: Vec<str> = []
+    for e in r.js_errors.clone() { errors.push(agent_json_quote(e.clone())) }
+    let phases: Vec<str> = []
+    for i in 0..r.phases.len() { phases.push("\"${r.phases[i].name}\":${r.phases[i].ms}".clone()) }
+    let ok = if r.error.len() == 0 { "true" } else { "false" }
+    let out: str = "{".clone()
+    capture_field(mut out, "url", agent_json_quote(r.url.clone()))
+    out.push(",")
+    capture_field(mut out, "final_url", agent_json_quote(r.final_url.clone()))
+    out.push(",")
+    capture_field(mut out, "ok", ok)
+    out.push(",")
+    capture_field(mut out, "status", "${r.status}")
+    out.push(",")
+    capture_field(mut out, "error", agent_json_quote(r.error.clone()))
+    out.push(",")
+    capture_field(mut out, "page_height", "${r.page_height}")
+    out.push(",")
+    capture_field(mut out, "requests", "[${std.text.join(requests, ",")}]")
+    out.push(",")
+    capture_field(mut out, "not_requested", "[${std.text.join(skipped, ",")}]")
+    out.push(",")
+    capture_field(mut out, "js_errors", "[${std.text.join(errors, ",")}]")
+    out.push(",")
+    capture_field(mut out, "phases_ms", "{${std.text.join(phases, ",")}}")
+    out.push(",")
+    capture_field(mut out, "peak_rss_kb", "${r.peak_rss_kb}")
+    out.push(",")
+    capture_field(mut out, "renderer_rss_kb", "${r.renderer_rss_kb}")
+    out.push(",")
+    capture_field(mut out, "text", agent_json_quote(r.text.clone()))
+    out.push("}\n")
+    out
+}

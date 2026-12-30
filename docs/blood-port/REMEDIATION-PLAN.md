@@ -79,7 +79,7 @@ Archivos: `package.blood`, `src/display_geometry.blood`,
 **Agents: 2.**
 
 ### WS-2.1 — Workflow de CI Blood
-Archivos: `.github/workflows/docs.yml` (o nuevo `.github/workflows/blood.yml`).
+Archivos: `.github/workflows/ci.yml` (o nuevo `.github/workflows/blood.yml`).
 
 - [ ] **#4** Instalar Blood 0.0.19+, ejecutar en serie (memoria acotada):
       `blood/tools/blood1 check`, `test`, `build` y `tools/check_docs_links.py`.
@@ -240,7 +240,7 @@ Archivos: `src/html.blood`, `src/html_helpers.blood`, `src/html_entities.blood`,
       duplicado y 40 lanes históricas; documentar `libwgpu_native.so` como
       binario opcional de escritorio.
 - [x] **#30b** `python3 tools/check_no_compile_gates.py` → **43/43 activos**,
-      17 gates históricos de Rust excluidos en `HISTORICAL_GATES`; `.github/workflows/docs.yml`
+      17 gates históricos de Rust excluidos en `HISTORICAL_GATES`; `.github/workflows/ci.yml`
       ejecuta `--ci` (incluye `native_hashes`).
 - [x] **#31c** `tools/check_docs_links.py` incluye `AGENTS.md` y `PROGRESS.md`
       en `ROOT_DOCS`.
@@ -273,7 +273,7 @@ tests, build y mediciones ejecutados por el orquestador):
 | Ola | Ejecución | Evidencia |
 |---|---|---|
 | **W1 Seguridad P0** | #5 `resolve_ref`, #7 SHA-256 de caché, #6 `allow_private_ips: false`, #26 cotas de píxeles/colspan, #32/#33 exports y aviso de sandbox, #34 FFI | `blood/src/w1_security_tests.blood`, `AUDIT-2026-12-24.md` |
-| **W2 CI y gates** | `docs.yml` compila Blood; #29 ficheros ≤500 líneas; #31 cifras reales; #30 `check_no_compile_gates.py` → 42/42 activos | `python3 tools/check_no_compile_gates.py` → exit 0 |
+| **W2 CI y gates** | `ci.yml` compila Blood; #29 ficheros ≤500 líneas; #31 cifras reales; #30 `check_no_compile_gates.py` → 42/42 activos | `python3 tools/check_no_compile_gates.py` → exit 0 |
 | **W3 H6 conectado** | #10–#14 caché+cookies+`FrameBudget` en `--ui`, `If-Modified-Since`, URL final tras redirecciones | `blood/src/w3_cache_tests.blood`, `blood/src/w3_shell_tests.blood` |
 | **W4 Integración lanes** | #1 `float`/`clear`, #2 `background-image`/gradientes, #14 `var()`, #15–#18 `@media`/selectores | `blood/src/w4_css_tests.blood`, `H5-PARITY.md` |
 | **W5 JS y conformidad** | #3 `<script>` ejecutado, #19–#25 entidades, bitwise, escapes, `const`/TDZ, `innerHTML` inerte | `blood/src/w5_js_tests.blood`, `blood/src/w5_script_tests.blood` |
