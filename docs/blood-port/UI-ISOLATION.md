@@ -1,8 +1,8 @@
 # Aislamiento del shell `--ui` (proceso por documento)
 
-> Estado: **experimental, tras `--isolated`**. El modo por defecto del shell
-> (`--ui`) sigue en un solo proceso; ver «Límites» al final para lo que falta
-> antes de invertir el valor por defecto.
+> Estado: **activo por defecto en `--ui`** (proceso hijo aislado por documento;
+> `--no-isolation` permite volver al modo legado de un solo proceso con aviso
+> explícito).
 
 ## 1. Modelo de amenaza y reparto de autoridad
 

@@ -18,8 +18,9 @@ Plan de catching-up: `docs/blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md`
 playbook: `docs/blood-port/PARALLEL-EXECUTION-PLAYBOOK.md`; soporte: `docs/SUPPORT.md`.
 
 - Los números publicados sobre Blood son **medidos** (H5-PARITY.md,
-  H6-CACHE-COOKIES-FRAMES.md), nunca planeados: **93.57 fixtures / 83.32 sitios
-  reales**, H5 **CERRADO CON RE-ESCOPO** (≥ 93 / ≥ 83) y H6 **CERRADO**.
+  H6-CACHE-COOKIES-FRAMES.md), nunca planeados: **94.34 fixtures / 87.41 sitios
+  reales** (y **85.45** en 20 sitios held-out, 2026-12-30), H5 **CERRADO CON
+  RE-ESCOPO** (≥ 93 / ≥ 83) y H6 **CERRADO**.
 - Todo `docs/archive/` es histórico: ninguna cifra, plan ni regla suya está
   vigente. Índice de lo vigente: `docs/README.md`.
 - Los hitos **M0–M12** son **dependencias lógicas, sin fechas**. Un hito se
@@ -137,20 +138,19 @@ caché/cookies/frames, usa los probes `--cache-probe` y `--frame-probe` de
 - Entrega: (a) qué cambió y por qué, (b) comandos + códigos de salida,
   (c) salida del gate, (d) limitaciones conocidas por nombre.
 
-## 8. Auditoría arquitectónica con deslop-please
-- Antes de reportar verde, ejecuta `deslop-please --allow .deslop-please.allow`
-  (workspace completo, configuración por defecto). Cero hallazgos nuevos.
-- `.deslop-please.allow` congela la deuda preexistente; **no** es una lista de
-  problemas resueltos. Nunca lo uses para esconder código nuevo.
+## 8. Auditoría arquitectónica (Blood)
+- Antes de reportar verde, ejecuta `python3 ../tools/check_arch.py`,
+  `tools/check_sizes.sh ../blood/src` y `python3 ../tools/check_no_compile_gates.py`
+  (desde `cd blood`). Cero hallazgos nuevos.
+- `docs/architecture-baseline.toml` congela las 12 violaciones heredadas del
+  DAG; **no** debe crecer ni usarse para esconder código nuevo.
 - Los hallazgos se corrigen desde los principios (módulos profundos,
-  interfaces estrechas), no con movimientos mecánicos: `field-leak` ⇒
-  métodos del tipo; `shallow-module` ⇒ contraer la interfaz; ciclos ⇒
-  reordenar capas de abstracción. Detalle y procedimiento en
-  [`docs/DESLOP-AUDIT.md`](docs/DESLOP-AUDIT.md).
+  interfaces estrechas), no con movimientos mecánicos: mover utilidades a la
+  capa adecuada y romper ciclos ordenando abstracciones.
 - Si el arreglo cruza capas, requiere PR de arquitectura y actualización del
   DAG (§3); no lo agrupes con otros cambios.
-- Con el disco justo, `python3 ../tools/check_no_compile_gates.py` ejecuta los
-  gates puros Python sin invocar `tools/blood1`.
+- `deslop-please` (Rust/SCIP) se retiró junto con el árbol Rust; histórico y
+  principios en [`docs/DESLOP-AUDIT.md`](docs/DESLOP-AUDIT.md).
 
 ## 9. Recursos de Blood (todos los agentes)
 

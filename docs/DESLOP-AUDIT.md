@@ -1,10 +1,16 @@
-# Auditoría arquitectónica con `deslop-please`
+# Auditoría arquitectónica (histórico `deslop-please`)
 
-`deslop-please` es un linter de arquitectura (deep modules, narrow interfaces)
-que lee el índice SCIP de `rust-analyzer`. Comprueba seis reglas:
-`module-cycle`, `tangle`, `field-leak`, `shallow-module`, `wide-directory` y
-`long-file`. Cruor additionally enforces file size (≤500 líneas) and the crate
-DAG with `tools/check_arch.py`.
+> **Retirado en el árbol 100 % Blood.** `deslop-please` analiza índices SCIP de
+> `rust-analyzer` y no soporta Blood (sale con `no Rust, TypeScript, Go, Python,
+> Swift, Java, Kotlin or C++ workspace found`). Por ello `.deslop-please.allow` y
+> `docs/architecture-baseline.json` se retiraron junto con el árbol Rust.
+>
+> **Gobernanza activa en Blood:** `tools/check_arch.py` (usando
+> [`architecture-deps.toml`](architecture-deps.toml) y
+> [`architecture-baseline.toml`](architecture-baseline.toml)),
+> `blood/tools/check_sizes.sh` (tope de 500 líneas por archivo `.blood`) y
+> `tools/check_no_compile_gates.py`. Los principios de abajo (módulos profundos,
+> interfaces estrechas, cero ciclos nuevos) siguen vigentes.
 
 ## Cómo ejecutarlo
 

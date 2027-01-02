@@ -19,15 +19,15 @@
   <a href="docs/blood-port/H5-PARITY.md"><strong>Paridad medida</strong></a> ·
   <a href="docs/blood-port/BROWSER-ROADMAP.md"><strong>Hoja de ruta</strong></a> ·
   <a href="docs/GETTING-STARTED.md"><strong>Empezar</strong></a> ·
-  <a href="docs/AGENT-INDEX.md"><strong>Índice (histórico Rust)</strong></a>
+  <a href="docs/README.md"><strong>Documentación</strong></a>
 </p>
 
 > **Pre-Alpha `v0.1.0`.** No lo uses como navegador seguro: TLS sin auditar y sandbox solo en Linux.
 
 Cruor implementa desde cero el pipeline HTML → CSS → layout → paint → raster, más red,
 JavaScript y shell de escritorio, todo en `blood/src`. Paridad frente a Chrome medida el
-2026-12-24 sobre 8 fixtures y 3 páginas guardadas (no re-medida): 93.57 y 83.32
-([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)). Compatibilidad en sitios reales:
+2026-12-30 sobre 8 fixtures, 3 páginas legacy y 20 sitios reales held-out:
+94.34, 87.41 y 85.45 ([`H5-PARITY.md`](docs/blood-port/H5-PARITY.md)). Compatibilidad en sitios reales:
 [`SITE-COMPAT.md`](docs/blood-port/SITE-COMPAT.md). Límites: [`SUPPORT.md`](docs/SUPPORT.md).
 
 ## Empieza en 60 segundos
@@ -67,6 +67,7 @@ Estado: **pre-alpha**, solo x86_64, sin releases empaquetadas verificadas. Con u
 binario ya compilado, `tools/install.sh ruta/al/cruor` lo instala en `~/.local`
 sin sudo y `tools/uninstall.sh` lo retira conservando el perfil. Requisitos,
 compilación redistribuible y limitaciones: [`packaging/README.md`](packaging/README.md).
+Cómo contribuir: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Repositorio
 
@@ -77,11 +78,6 @@ compilación redistribuible y limitaciones: [`packaging/README.md`](packaging/RE
 | `tests/` | corpus y fixtures |
 | `tools/` | gates sin compilación, paridad e instalación |
 | `packaging/` | AUR, Flatpak, Linux |
-
-## Instalar en Linux
-
-Solo x86_64. `tools/install.sh ruta/al/cruor` instala en `~/.local`; ver
-[`packaging/README.md`](packaging/README.md). Cómo contribuir: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Seguridad / limitaciones
 
