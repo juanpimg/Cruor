@@ -334,82 +334,6 @@ fn Parser.parse_do_while(mut p: Parser) -> Stmt {
     Stmt.DoWhile(body, cond)
 }
 
-fn Parser.parse_for(mut p: Parser) -> Stmt {
-    p.pos += 1
-    p.expect(.LParen)
-    // for ( [var|let|const] name in|of expr ) ...
-    let declare = p.word("var") || p.word("let") || p.word("const")
-    let lexical = p.word("let") || p.word("const")
-    let name_at = if declare { p.pos + 1 } else { p.pos }
-    if name_at + 1 < p.tokens.len() && p.tokens[name_at].kind == .Ident && p.tokens[name_at + 1].kind == .Ident {
-        let op = p.tokens[name_at + 1].text
-        if op == "in" || op == "of" {
-            let name = p.tokens[name_at].text.clone()
-            let is_of = op == "of"
-            p.pos = name_at + 2
-            let iterable = p.parse_expression()
-            p.expect(.RParen)
-            let body: Vec<Stmt> = []
-            body.push(p.parse_statement())
-            return Stmt.ForIn { name, iterable, body, is_of, declare, lexical }
-        }
-    }
-    // Destructuring binding in for-in / for-of (ECMA-262 §14.7.5): lower to a
-    // synthetic loop variable plus a pattern destructuring at the top of body.
-    if declare && (p.tokens[name_at].kind == .LBracket || p.tokens[name_at].kind == .LBrace) {
-        let saved_pos = p.pos
-        p.pos = name_at
-        let pat = p.parse_pattern()
-        if p.kind() == .Ident && (p.text() == "in" || p.text() == "of") {
-            let op = p.text()
-            let is_of = op == "of"
-            p.pos += 1
-            let iterable = p.parse_expression()
-            p.expect(.RParen)
-            let body: Vec<Stmt> = []
-            body.push(Stmt.DestructurePattern(
-                pat, Option.Some(Expr.Ident("__cruor_for_it".clone())), lexical, false,
-            ))
-            body.push(p.parse_statement())
-            return Stmt.ForIn {
-                name: "__cruor_for_it".clone(), iterable, body, is_of, declare, lexical,
-            }
-        }
-        p.pos = saved_pos
-    }
-    let saved_no_in = p.no_in
-    p.no_in = true
-    let init: Option<Stmt> = if p.check(.Semicolon) {
-        Option.None
-    } else if p.word("var") || p.word("let") || p.word("const") {
-        Option.Some(p.parse_var_stmt())
-    } else {
-        Option.Some(Stmt.ExprStmt(p.parse_expression()))
-    }
-    p.no_in = saved_no_in
-    // A for-in header with a non-name target is not supported; rejecting the
-    // stray `in` is the spec's early error for `[NoIn]` contexts anyway.
-    if p.word("in") {
-        p.fail("Unexpected 'in' in for loop head")
-    }
-    let _ = p.eat(.Semicolon)
-    let cond: Option<Expr> = if p.check(.Semicolon) {
-        Option.None
-    } else {
-        Option.Some(p.parse_expression())
-    }
-    let _ = p.eat(.Semicolon)
-    let step: Option<Expr> = if p.check(.RParen) {
-        Option.None
-    } else {
-        Option.Some(p.parse_expression())
-    }
-    p.expect(.RParen)
-    let body: Vec<Stmt> = []
-    body.push(p.parse_statement())
-    Stmt.For { init, cond, step, body }
-}
-
 fn Parser.parse_switch(mut p: Parser) -> Stmt {
     p.pos += 1
     p.expect(.LParen)
@@ -446,14 +370,29 @@ fn Parser.parse_try(mut p: Parser) -> Stmt {
     let handler: Vec<Stmt> = []
     let finalizer: Option<Vec<Stmt>> = Option.None
     if p.eat_word("catch") {
+        let catch_pat: Option<Pattern> = Option.None
         if p.eat(.LParen) {
-            if p.kind() == .Ident {
+            if p.check(.LBracket) || p.check(.LBrace) {
+                catch_pat = Option.Some(p.parse_pattern())
+                param = Option.Some("__cruor_catch".clone())
+            } else if p.kind() == .Ident {
                 param = Option.Some(p.text())
                 p.pos += 1
             }
             p.expect(.RParen)
         }
         handler = p.parse_block()
+        match move catch_pat {
+            .Some(pat) => {
+                let wrapped: Vec<Stmt> = []
+                wrapped.push(Stmt.DestructurePattern(
+                    pat, Option.Some(Expr.Ident("__cruor_catch".clone())), true, false,
+                ))
+                for st in move handler { wrapped.push(st) }
+                handler = wrapped
+            },
+            .None => {},
+        }
         // Keep an explicit catch distinguishable from try/finally even when
         // its body is empty (so try/catch swallows the throw, try/finally not).
         if handler.len() == 0 { handler.push(Stmt.Empty) }
