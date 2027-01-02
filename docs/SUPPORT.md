@@ -2,7 +2,7 @@
 
 > Documento honesto de capacidades: qué funciona hoy (con evidencia) y qué aún no.
 > El estado vivo de paridad y work packages está en
-> [`blood-port/BROWSER-ROADMAP.md`](blood-port/BROWSER-ROADMAP.md),
+> [`ROADMAP.md`](ROADMAP.md),
 > [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) y
 > [`blood-port/H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md).
 > Histórico Rust: [`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md).

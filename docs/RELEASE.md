@@ -56,7 +56,7 @@
   a `--ui` ([`H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md)).
 - `<script>` inline, timers y `DOMContentLoaded` se ejecutan en la navegación;
   la brecha tipográfica residual frente a Chrome está medida en
-  [`H5-PARITY.md`](blood-port/H5-PARITY.md) y [`AUDIT-2026-12-24.md`](blood-port/AUDIT-2026-12-24.md).
+  [`H5-PARITY.md`](blood-port/H5-PARITY.md) y [`SITE-COMPAT.md`](blood-port/SITE-COMPAT.md).
 
 ## Histórico (etapa Rust, retirada)
 

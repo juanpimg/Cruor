@@ -27,8 +27,8 @@ y en [`architecture-deps.toml`](architecture-deps.toml).
 ```
 core → html, css, net, js, image, fonts
 css + fonts → layout → paint → raster → render → webview → browser
-browser → sandbox (hoja), ui
-image + fonts → svg → render
+browser → core, js, sandbox (hoja), ui, webview
+image + fonts → svg → render; core → svg
 ```
 
 Prohibiciones clave (ver [`../AGENTS.md`](../AGENTS.md) §3):
@@ -62,9 +62,11 @@ nuevas o los archivos sin clasificar.
 
 ## 2. DAG y paquetes actuales
 
-El workspace es un DAG acíclico de paquetes Blood especializados. El código actual
-vive en `blood/src` (un solo paquete). Su reorganización está diseñada en
-[`STRUCTURE-PLAN.md`](STRUCTURE-PLAN.md).
+El workspace es un DAG acíclico de capas lógicas dentro de `blood/src/`
+(un solo paquete Blood organizado en 15 carpetas por capa: `agent`, `browser`,
+`core`, `css`, `fonts`, `html`, `image`, `isolation`, `js`, `layout`, `net`,
+`paint`, `raster`, `svg`, `ui`). `docs/architecture-baseline.toml` está en **0
+violaciones congeladas**.
 
 Paquetes lógicos actuales (resumen):
 
@@ -102,9 +104,9 @@ histórica Rust y sus ADR viven en
 Política PNG propia (decisión D3) y fuzzing como tooling separado: ver
 [`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md).
 
-## 4. Arquitectura objetivo (olas W12–W13)
+## 4. Arquitectura objetivo (frontera de capacidades)
 
-Del plan vigente [`blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md`](blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md):
+Resumen de la hoja de ruta [`ROADMAP.md`](ROADMAP.md):
 
 ```
 blood/
@@ -147,8 +149,7 @@ Reglas duras del objetivo (sin gate todavía):
 - Cadena de suministro FFI: `libwgpu_native.so` opcional verificado por
   `tools/check_native_hashes.py`.
 
-Detalles: [`../SECURITY.md`](../SECURITY.md) y
-[`blood-port/REMEDIATION-PLAN.md`](blood-port/REMEDIATION-PLAN.md).
+Detalles: [`../SECURITY.md`](../SECURITY.md).
 
 ## 6. Comandos y verificación
 
@@ -167,5 +168,4 @@ Salida esperada: cero advertencias. Reportar cada comando con su código de sali
 
 - Registro histórico completo (rondas Rust): [`archive/ARCHITECTURE-RUST.md`](archive/ARCHITECTURE-RUST.md).
 - Capacidades soportadas / no soportadas: [`SUPPORT.md`](SUPPORT.md).
-- Plan de catching-up: [`blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md`](blood-port/CATCH-UP-BLOOD-BROWSER-PLAN-2026-12-26.md).
-- Playbook de ejecución: [`blood-port/PARALLEL-EXECUTION-PLAYBOOK.md`](blood-port/PARALLEL-EXECUTION-PLAYBOOK.md).
+- Hoja de ruta viva: [`ROADMAP.md`](ROADMAP.md).

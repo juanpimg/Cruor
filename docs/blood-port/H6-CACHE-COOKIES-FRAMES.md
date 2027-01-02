@@ -101,5 +101,5 @@ inline se ejecutaron; `<title>` alimenta el título de la ventana.
   `--allow-private-ips` (opt-in, default `false`).
 - No hay `Vary` ni caché de subrecursos con revalidación (solo el documento).
 - `Max-Age`/`Expires` con valores gigantes y envenenamiento de caché por
-  credenciales quedan registrados en la auditoría R2 (`AUDIT-2026-12-24-R2.md`).
+  credenciales quedan registrados como limitaciones conocidas de la caché HTTP.
 - El presupuesto de frame cuenta decisiones, no mide latencia de GPU.

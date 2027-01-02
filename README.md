@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="docs/blood-port/H5-PARITY.md"><strong>Paridad medida</strong></a> ·
-  <a href="docs/blood-port/BROWSER-ROADMAP.md"><strong>Hoja de ruta</strong></a> ·
+  <a href="docs/ROADMAP.md"><strong>Hoja de ruta</strong></a> ·
   <a href="docs/GETTING-STARTED.md"><strong>Empezar</strong></a> ·
   <a href="docs/README.md"><strong>Documentación</strong></a>
 </p>
@@ -83,7 +83,7 @@ Cómo contribuir: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 **Sandbox (#33):** Landlock (ABI V11) está **enforced** en el renderer headless (`landlock: enforced`, deny-by-default salvo raíz de recursos y directorio de salida) y en el hijo por documento del shell `--ui` por defecto (Landlock deny-all + seccomp + rlimits; fuentes enviadas por IPC). `--no-isolation` es explícito y avisa. macOS Seatbelt y Windows Job Object siguen `Unsupported`. TLS es pre-alpha sin auditar. No trates Cruor como un navegador seguro para navegación de producción.
 
-**Cadena de suministro FFI (#34):** `blood/third_party/ui/lib/libwgpu_native.so` es un binario **opcional de escritorio** (~9,7 MB, solo necesario para `--ui`). Su SHA-256 está registrado en `blood/third_party/ui/lib/libwgpu_native.so.sha256` y **verificado automáticamente** por `tools/check_native_hashes.py` (gate activo `native_hashes` en `tools/check_no_compile_gates.py`); `package.lock` no admite aún hashes de artefactos nativos. El hardening ELF (`RELRO`, `NOW`, stack protector) proviene de la **política de linker por defecto de Blood**. Ver [`REMEDIATION-PLAN.md`](docs/blood-port/REMEDIATION-PLAN.md).
+**Cadena de suministro FFI (#34):** `blood/third_party/ui/lib/libwgpu_native.so` es un binario **opcional de escritorio** (~9,7 MB, solo necesario para `--ui`). Su SHA-256 está registrado en `blood/third_party/ui/lib/libwgpu_native.so.sha256` y **verificado automáticamente** por `tools/check_native_hashes.py` (gate activo `native_hashes` en `tools/check_no_compile_gates.py`); `package.lock` no admite aún hashes de artefactos nativos. El hardening ELF (`RELRO`, `NOW`, stack protector) proviene de la **política de linker por defecto de Blood**. Ver [`SECURITY.md`](SECURITY.md).
 
 Para reportar vulnerabilidades, **no abras un issue público**. Usa un aviso de seguridad privado en GitHub o consulta [`SECURITY.md`](SECURITY.md):
 

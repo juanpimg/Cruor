@@ -76,5 +76,5 @@ tests/            corpus de conformidad (html5lib, WPT, test262, fixtures)
 ## Siguientes pasos
 
 La hoja de ruta para convertirlo en un navegador completo está en
-[`docs/blood-port/BROWSER-ROADMAP.md`](blood-port/BROWSER-ROADMAP.md): red por URL,
+[`docs/ROADMAP.md`](ROADMAP.md): red por URL,
 pintado en ventana, interacción (enlaces y scroll), historial y pestañas.

@@ -99,7 +99,7 @@ class ManifestTests(unittest.TestCase):
     def test_real_tree_has_no_new_violations_and_covers_production_files(self) -> None:
         violations, frozen = check_arch.scan(ROOT)
         self.assertEqual(violations, [])
-        self.assertGreater(frozen, 0)
+        self.assertEqual(frozen, 0)
         files = check_arch.file_layers(ROOT)
         production = {path.name for path in check_arch.production_files(ROOT)}
         self.assertEqual(sorted(production - set(files)), [])

@@ -50,7 +50,7 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
 
 El motor es un **DAG acíclico de paquetes**: `core → html, css, net, js, image, fonts`, `css+fonts → layout → paint → raster → render`, `render → webview`, `webview → browser`, `browser → sandbox/ui`.
 
-El código vive en `blood/src` (un paquete; división propuesta en [`docs/STRUCTURE-PLAN.md`](docs/STRUCTURE-PLAN.md)). Los contratos entre capas son tipos owned, `Copy` cuando es posible, sin `Rc`/`RefCell`/préstamos con lifetime. Las reglas detalladas están en `AGENTS.md` §3 y `docs/architecture-deps.toml`.
+El código vive en `blood/src` organizado en 15 carpetas por capa. Los contratos entre capas son tipos owned, `Copy` cuando es posible, sin `Rc`/`RefCell`/préstamos con lifetime. Las reglas detalladas están en `AGENTS.md` §3 y `docs/architecture-deps.toml`.
 
 ## 3. Flujo de Trabajo
 
