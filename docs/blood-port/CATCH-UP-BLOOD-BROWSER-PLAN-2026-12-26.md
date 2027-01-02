@@ -127,7 +127,7 @@ continuo.
 - Archivos: `blood/workspace.blood`, `blood/package.blood`, nuevos
   `blood/pkg/{engine,net,netio,app}/package.blood`, mover módulos puros de
   `blood/src/*` a `blood/pkg/*/src/` por capas (base/dom/html/css/raster/fonts/
-  layout/paint/net/engine), `blood/src/main.blood` como arranque delgado.
+  layout/paint/net/engine), `blood/src/browser/main.blood` como arranque delgado.
 - Entregable: `engine` y `net` sin caps ni FFI; `netio` único con
   Fs/Net/Clock/Process/Random/Scheduler; `app` único con FFI acotado por lista
   de símbolos; grants de workspace reducidos a 2.
@@ -137,10 +137,10 @@ continuo.
   atómicos y alias temporales solo si Blood lo permite; no mezclar con features.
 
 **P0.9 — Política de egress por IP resuelta (idea BB).**
-- Archivos: nuevo `blood/src/net_policy.blood` (bloques IPv4/IPv6 IANA,
+- Archivos: nuevo `blood/src/net/net_policy.blood` (bloques IPv4/IPv6 IANA,
   metadatos cloud, IPv4-mapped/NAT64/6to4, loopback/privadas configurables),
   `nav.blood`, `remote.blood`, `agent_steps.blood`, `agent_mcp.blood`,
-  `blood/src/main.blood`, nuevo `net_policy_tests.blood`.
+  `blood/src/browser/main.blood`, nuevo `net_policy_tests.blood`.
 - Entregable: comprobar la IP **resuelta** en dial y en cada salto/proxy
   (anti-DNS-rebinding), no solo el literal; `--allow-private-ips` explícito;
   MCP con `--allow-origin` y `--allow-private-networks`.
@@ -158,7 +158,7 @@ continuo.
 ### Ola W13 — Proceso por documento + IPC tipado
 
 **P0.7 — Worker por página/grupo, supervisor y sandbox por hijo.**
-- Archivos: nuevo `blood/src/sandbox_protocol.blood` (mensajes `In`/`Out`
+- Archivos: nuevo `blood/src/isolation/sandbox_protocol.blood` (mensajes `In`/`Out`
   serializados, sin punteros), `sandbox_launch.blood`, `sandbox_policy.blood`,
   `sandbox_linux.c/.h`, `main.blood`, nuevo `process_pool.blood`,
   `process_pool_tests.blood`.
@@ -175,7 +175,7 @@ continuo.
 ### Ola W14 — Automatización de producto
 
 **P1.3b — Catálogo único de tools y MCP de producto.**
-- Archivos: nuevo `blood/src/agent_tools.blood` (catálogo de ≥24 tools con
+- Archivos: nuevo `blood/src/agent/agent_tools.blood` (catálogo de ≥24 tools con
   schema, anotaciones y validación estricta), `agent_mcp.blood` (stdio +
   Streamable HTTP en `--mcp-http`), `agent_cli.blood`, `main.blood`,
   `agent_mcp_tests.blood`.
@@ -197,7 +197,7 @@ continuo.
   `audit` como tool MCP; extractor con tests de tabla/enlaces/truncado.
 
 **P1.7 — Servicio HTTP, OpenAPI y emulación.**
-- Archivos: nuevo `blood/src/agent_http.blood` (loopback, token `ct_eq`,
+- Archivos: nuevo `blood/src/agent/agent_http.blood` (loopback, token `ct_eq`,
   Origin, `/health /ready /metrics /openapi.json`, `/v1/{html,text,markdown,
   links,screenshot,eval}`), nuevo `net_log.blood`, `emulation.blood`
   (`--clock-ms`, `--seed`, `--location`, `--timezone`, `resize`), `main.blood`.
@@ -491,7 +491,7 @@ el WP y se re-planifica en el master plan.
   - S1 `pkg_core`: `blood/pkg/{base,dom,html,css}/package.blood` + mover capa
     core/base/dom/html/css; dueño de `blood/workspace.blood` y
     `blood/package.blood`.
-  - S2 `net_policy`: nuevo `blood/src/net_policy.blood` +
+  - S2 `net_policy`: nuevo `blood/src/net/net_policy.blood` +
     `net_policy_tests.blood` (IANA/metadatos/IP resuelta), sin tocar aún
     nav/remote.
   - S3 `parity_tool`: `tools/measure_h5.py` + docs de paridad.

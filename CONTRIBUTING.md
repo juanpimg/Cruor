@@ -35,7 +35,7 @@ Para construir un motor web robusto sin perderse en la complejidad de la web mod
   ```
 
 ### 1.4 Modelo de Memoria en Arena (Sin recolección de basura)
-- Cruor evita grafos de punteros con conteo de referencias: usa una **arena contigua indexada** (`blood/src/core_arena.blood`).
+- Cruor evita grafos de punteros con conteo de referencias: usa una **arena contigua indexada** (`blood/src/core/core_arena.blood`).
   - Todos los nodos residen en un vector plano `Document::nodes: Vec<Node>`.
   - Los nodos se referencian mediante handles compactos `NodeId` (índice + generación).
   - Los 5 punteros del árbol (`parent`, `first_child`, `last_child`, `prev_sibling`, `next_sibling`) son intrusivos, lo que da mutaciones y reparentados O(1) con máxima localidad de caché.

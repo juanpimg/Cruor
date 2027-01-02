@@ -120,7 +120,7 @@ lectura, checklist de aceptación de la ola + `git diff --stat` + reglas
 ### W12 — Capacidades + egress + docs (Batch D)
 - **Ronda 1 (5 streams):**
   - S1 `pkg_core`: `blood/pkg/{base,dom,html,css}/package.blood` + mover capa core/base/dom/html/css; `blood/workspace.blood`, `blood/package.blood` (dueño único de hotspots de build).
-  - S2 `net_policy`: `blood/src/net_policy.blood` nuevo + `net_policy_tests.blood`; tabla IANA/metadatos/IP resuelta; sin tocar nav/remote todavía.
+  - S2 `net_policy`: `blood/src/net/net_policy.blood` nuevo + `net_policy_tests.blood`; tabla IANA/metadatos/IP resuelta; sin tocar nav/remote todavía.
   - S3 `parity_tool`: `tools/measure_h5.py` + docs `H5-PARITY.md`/`README` refs; solo `tools/` y `docs/`.
   - S4 `cap_gate`: `tools/check_caps_boundary.py` nuevo + `tools/check_no_compile_gates.py` (dueño único); lee layout objetivo de S1.
   - S5 `arch_docs`: `docs/ARCHITECTURE.md` → histórico a `docs/archive/ARCHITECTURE-RUST.md`; `docs/SUPPORT.md` nuevo; `README.md`/`AGENTS.md` enlaces (solo docs).
@@ -165,7 +165,7 @@ lectura, checklist de aceptación de la ola + `git diff --stat` + reglas
 | Hotspot | Ola W12 | W13 | W14 | W15 | W16 | W17 | W18 | W19 | W20 | W21 |
 |---|---|---|---|---|---|---|---|---|---|---|
 | `blood/workspace.blood`, `package.blood` | S1 | — | — | — | — | — | — | — | — | — |
-| `blood/src/main.blood` | S6 | S5 | integrador | — | — | — | S5 | — | integrador | — |
+| `blood/src/browser/main.blood` | S6 | S5 | integrador | — | — | — | S5 | — | integrador | — |
 | `style_decl.blood` | — | — | — | integrador | — | integrador | — | — | — | — |
 | `style.blood` / `layout_block.blood` | — | — | — | — | integrador | integrador | — | — | — | — |
 | `layout.blood` | — | — | — | — | integrador | — | — | — | — | — |

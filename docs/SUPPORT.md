@@ -11,19 +11,19 @@
 
 | Capacidad | Evidencia |
 |---|---|
-| HTML (tokenizador + árbol) | `../blood/src/html.blood`, `../blood/src/html_tests.blood`; conformidad medida en [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) |
-| CSS (syntax, selectores, cascada, valores) | `../blood/src/css.blood`, `../blood/src/css_tests.blood` |
-| Layout (block, inline, tablas, flex, grid básico) | `../blood/src/layout.blood`, `../blood/src/grid.blood`, `../blood/src/layout_tests.blood`, `../blood/src/grid_tests.blood` |
-| Paint / raster / PNG determinista | `../blood/src/paint.blood`, `../blood/src/raster.blood`, `../blood/src/paint_tests.blood` |
+| HTML (tokenizador + árbol) | `../blood/src/html/html.blood`, `../blood/src/html/html_tests.blood`; conformidad medida en [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) |
+| CSS (syntax, selectores, cascada, valores) | `../blood/src/css/css.blood`, `../blood/src/css/css_tests.blood` |
+| Layout (block, inline, tablas, flex, grid básico) | `../blood/src/layout/layout.blood`, `../blood/src/layout/grid.blood`, `../blood/src/layout/layout_tests.blood`, `../blood/src/layout/grid_tests.blood` |
+| Paint / raster / PNG determinista | `../blood/src/paint/paint.blood`, `../blood/src/raster/raster.blood`, `../blood/src/paint/paint_tests.blood` |
 | Paridad visual vs Chrome | **94.34** fixtures / **87.41** sitios reales (y **85.45** en 20 sitios held-out; medición del 2026-12-30); H5 cerrado con re-escopo (≥ 93 / ≥ 83) — [`blood-port/H5-PARITY.md`](blood-port/H5-PARITY.md) |
-| Landlock + seccomp en renderer headless | `../blood/src/sandbox_landlock.blood`, `../blood/third_party/ui/linux/sandbox_linux.c`; `landlock: enforced` (#33); detalles en [`../SECURITY.md`](../SECURITY.md) |
-| MCP (4 tools: `open`, `do`, `look`, `eval`) | `../blood/src/agent_mcp.blood`, `../blood/src/agent_mcp_tests.blood`; [`blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md`](archive/blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md) |
-| Step runner (`--once`, `then`, `--json`) | `../blood/src/agent_cli.blood`, `../blood/src/agent_steps.blood`, `../blood/src/agent_cli_tests.blood` |
-| Auditoría pura (`cruor audit`) | `../blood/src/audit.blood`, `../blood/src/audit_tests.blood` |
-| gzip (RFC 1952) | `../blood/src/gzip.blood`, `../blood/src/gzip_tests.blood`, `../blood/src/p3_gzip_tests.blood` |
-| Cookies por hop / persistencia | `../blood/src/cookie.blood`, `../blood/src/cookie_jar.blood`, `../blood/src/cookie_tests.blood`, `../blood/src/p0_cookie_tests.blood`; [`blood-port/H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md) |
-| Grid básico (tracks, gaps, auto-placement) | `../blood/src/grid.blood`, `../blood/src/grid_tests.blood`, `../blood/src/grid_layout_tests.blood` |
-| SVG (paths y shapes básicos) | `../blood/src/svgpath.blood`, `../blood/src/svgshape.blood`, `../blood/src/svgpath_tests.blood` |
+| Landlock + seccomp en renderer headless | `../blood/src/isolation/sandbox_landlock.blood`, `../blood/third_party/ui/linux/sandbox_linux.c`; `landlock: enforced` (#33); detalles en [`../SECURITY.md`](../SECURITY.md) |
+| MCP (4 tools: `open`, `do`, `look`, `eval`) | `../blood/src/agent/agent_mcp.blood`, `../blood/src/agent/agent_mcp_tests.blood`; [`blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md`](archive/blood-port/MASTER-IMPROVEMENT-PLAN-2026-12-25.md) |
+| Step runner (`--once`, `then`, `--json`) | `../blood/src/agent/agent_cli.blood`, `../blood/src/agent/agent_steps.blood`, `../blood/src/agent/agent_cli_tests.blood` |
+| Auditoría pura (`cruor audit`) | `../blood/src/browser/audit.blood`, `../blood/src/browser/audit_tests.blood` |
+| gzip (RFC 1952) | `../blood/src/net/gzip.blood`, `../blood/src/net/gzip_tests.blood`, `../blood/src/net/p3_gzip_tests.blood` |
+| Cookies por hop / persistencia | `../blood/src/net/cookie.blood`, `../blood/src/net/cookie_jar.blood`, `../blood/src/net/cookie_tests.blood`, `../blood/src/net/p0_cookie_tests.blood`; [`blood-port/H6-CACHE-COOKIES-FRAMES.md`](blood-port/H6-CACHE-COOKIES-FRAMES.md) |
+| Grid básico (tracks, gaps, auto-placement) | `../blood/src/layout/grid.blood`, `../blood/src/layout/grid_tests.blood`, `../blood/src/layout/grid_layout_tests.blood` |
+| SVG (paths y shapes básicos) | `../blood/src/svg/svgpath.blood`, `../blood/src/svg/svgshape.blood`, `../blood/src/svg/svgpath_tests.blood` |
 | Pestañas del shell (`--ui`) | Hasta 32 pestañas con estado en memoria aislado por pestaña (`TabSnapshot`); render en hijo sandbox por documento |
 | Shell `--ui` aislado | Hijo por documento con Landlock deny-all + seccomp + rlimits; `--no-isolation` explícito con aviso |
 | Proceso por documento | Activo por defecto en `--ui` (IPC tipado, fuentes/fetch/storage/timers por IPC; fetch con credentials/CSP/SRI/mixed/IP y Set-Cookie HttpOnly) |

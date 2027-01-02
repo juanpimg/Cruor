@@ -272,13 +272,13 @@ tests, build y mediciones ejecutados por el orquestador):
 
 | Ola | Ejecución | Evidencia |
 |---|---|---|
-| **W1 Seguridad P0** | #5 `resolve_ref`, #7 SHA-256 de caché, #6 `allow_private_ips: false`, #26 cotas de píxeles/colspan, #32/#33 exports y aviso de sandbox, #34 FFI | `blood/src/w1_security_tests.blood`, `AUDIT-2026-12-24.md` |
+| **W1 Seguridad P0** | #5 `resolve_ref`, #7 SHA-256 de caché, #6 `allow_private_ips: false`, #26 cotas de píxeles/colspan, #32/#33 exports y aviso de sandbox, #34 FFI | `blood/src/isolation/w1_security_tests.blood`, `AUDIT-2026-12-24.md` |
 | **W2 CI y gates** | `ci.yml` compila Blood; #29 ficheros ≤500 líneas; #31 cifras reales; #30 `check_no_compile_gates.py` → 42/42 activos | `python3 tools/check_no_compile_gates.py` → exit 0 |
-| **W3 H6 conectado** | #10–#14 caché+cookies+`FrameBudget` en `--ui`, `If-Modified-Since`, URL final tras redirecciones | `blood/src/w3_cache_tests.blood`, `blood/src/w3_shell_tests.blood` |
-| **W4 Integración lanes** | #1 `float`/`clear`, #2 `background-image`/gradientes, #14 `var()`, #15–#18 `@media`/selectores | `blood/src/w4_css_tests.blood`, `H5-PARITY.md` |
-| **W5 JS y conformidad** | #3 `<script>` ejecutado, #19–#25 entidades, bitwise, escapes, `const`/TDZ, `innerHTML` inerte | `blood/src/w5_js_tests.blood`, `blood/src/w5_script_tests.blood` |
+| **W3 H6 conectado** | #10–#14 caché+cookies+`FrameBudget` en `--ui`, `If-Modified-Since`, URL final tras redirecciones | `blood/src/net/w3_cache_tests.blood`, `blood/src/ui/w3_shell_tests.blood` |
+| **W4 Integración lanes** | #1 `float`/`clear`, #2 `background-image`/gradientes, #14 `var()`, #15–#18 `@media`/selectores | `blood/src/css/w4_css_tests.blood`, `H5-PARITY.md` |
+| **W5 JS y conformidad** | #3 `<script>` ejecutado, #19–#25 entidades, bitwise, escapes, `const`/TDZ, `innerHTML` inerte | `blood/src/js/w5_js_tests.blood`, `blood/src/js/w5_script_tests.blood` |
 | **W6 Límites y limpieza** | #27 `MAX_DOM_DEPTH=256`, #28 `DEAD-MODULES.md`, #36 `lanes/README.md`, #37 lanes, #38 229 MB podados | `git status --short`, `blood/lanes/README.md` |
-| **W7 Huecos ABIERTO** | timers/`DOMContentLoaded`, persistencia de caché y cookies en `.cruor-data`, múltiples `Set-Cookie`, flag `--allow-private-ips`, `background-repeat: space/round`, y resolución de recursos relativos a hojas de estilos + `@import` + `list-style-image` + `border-spacing` | `blood/src/js_timers.blood`, `http_disk.blood`, `bg_resources.blood`, `w7_timers_tests.blood`, `w7_disk_tests.blood` |
+| **W7 Huecos ABIERTO** | timers/`DOMContentLoaded`, persistencia de caché y cookies en `.cruor-data`, múltiples `Set-Cookie`, flag `--allow-private-ips`, `background-repeat: space/round`, y resolución de recursos relativos a hojas de estilos + `@import` + `list-style-image` + `border-spacing` | `blood/src/js/js_timers.blood`, `http_disk.blood`, `bg_resources.blood`, `w7_timers_tests.blood`, `w7_disk_tests.blood` |
 
 **Tests Blood:** `tools/blood1 test` → **2119/2119** bloques `test` verdes.
 **Build:** `tools/blood1 build` → `ok: built cruor.main -> cruor`.

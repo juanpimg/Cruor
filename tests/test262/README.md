@@ -13,7 +13,7 @@ tree**, not locally authored smoke cases.
   the Rust gate that enforced it was removed.
 - `LICENSE` is the upstream BSD-3-Clause license (see `NOTICE.md`).
 
-The vendored subset is deliberately small. The runner is Blood's `blood/src/test262_runner_tests.blood`:
+The vendored subset is deliberately small. The runner is Blood's `blood/src/js/test262_runner_tests.blood`:
 
 ```sh
 cd blood && tools/blood1 test -k test262
